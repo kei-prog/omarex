@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use gpu_renderer::{
     CellFlags, Color, CornerRadii, CursorShape, DrawList, FontWeight, GpuConfig, GpuRenderer, Rect,
-    SceneFrame, TerminalCursor, TerminalGridSnapshot, TerminalPaneCache, TerminalViewport, TextRun,
+    SceneFrame, TerminalGridSnapshot, TerminalPaneCache, TerminalViewport, TextRun, VisibleCursor,
     layers,
 };
 
@@ -221,13 +221,12 @@ fn make_dense_grid(cols: u16, rows: u16, id_offset: u64, tick: u64) -> TerminalG
         }
     }
 
-    grid.set_cursor(Some(TerminalCursor {
+    grid.set_cursor(Some(VisibleCursor {
         col: ((tick as u16) % cols.max(1)).min(cols.saturating_sub(1)),
         row: i32::from(rows.saturating_sub(1)),
         shape: CursorShape::Bar,
         color: accent,
         text_color: Color::from_hex(0x121212),
-        visible: true,
     }));
     grid
 }
@@ -557,7 +556,7 @@ fn main() {
         .join("assets")
         .join("icons");
     if icons_dir.is_dir() {
-        let _ = renderer.atlas_mut().load_icons_from_dir(&icons_dir);
+        let _ = renderer.with_atlas(|atlas| atlas.load_icons_from_dir(&icons_dir));
     }
 
     let adapter = renderer.adapter_summary().clone();
@@ -574,7 +573,7 @@ fn main() {
     let offscreen = renderer
         .create_offscreen_target(WIDTH, HEIGHT)
         .expect("offscreen target");
-    let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+    let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(14.0, 1.0));
 
     let pane_rect = Rect::new(260.0, 12.0, 1648.0, 1056.0);
     let single_viewport = TerminalViewport {
@@ -605,13 +604,9 @@ fn main() {
         {
             let mut dl = DrawList::new(WIDTH, HEIGHT, 1.0);
             let queue = renderer.queue().clone();
-            cache.build_pane(
-                &grid,
-                &single_viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl,
-            );
+            renderer.with_atlas(|atlas| {
+                cache.build_pane(&grid, &single_viewport, atlas, &queue, &mut dl)
+            });
         }
         grid.mark_all_clean();
 
@@ -634,8 +629,9 @@ fn main() {
                     );
                 });
                 let queue = r.queue().clone();
-                let st =
-                    cache.build_pane(&grid, &single_viewport, &mut r.atlas_mut(), &queue, &mut dl);
+                let st = r.with_atlas(|atlas| {
+                    cache.build_pane(&grid, &single_viewport, atlas, &queue, &mut dl)
+                });
                 (dl.finish(), st.rebuilt_rows, st.cached_rows)
             },
         );
@@ -648,13 +644,9 @@ fn main() {
         {
             let mut dl = DrawList::new(WIDTH, HEIGHT, 1.0);
             let queue = renderer.queue().clone();
-            cache.build_pane(
-                &grid,
-                &single_viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl,
-            );
+            renderer.with_atlas(|atlas| {
+                cache.build_pane(&grid, &single_viewport, atlas, &queue, &mut dl)
+            });
         }
         grid.mark_all_clean();
 
@@ -679,8 +671,9 @@ fn main() {
                     );
                 });
                 let queue = r.queue().clone();
-                let st =
-                    cache.build_pane(&grid, &single_viewport, &mut r.atlas_mut(), &queue, &mut dl);
+                let st = r.with_atlas(|atlas| {
+                    cache.build_pane(&grid, &single_viewport, atlas, &queue, &mut dl)
+                });
                 (dl.finish(), st.rebuilt_rows, st.cached_rows)
             },
         );
@@ -710,8 +703,9 @@ fn main() {
                     );
                 });
                 let queue = r.queue().clone();
-                let st =
-                    cache.build_pane(&grid, &single_viewport, &mut r.atlas_mut(), &queue, &mut dl);
+                let st = r.with_atlas(|atlas| {
+                    cache.build_pane(&grid, &single_viewport, atlas, &queue, &mut dl)
+                });
                 (dl.finish(), st.rebuilt_rows, st.cached_rows)
             },
         );
@@ -775,13 +769,9 @@ fn main() {
                             if p == 0 { 1.5 } else { 1.0 },
                         );
                     });
-                    let st = caches[p].build_pane(
-                        &grids[p],
-                        &viewports[p],
-                        &mut r.atlas_mut(),
-                        &queue,
-                        &mut dl,
-                    );
+                    let st = r.with_atlas(|atlas| {
+                        caches[p].build_pane(&grids[p], &viewports[p], atlas, &queue, &mut dl)
+                    });
                     total_rebuilt += st.rebuilt_rows;
                     total_cached += st.cached_rows;
                 }

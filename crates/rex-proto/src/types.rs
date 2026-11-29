@@ -265,6 +265,29 @@ pub struct ControlResponseFrame {
     pub error: Option<RpcError>,
 }
 
+/// Validated response body separating RPC success from RPC error (makes `(Some, Some)` unrepresentable).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlResponseBody {
+    Ok(Value),
+    Err(RpcError),
+}
+
+impl ControlResponseFrame {
+    /// Converts this wire response frame into a validated [`ControlResponseBody`].
+    ///
+    /// Rejects malformed frames that carry both a non-null `payload` and an `error`.
+    pub fn into_body(self) -> Result<ControlResponseBody, &'static str> {
+        match (self.payload, self.error) {
+            (Some(p), Some(_)) if !p.is_null() => {
+                Err("control response contained both payload and error")
+            }
+            (_, Some(err)) => Ok(ControlResponseBody::Err(err)),
+            (Some(payload), None) => Ok(ControlResponseBody::Ok(payload)),
+            (None, None) => Ok(ControlResponseBody::Ok(Value::Object(Default::default()))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ControlEventFrame {
     pub seq: u64,
@@ -331,6 +354,35 @@ pub struct ConnectedClient {
     pub connection_lost_at: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub session_ids: Vec<String>,
+}
+
+/// Explicit connection status parsed from [`ConnectedClient::connection_state`] and
+/// [`ConnectedClient::connection_lost_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientConnectionState {
+    Connected,
+    Disconnected {
+        lost_at: Option<String>,
+    },
+    Unknown {
+        state: String,
+        lost_at: Option<String>,
+    },
+}
+
+impl ConnectedClient {
+    pub fn parsed_connection_state(&self) -> ClientConnectionState {
+        match self.connection_state.as_deref() {
+            None | Some("connected") => ClientConnectionState::Connected,
+            Some("disconnected" | "lost") => ClientConnectionState::Disconnected {
+                lost_at: self.connection_lost_at.clone(),
+            },
+            Some(other) => ClientConnectionState::Unknown {
+                state: other.to_owned(),
+                lost_at: self.connection_lost_at.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -906,6 +958,65 @@ pub struct PromptSpec {
     pub items: Vec<PromptItem>,
 }
 
+/// Validated prompt presentation mode making illegal `PromptSpec` combinations
+/// (e.g. `input` + `multiple`, or `pick` + `multiple && allow_other`) unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptSpecMode {
+    Input {
+        initial_value: Option<String>,
+    },
+    PickSingle {
+        items: Vec<PromptItem>,
+        allow_other: bool,
+    },
+    PickMultiple {
+        items: Vec<PromptItem>,
+    },
+    Unknown {
+        kind: String,
+    },
+}
+
+impl PromptSpec {
+    pub fn to_mode(&self) -> PromptSpecMode {
+        match &self.kind {
+            PromptKind::Input => PromptSpecMode::Input {
+                initial_value: self.value.clone(),
+            },
+            PromptKind::Pick if self.multiple => PromptSpecMode::PickMultiple {
+                items: self.items.clone(),
+            },
+            PromptKind::Pick => PromptSpecMode::PickSingle {
+                items: self.items.clone(),
+                allow_other: self.allow_other,
+            },
+            PromptKind::Unknown(other) => PromptSpecMode::Unknown {
+                kind: other.clone(),
+            },
+        }
+    }
+}
+
+/// Typed reason why a `rex.ui` prompt ended (`client_prompt_ended`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptEndReason {
+    Answered,
+    Timeout,
+    Cancelled,
+    Unknown(String),
+}
+
+impl PromptEndReason {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "answered" => Self::Answered,
+            "timeout" => Self::Timeout,
+            "cancelled" | "canceled" => Self::Cancelled,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClientPromptRequestedEvent {
     pub call_id: String,
@@ -920,6 +1031,12 @@ pub struct ClientPromptEndedEvent {
     pub call_id: String,
     /// `"answered"`, `"timeout"`, `"cancelled"`, or unknown future value.
     pub reason: String,
+}
+
+impl ClientPromptEndedEvent {
+    pub fn parsed_reason(&self) -> PromptEndReason {
+        PromptEndReason::parse(&self.reason)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -962,6 +1079,13 @@ pub struct ReplyError {
     pub message: String,
 }
 
+/// Validated mutually-exclusive body of a [`ClientReplyRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientReplyBody {
+    Ok(Value),
+    Err(ReplyError),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClientReplyRequest {
     pub call_id: String,
@@ -972,6 +1096,25 @@ pub struct ClientReplyRequest {
 }
 
 impl ClientReplyRequest {
+    pub fn from_body(call_id: impl Into<String>, body: ClientReplyBody) -> Self {
+        match body {
+            ClientReplyBody::Ok(val) => Self::ok(call_id, val),
+            ClientReplyBody::Err(err) => Self {
+                call_id: call_id.into(),
+                result: None,
+                error: Some(err),
+            },
+        }
+    }
+
+    pub fn body(&self) -> Result<ClientReplyBody, &'static str> {
+        match (&self.result, &self.error) {
+            (Some(_), Some(_)) => Err("client.reply cannot contain both result and error"),
+            (None, None) => Err("client.reply must contain either result or error"),
+            (Some(v), None) => Ok(ClientReplyBody::Ok(v.clone())),
+            (None, Some(e)) => Ok(ClientReplyBody::Err(e.clone())),
+        }
+    }
     pub fn ok(call_id: impl Into<String>, result: Value) -> Self {
         Self {
             call_id: call_id.into(),
@@ -1047,7 +1190,68 @@ pub struct TailscaleStatus {
     pub control_url: Option<String>,
 }
 
+/// Parsed state of a Tailscale HTTPS listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailscaleHttpsState {
+    Available { url: String },
+    Unavailable { state: String },
+}
+
+/// Parsed Tailscale daemon lifecycle state (replaces stringly-typed `TailscaleStatus::state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailscaleState {
+    Disabled,
+    Starting,
+    NeedsLogin {
+        auth_url: Option<String>,
+    },
+    Running {
+        dns_name: Option<String>,
+        https: Option<TailscaleHttpsState>,
+    },
+    Error(String),
+    Unknown(String),
+}
+
 impl TailscaleStatus {
+    /// Parses the wire `state` + companion `Option` fields into an explicit [`TailscaleState`].
+    #[must_use]
+    pub fn parsed_state(&self) -> TailscaleState {
+        let lower = self.state.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "disabled" | "off" | "stopped" => TailscaleState::Disabled,
+            "starting" | "connecting" => TailscaleState::Starting,
+            "needs_login" | "needslogin" => TailscaleState::NeedsLogin {
+                auth_url: self.auth_url.clone(),
+            },
+            "running" => {
+                let https = self.https.as_ref().map(|h| {
+                    if h.state.eq_ignore_ascii_case("available")
+                        && let Some(url) = h.url.as_deref().filter(|u| !u.trim().is_empty())
+                    {
+                        TailscaleHttpsState::Available {
+                            url: url.to_owned(),
+                        }
+                    } else {
+                        TailscaleHttpsState::Unavailable {
+                            state: h.state.clone(),
+                        }
+                    }
+                });
+                TailscaleState::Running {
+                    dns_name: self.dns_name.clone(),
+                    https,
+                }
+            }
+            "error" | "failed" => TailscaleState::Error(
+                self.error
+                    .clone()
+                    .unwrap_or_else(|| "tailscale error".to_owned()),
+            ),
+            _ => TailscaleState::Unknown(self.state.clone()),
+        }
+    }
+
     /// Returns the server's Tailscale HTTPS pairing URL when built-in Tailscale is running
     /// and its HTTPS listener is available (matching `rex server tailscale pair`).
     #[must_use]
@@ -1271,6 +1475,64 @@ pub struct LayoutNode {
     pub block_id: Option<String>,
     #[serde(default)]
     pub split: Option<Box<SplitNode>>,
+}
+
+/// Typed floating-layer presentation state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloatingLayerState {
+    Normal,
+    Minimized,
+    Maximized,
+    Unknown(String),
+}
+
+/// Typed layer kind making `tiled` + `minimized` unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerKind {
+    Tiled,
+    Floating { state: FloatingLayerState },
+    Unknown(String),
+}
+
+impl LayerView {
+    pub fn parsed_kind(&self) -> LayerKind {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "tiled" => LayerKind::Tiled,
+            "floating" => {
+                let state = match self
+                    .state
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("normal") => FloatingLayerState::Normal,
+                    Some("minimized") => FloatingLayerState::Minimized,
+                    Some("maximized") => FloatingLayerState::Maximized,
+                    Some(other) => FloatingLayerState::Unknown(other.to_owned()),
+                };
+                LayerKind::Floating { state }
+            }
+            other => LayerKind::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// Validated view of a [`LayoutNode`] (either leaf `Block` or internal `Split`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayoutNodeKind<'a> {
+    Block(&'a str),
+    Split(&'a SplitNode),
+}
+
+impl LayoutNode {
+    pub fn kind(&self) -> Result<LayoutNodeKind<'_>, &'static str> {
+        match (self.block_id.as_deref(), self.split.as_deref()) {
+            (Some(id), None) => Ok(LayoutNodeKind::Block(id)),
+            (None, Some(split)) => Ok(LayoutNodeKind::Split(split)),
+            (Some(_), Some(_)) => Err("layout node cannot specify both block_id and split"),
+            (None, None) => Err("layout node must specify either block_id or split"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2049,29 +2311,86 @@ pub struct ProgramResumeRecord {
     pub reported_command: Vec<String>,
 }
 
+/// Typed OSC 7577 untrusted reason code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UntrustedReason {
+    NoRule,
+    DirNotAllowed,
+    FlagNotListed,
+    FlagValue,
+    FlagsDiffer,
+    ProgramDiffers,
+    Wrapped,
+    LaunchUnreadable,
+    ConfigIncomplete,
+    Unknown(String),
+}
+
+impl UntrustedReason {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "no_rule" => Self::NoRule,
+            "dir_not_allowed" => Self::DirNotAllowed,
+            "flag_not_listed" => Self::FlagNotListed,
+            "flag_value" => Self::FlagValue,
+            "flags_differ" => Self::FlagsDiffer,
+            "program_differs" => Self::ProgramDiffers,
+            "wrapped" => Self::Wrapped,
+            "launch_unreadable" => Self::LaunchUnreadable,
+            "config_incomplete" => Self::ConfigIncomplete,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::NoRule => "no trust rule",
+            Self::DirNotAllowed => "dir not allowed",
+            Self::FlagNotListed => "unlisted flag",
+            Self::FlagValue => "flag value rejected",
+            Self::FlagsDiffer => "flags differ",
+            Self::ProgramDiffers => "program mismatch",
+            Self::Wrapped => "wrapped process",
+            Self::LaunchUnreadable => "cmdline unreadable",
+            Self::ConfigIncomplete => "init.lua error",
+            Self::Unknown(_) => "untrusted",
+        }
+    }
+}
+
+/// Validated trust state of a [`ProgramResumeRecord`] (separates trusted rule from untrusted reason).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTrust<'a> {
+    Trusted { rule: Option<&'a str> },
+    Untrusted { reason: Option<UntrustedReason> },
+}
+
 impl ProgramResumeRecord {
+    /// Returns the explicit trust enum for this record.
+    #[must_use]
+    pub fn trust_state(&self) -> ResumeTrust<'_> {
+        if self.trusted {
+            ResumeTrust::Trusted {
+                rule: self.rule.as_deref(),
+            }
+        } else {
+            ResumeTrust::Untrusted {
+                reason: self.untrusted_reason.as_deref().map(UntrustedReason::parse),
+            }
+        }
+    }
+
     /// Returns `true` when this record is both chosen for restart and trusted by a server rule.
     #[must_use]
     pub fn is_active_trusted(&self) -> bool {
-        self.chosen && self.trusted
+        self.chosen && matches!(self.trust_state(), ResumeTrust::Trusted { .. })
     }
 
     /// Concise human-readable description for `untrusted_reason` (never includes command argv).
     #[must_use]
     pub fn untrusted_reason_label(&self) -> Option<&'static str> {
         let reason = self.untrusted_reason.as_deref()?;
-        Some(match reason {
-            "no_rule" => "no trust rule",
-            "dir_not_allowed" => "dir not allowed",
-            "flag_not_listed" => "unlisted flag",
-            "flag_value" => "flag value rejected",
-            "flags_differ" => "flags differ",
-            "program_differs" => "program mismatch",
-            "wrapped" => "wrapped process",
-            "launch_unreadable" => "cmdline unreadable",
-            "config_incomplete" => "init.lua error",
-            _ => "untrusted",
-        })
+        Some(UntrustedReason::parse(reason).label())
     }
 }
 
@@ -2200,6 +2519,49 @@ pub struct TerminalDownloadBeginResponse {
     pub version: Option<String>,
 }
 
+/// Validated download-begin response separating `NotModified` from `Ready` with a required ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadBeginKind {
+    NotModified {
+        path: String,
+        version: Option<String>,
+    },
+    Ready {
+        ticket: String,
+        expires_in_ms: Option<u32>,
+        path: String,
+        name: String,
+        size: u64,
+        modified_at: String,
+        version: Option<String>,
+    },
+}
+
+impl TerminalDownloadBeginResponse {
+    /// Converts the wire struct into an illegal-state-free [`DownloadBeginKind`].
+    pub fn into_kind(self) -> Result<DownloadBeginKind, &'static str> {
+        if self.not_modified {
+            return Ok(DownloadBeginKind::NotModified {
+                path: self.path,
+                version: self.version,
+            });
+        }
+        let ticket = self
+            .ticket
+            .filter(|t| !t.is_empty())
+            .ok_or("download_begin returned neither not_modified nor ticket")?;
+        Ok(DownloadBeginKind::Ready {
+            ticket,
+            expires_in_ms: self.expires_in_ms,
+            path: self.path,
+            name: self.name,
+            size: self.size,
+            modified_at: self.modified_at,
+            version: self.version,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalClipboardReadArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2238,6 +2600,26 @@ pub struct DirEntry {
     pub symlink: bool,
 }
 
+/// Typed directory entry kind replacing the `{ file: bool, symlink: bool }` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirEntryKind {
+    Directory,
+    File,
+    Symlink,
+}
+
+impl DirEntry {
+    pub const fn kind(&self) -> DirEntryKind {
+        if self.symlink {
+            DirEntryKind::Symlink
+        } else if self.file {
+            DirEntryKind::File
+        } else {
+            DirEntryKind::Directory
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalListDirArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2269,6 +2651,26 @@ pub struct ClipboardWrittenEvent {
     pub id: Option<u64>,
     #[serde(default)]
     pub bytes: Option<u64>,
+}
+
+/// Validated clipboard-written payload separating inline text from chunked blob reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Inline { text: String },
+    Chunked { id: u64, bytes: u64 },
+}
+
+impl ClipboardWrittenEvent {
+    pub fn to_payload(&self) -> Result<ClipboardPayload, &'static str> {
+        match (&self.text, self.id, self.bytes) {
+            (Some(text), None, None) => Ok(ClipboardPayload::Inline { text: text.clone() }),
+            (None, Some(id), Some(bytes)) => Ok(ClipboardPayload::Chunked { id, bytes }),
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                Err("clipboard_written cannot mix inline text with chunked id/bytes")
+            }
+            _ => Err("clipboard_written must specify either inline text or chunked id+bytes"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

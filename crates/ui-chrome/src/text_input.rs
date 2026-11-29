@@ -2,27 +2,167 @@
 
 use std::ops::Range;
 
-/// Active IME composition (preedit) string displayed inline at the cursor.
+/// Validated non-empty IME composition (preedit) string displayed inline at the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImePreedit {
-    pub text: String,
-    /// Optional highlighted byte range within `text`.
-    pub cursor_range: Option<Range<usize>>,
+    text: String,
+    /// Optional highlighted byte range within `text` (strictly valid UTF-8 boundaries, `start <= end <= text.len()`).
+    cursor_range: Option<Range<usize>>,
+}
+
+impl ImePreedit {
+    /// Constructs a validated non-empty IME preedit (returns `None` for empty strings).
+    #[must_use]
+    pub fn new(text: String, cursor_range: Option<Range<usize>>) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let clamped = cursor_range.map(|r| {
+            let start = floor_char_boundary(&text, r.start.min(text.len()));
+            let end = floor_char_boundary(&text, r.end.min(text.len())).max(start);
+            start..end
+        });
+        Some(Self {
+            text,
+            cursor_range: clamped,
+        })
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn cursor_range(&self) -> Option<&Range<usize>> {
+        self.cursor_range.as_ref()
+    }
+}
+
+/// Explicit caret / non-empty selection state (structurally prevents `anchor == cursor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionState {
+    Caret(usize),
+    Range { anchor: usize, cursor: usize },
+}
+
+impl Default for SelectionState {
+    fn default() -> Self {
+        Self::Caret(0)
+    }
+}
+
+impl SelectionState {
+    #[must_use]
+    pub const fn caret(pos: usize) -> Self {
+        Self::Caret(pos)
+    }
+
+    /// Constructs a `Range` when `anchor != cursor`, collapsing equal offsets to `Caret`.
+    #[must_use]
+    pub const fn from_endpoints(anchor: usize, cursor: usize) -> Self {
+        if anchor == cursor {
+            Self::Caret(cursor)
+        } else {
+            Self::Range { anchor, cursor }
+        }
+    }
+
+    #[must_use]
+    pub const fn cursor(self) -> usize {
+        match self {
+            Self::Caret(c) | Self::Range { cursor: c, .. } => c,
+        }
+    }
+
+    #[must_use]
+    pub const fn anchor(self) -> Option<usize> {
+        match self {
+            Self::Caret(_) => None,
+            Self::Range { anchor, .. } => Some(anchor),
+        }
+    }
+
+    #[must_use]
+    pub fn selected_range(self) -> Option<Range<usize>> {
+        match self {
+            Self::Caret(_) => None,
+            Self::Range { anchor, cursor } => {
+                if anchor < cursor {
+                    Some(anchor..cursor)
+                } else {
+                    Some(cursor..anchor)
+                }
+            }
+        }
+    }
+}
+
+/// Explicit edit phase enforcing mutual exclusion between active range selection and IME composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditPhase {
+    Idle(SelectionState),
+    Composing { cursor: usize, preedit: ImePreedit },
+}
+
+impl Default for EditPhase {
+    fn default() -> Self {
+        Self::Idle(SelectionState::Caret(0))
+    }
+}
+
+impl EditPhase {
+    #[must_use]
+    pub const fn cursor(&self) -> usize {
+        match self {
+            Self::Idle(sel) => sel.cursor(),
+            Self::Composing { cursor, .. } => *cursor,
+        }
+    }
+
+    #[must_use]
+    pub fn selected_range(&self) -> Option<Range<usize>> {
+        match self {
+            Self::Idle(sel) => sel.selected_range(),
+            Self::Composing { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn preedit(&self) -> Option<&ImePreedit> {
+        match self {
+            Self::Composing { preedit, .. } => Some(preedit),
+            Self::Idle(_) => None,
+        }
+    }
+
+    fn clear_preedit(&mut self) {
+        if let Self::Composing { cursor, .. } = *self {
+            *self = Self::Idle(SelectionState::Caret(cursor));
+        }
+    }
+}
+
+/// Explicit history navigation phase coupling `index` and `saved_draft` atomically so edits
+/// never retain stale drafts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HistoryBrowse {
+    #[default]
+    Editing,
+    Browsing {
+        index: usize,
+        saved_draft: String,
+    },
 }
 
 /// Self-contained single-line text editing state with selection, word motion, history, and IME preedit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextInput {
     text: String,
-    /// Caret byte offset within `text` (always on a UTF-8 char boundary).
-    cursor: usize,
-    /// Selection anchor byte offset when a selection is active.
-    anchor: Option<usize>,
+    phase: EditPhase,
     placeholder: String,
-    preedit: Option<ImePreedit>,
     history: Vec<String>,
-    history_cursor: Option<usize>,
-    draft_before_history: String,
+    history_browse: HistoryBrowse,
 }
 
 impl TextInput {
@@ -42,7 +182,7 @@ impl TextInput {
         let cursor = text.len();
         Self {
             text,
-            cursor,
+            phase: EditPhase::Idle(SelectionState::Caret(cursor)),
             placeholder: placeholder.into(),
             ..Self::default()
         }
@@ -55,7 +195,7 @@ impl TextInput {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.preedit.as_ref().is_none_or(|p| p.text.is_empty())
+        self.text.is_empty() && self.phase.preedit().is_none()
     }
 
     #[must_use]
@@ -70,61 +210,65 @@ impl TextInput {
     /// Caret byte offset within `text()`.
     #[must_use]
     pub const fn cursor(&self) -> usize {
-        self.cursor
+        self.phase.cursor()
+    }
+
+    /// Current editing phase (`Idle` with caret/range selection, or `Composing` IME preedit).
+    #[must_use]
+    pub const fn edit_phase(&self) -> &EditPhase {
+        &self.phase
+    }
+
+    /// Current history browse state (`Editing` or `Browsing { index, saved_draft }`).
+    #[must_use]
+    pub const fn history_browse(&self) -> &HistoryBrowse {
+        &self.history_browse
+    }
+
+    /// Visual caret column in Unicode characters within [`Self::display_text`].
+    #[must_use]
+    pub fn cursor_char_col(&self) -> usize {
+        let (display, caret_byte) = self.display_text();
+        let clamped = floor_char_boundary(&display, caret_byte);
+        display[..clamped].chars().count()
     }
 
     /// Active selection byte range `[start..end)` if non-empty.
     #[must_use]
     pub fn selected_range(&self) -> Option<Range<usize>> {
-        let anchor = self.anchor?;
-        if anchor == self.cursor {
-            None
-        } else if anchor < self.cursor {
-            Some(anchor..self.cursor)
-        } else {
-            Some(self.cursor..anchor)
-        }
+        self.phase.selected_range()
     }
 
     /// Active selected substring if non-empty.
     #[must_use]
     pub fn selected_text(&self) -> Option<&str> {
         let range = self.selected_range()?;
-        Some(&self.text[range])
+        self.text.get(range)
     }
 
     /// Replaces the entire text and places the cursor at the end.
     pub fn set_text(&mut self, value: impl Into<String>) {
         self.text = value.into();
-        self.cursor = self.text.len();
-        self.anchor = None;
-        self.preedit = None;
-        self.history_cursor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(self.text.len()));
+        self.history_browse = HistoryBrowse::Editing;
     }
 
-    /// Clears text, selection, and preedit.
+    /// Clears text, selection, preedit, and history browse draft.
     pub fn clear(&mut self) {
         self.text.clear();
-        self.cursor = 0;
-        self.anchor = None;
-        self.preedit = None;
-        self.history_cursor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(0));
+        self.history_browse = HistoryBrowse::Editing;
     }
 
     /// Selects the entire committed text.
     pub fn select_all(&mut self) {
-        if self.text.is_empty() {
-            self.anchor = None;
-            self.cursor = 0;
-        } else {
-            self.anchor = Some(0);
-            self.cursor = self.text.len();
-        }
+        self.phase = EditPhase::Idle(SelectionState::from_endpoints(0, self.text.len()));
     }
 
     /// Clears selection without moving the caret.
     pub fn clear_selection(&mut self) {
-        self.anchor = None;
+        let cursor = self.cursor();
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
     }
 
     /// Inserts a single character at the caret (replacing any active selection).
@@ -138,24 +282,29 @@ impl TextInput {
 
     /// Inserts text at the caret (replacing any active selection and collapsing newlines to spaces).
     pub fn insert_str(&mut self, input: &str) {
-        self.preedit = None;
-        self.delete_selected_internal();
+        self.phase.clear_preedit();
+        let deleted = self.delete_selected_internal();
         if input.is_empty() {
+            if deleted {
+                self.history_browse = HistoryBrowse::Editing;
+            }
             return;
         }
+        let mut cursor = self.cursor();
         if !input.contains(['\r', '\n']) {
-            self.text.insert_str(self.cursor, input);
-            self.cursor += input.len();
+            self.text.insert_str(cursor, input);
+            cursor += input.len();
         } else {
             let cleaned: String = input
                 .chars()
                 .filter(|&c| c != '\r')
                 .map(|c| if c == '\n' { ' ' } else { c })
                 .collect();
-            self.text.insert_str(self.cursor, &cleaned);
-            self.cursor += cleaned.len();
+            self.text.insert_str(cursor, &cleaned);
+            cursor += cleaned.len();
         }
-        self.history_cursor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
+        self.history_browse = HistoryBrowse::Editing;
     }
 
     /// Pastes clipboard text into the single-line input.
@@ -172,215 +321,204 @@ impl TextInput {
     /// Cuts the currently selected text (if any) and returns it.
     pub fn cut(&mut self) -> Option<String> {
         let range = self.selected_range()?;
-        let out = self.text[range.clone()].to_owned();
+        let out = self.text.get(range.clone())?.to_owned();
         self.text.replace_range(range.clone(), "");
-        self.cursor = range.start;
-        self.anchor = None;
-        self.preedit = None;
-        self.history_cursor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(range.start));
+        self.history_browse = HistoryBrowse::Editing;
         Some(out)
     }
 
     /// Deletes selection or the character before the caret.
     pub fn backspace(&mut self) -> bool {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if self.delete_selected_internal() {
-            self.history_cursor = None;
+            self.history_browse = HistoryBrowse::Editing;
             return true;
         }
-        if self.cursor == 0 {
+        let cursor = self.cursor();
+        if cursor == 0 {
             return false;
         }
-        let prev = prev_char_boundary(&self.text, self.cursor);
-        self.text.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
-        self.history_cursor = None;
+        let prev = prev_char_boundary(&self.text, cursor);
+        self.text.replace_range(prev..cursor, "");
+        self.phase = EditPhase::Idle(SelectionState::Caret(prev));
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     /// Deletes selection or the character after the caret.
     pub fn delete_forward(&mut self) -> bool {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if self.delete_selected_internal() {
-            self.history_cursor = None;
+            self.history_browse = HistoryBrowse::Editing;
             return true;
         }
-        if self.cursor >= self.text.len() {
+        let cursor = self.cursor();
+        if cursor >= self.text.len() {
             return false;
         }
-        let next = next_char_boundary(&self.text, self.cursor);
-        self.text.replace_range(self.cursor..next, "");
-        self.history_cursor = None;
+        let next = next_char_boundary(&self.text, cursor);
+        self.text.replace_range(cursor..next, "");
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     /// Deletes the previous word (`Ctrl+Backspace` / `Ctrl+W`).
     pub fn delete_word_backward(&mut self) -> bool {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if self.delete_selected_internal() {
-            self.history_cursor = None;
+            self.history_browse = HistoryBrowse::Editing;
             return true;
         }
-        let start = prev_word_boundary(&self.text, self.cursor);
-        if start == self.cursor {
+        let cursor = self.cursor();
+        let start = prev_word_boundary(&self.text, cursor);
+        if start == cursor {
             return false;
         }
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
-        self.history_cursor = None;
+        self.text.replace_range(start..cursor, "");
+        self.phase = EditPhase::Idle(SelectionState::Caret(start));
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     /// Deletes the next word (`Ctrl+Delete` / `Alt+D`).
     pub fn delete_word_forward(&mut self) -> bool {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if self.delete_selected_internal() {
-            self.history_cursor = None;
+            self.history_browse = HistoryBrowse::Editing;
             return true;
         }
-        let end = next_word_boundary(&self.text, self.cursor);
-        if end == self.cursor {
+        let cursor = self.cursor();
+        let end = next_word_boundary(&self.text, cursor);
+        if end == cursor {
             return false;
         }
-        self.text.replace_range(self.cursor..end, "");
-        self.history_cursor = None;
+        self.text.replace_range(cursor..end, "");
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     /// Deletes from the start of the input to the caret (`Ctrl+U`).
     pub fn delete_to_line_start(&mut self) -> bool {
-        self.preedit = None;
-        self.anchor = None;
-        if self.cursor == 0 {
+        self.phase.clear_preedit();
+        let cursor = self.cursor();
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
+        if cursor == 0 {
             return false;
         }
-        self.text.replace_range(0..self.cursor, "");
-        self.cursor = 0;
-        self.history_cursor = None;
+        self.text.replace_range(0..cursor, "");
+        self.phase = EditPhase::Idle(SelectionState::Caret(0));
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     /// Deletes from the caret to the end of the input (`Ctrl+K`).
     pub fn delete_to_line_end(&mut self) -> bool {
-        self.preedit = None;
-        self.anchor = None;
-        if self.cursor >= self.text.len() {
+        self.phase.clear_preedit();
+        let cursor = self.cursor();
+        self.phase = EditPhase::Idle(SelectionState::Caret(cursor));
+        if cursor >= self.text.len() {
             return false;
         }
-        self.text.truncate(self.cursor);
-        self.history_cursor = None;
+        self.text.truncate(cursor);
+        self.history_browse = HistoryBrowse::Editing;
         true
     }
 
     pub fn move_left(&mut self, extend_selection: bool) {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if !extend_selection && let Some(range) = self.selected_range() {
-            self.cursor = range.start;
-            self.anchor = None;
+            self.phase = EditPhase::Idle(SelectionState::Caret(range.start));
             return;
         }
-        self.prepare_motion(extend_selection);
-        self.cursor = prev_char_boundary(&self.text, self.cursor);
-        self.collapse_empty_selection();
+        let next = prev_char_boundary(&self.text, self.cursor());
+        self.apply_motion(next, extend_selection);
     }
 
     pub fn move_right(&mut self, extend_selection: bool) {
-        self.preedit = None;
+        self.phase.clear_preedit();
         if !extend_selection && let Some(range) = self.selected_range() {
-            self.cursor = range.end;
-            self.anchor = None;
+            self.phase = EditPhase::Idle(SelectionState::Caret(range.end));
             return;
         }
-        self.prepare_motion(extend_selection);
-        self.cursor = next_char_boundary(&self.text, self.cursor);
-        self.collapse_empty_selection();
+        let next = next_char_boundary(&self.text, self.cursor());
+        self.apply_motion(next, extend_selection);
     }
 
     pub fn move_word_left(&mut self, extend_selection: bool) {
-        self.preedit = None;
-        self.prepare_motion(extend_selection);
-        self.cursor = prev_word_boundary(&self.text, self.cursor);
-        self.collapse_empty_selection();
+        self.phase.clear_preedit();
+        let next = prev_word_boundary(&self.text, self.cursor());
+        self.apply_motion(next, extend_selection);
     }
 
     pub fn move_word_right(&mut self, extend_selection: bool) {
-        self.preedit = None;
-        self.prepare_motion(extend_selection);
-        self.cursor = next_word_boundary(&self.text, self.cursor);
-        self.collapse_empty_selection();
+        self.phase.clear_preedit();
+        let next = next_word_boundary(&self.text, self.cursor());
+        self.apply_motion(next, extend_selection);
     }
 
     pub fn move_home(&mut self, extend_selection: bool) {
-        self.preedit = None;
-        self.prepare_motion(extend_selection);
-        self.cursor = 0;
-        self.collapse_empty_selection();
+        self.phase.clear_preedit();
+        self.apply_motion(0, extend_selection);
     }
 
     pub fn move_end(&mut self, extend_selection: bool) {
-        self.preedit = None;
-        self.prepare_motion(extend_selection);
-        self.cursor = self.text.len();
-        self.collapse_empty_selection();
+        self.phase.clear_preedit();
+        let end = self.text.len();
+        self.apply_motion(end, extend_selection);
     }
 
     /// Moves the caret to the closest valid UTF-8 boundary at or before `byte_index`.
     pub fn set_cursor_byte(&mut self, byte_index: usize, extend_selection: bool) {
-        self.preedit = None;
-        self.prepare_motion(extend_selection);
-        let clamped = byte_index.min(self.text.len());
-        self.cursor = floor_char_boundary(&self.text, clamped);
-        self.collapse_empty_selection();
+        self.phase.clear_preedit();
+        let clamped = floor_char_boundary(&self.text, byte_index.min(self.text.len()));
+        self.apply_motion(clamped, extend_selection);
     }
 
-    /// Updates IME preedit text (empty string clears active preedit).
+    /// Updates IME preedit text (empty string clears active preedit; non-empty preedit replaces any selection).
     pub fn set_preedit(&mut self, text: String, cursor_range: Option<Range<usize>>) {
-        if text.is_empty() {
-            self.preedit = None;
-        } else {
-            let clamped = cursor_range.map(|r| {
-                let start = floor_char_boundary(&text, r.start.min(text.len()));
-                let end = floor_char_boundary(&text, r.end.min(text.len())).max(start);
-                start..end
-            });
-            self.preedit = Some(ImePreedit {
-                text,
-                cursor_range: clamped,
-            });
-        }
+        let Some(preedit) = ImePreedit::new(text, cursor_range) else {
+            self.clear_preedit();
+            return;
+        };
+        // Starting composition clears any active selection so preedit and selection never coexist.
+        let cursor = self.cursor();
+        self.phase = EditPhase::Composing { cursor, preedit };
     }
 
     /// Commits IME text (replacing any preedit and active selection).
     pub fn commit_preedit(&mut self, committed: &str) {
-        self.preedit = None;
+        self.phase.clear_preedit();
         self.insert_str(committed);
     }
 
     pub fn clear_preedit(&mut self) {
-        self.preedit = None;
+        self.phase.clear_preedit();
     }
 
     #[must_use]
     pub fn preedit(&self) -> Option<&ImePreedit> {
-        self.preedit.as_ref()
+        self.phase.preedit()
     }
 
     /// Returns the combined visual string (committed text with active IME preedit spliced in)
     /// and the visual caret byte offset.
     #[must_use]
     pub fn display_text(&self) -> (String, usize) {
-        let Some(preedit) = &self.preedit else {
-            return (self.text.clone(), self.cursor);
+        let EditPhase::Composing { cursor, preedit } = &self.phase else {
+            return (self.text.clone(), self.cursor());
         };
         let mut combined = String::with_capacity(self.text.len() + preedit.text.len());
-        combined.push_str(&self.text[..self.cursor]);
+        combined.push_str(&self.text[..*cursor]);
         combined.push_str(&preedit.text);
-        combined.push_str(&self.text[self.cursor..]);
+        combined.push_str(&self.text[*cursor..]);
         let preedit_caret = preedit
             .cursor_range
             .as_ref()
             .map_or(preedit.text.len(), |r| r.end);
-        (combined, self.cursor + preedit_caret)
+        (combined, *cursor + preedit_caret)
     }
 
     /// Records a submitted value into input history (deduplicating consecutive identical entries).
@@ -390,11 +528,11 @@ impl TextInput {
             return;
         }
         if self.history.last().is_some_and(|last| last == &entry) {
-            self.history_cursor = None;
+            self.history_browse = HistoryBrowse::Editing;
             return;
         }
         self.history.push(entry);
-        self.history_cursor = None;
+        self.history_browse = HistoryBrowse::Editing;
     }
 
     /// Navigates backward into input history, preserving any unsent draft.
@@ -402,52 +540,69 @@ impl TextInput {
         if self.history.is_empty() {
             return false;
         }
-        let next_idx = match self.history_cursor {
-            None => {
-                self.draft_before_history = self.text.clone();
-                self.history.len() - 1
+        let next_state = match std::mem::take(&mut self.history_browse) {
+            HistoryBrowse::Editing => HistoryBrowse::Browsing {
+                index: self.history.len() - 1,
+                saved_draft: self.text.clone(),
+            },
+            HistoryBrowse::Browsing {
+                index: 0,
+                saved_draft,
+            } => {
+                self.history_browse = HistoryBrowse::Browsing {
+                    index: 0,
+                    saved_draft,
+                };
+                return false;
             }
-            Some(0) => return false,
-            Some(i) => i - 1,
+            HistoryBrowse::Browsing { index, saved_draft } => HistoryBrowse::Browsing {
+                index: index - 1,
+                saved_draft,
+            },
         };
-        self.history_cursor = Some(next_idx);
-        self.text = self.history[next_idx].clone();
-        self.cursor = self.text.len();
-        self.anchor = None;
-        self.preedit = None;
+        let HistoryBrowse::Browsing { index, .. } = &next_state else {
+            return false;
+        };
+        let Some(entry) = self.history.get(*index) else {
+            self.history_browse = HistoryBrowse::Editing;
+            return false;
+        };
+        self.text = entry.clone();
+        self.phase = EditPhase::Idle(SelectionState::Caret(self.text.len()));
+        self.history_browse = next_state;
         true
     }
 
     /// Navigates forward through input history, restoring the saved draft at the end.
     pub fn history_next(&mut self) -> bool {
-        let Some(idx) = self.history_cursor else {
+        let HistoryBrowse::Browsing { index, saved_draft } =
+            std::mem::take(&mut self.history_browse)
+        else {
             return false;
         };
-        if idx + 1 < self.history.len() {
-            let next_idx = idx + 1;
-            self.history_cursor = Some(next_idx);
-            self.text = self.history[next_idx].clone();
+        if let Some(next_entry) = self.history.get(index + 1) {
+            self.text = next_entry.clone();
+            self.history_browse = HistoryBrowse::Browsing {
+                index: index + 1,
+                saved_draft,
+            };
         } else {
-            self.history_cursor = None;
-            self.text = std::mem::take(&mut self.draft_before_history);
+            self.text = saved_draft;
+            self.history_browse = HistoryBrowse::Editing;
         }
-        self.cursor = self.text.len();
-        self.anchor = None;
-        self.preedit = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(self.text.len()));
         true
     }
 
     /// Applies an autocomplete replacement over `replace_range` (clamped to char boundaries)
     /// and places the caret directly after the inserted completion.
     pub fn apply_completion(&mut self, replacement: &str, replace_range: Range<usize>) {
-        self.preedit = None;
-        self.anchor = None;
         let start = floor_char_boundary(&self.text, replace_range.start.min(self.text.len()));
         let end =
             floor_char_boundary(&self.text, replace_range.end.min(self.text.len())).max(start);
         self.text.replace_range(start..end, replacement);
-        self.cursor = start + replacement.len();
-        self.history_cursor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(start + replacement.len()));
+        self.history_browse = HistoryBrowse::Editing;
     }
 
     fn delete_selected_internal(&mut self) -> bool {
@@ -455,23 +610,21 @@ impl TextInput {
             return false;
         };
         self.text.replace_range(range.clone(), "");
-        self.cursor = range.start;
-        self.anchor = None;
+        self.phase = EditPhase::Idle(SelectionState::Caret(range.start));
         true
     }
 
-    fn prepare_motion(&mut self, extend_selection: bool) {
-        if extend_selection {
-            self.anchor.get_or_insert(self.cursor);
+    fn apply_motion(&mut self, next_cursor: usize, extend_selection: bool) {
+        let next_sel = if extend_selection {
+            let anchor = match self.phase {
+                EditPhase::Idle(sel) => sel.anchor().unwrap_or_else(|| sel.cursor()),
+                EditPhase::Composing { cursor, .. } => cursor,
+            };
+            SelectionState::from_endpoints(anchor, next_cursor)
         } else {
-            self.anchor = None;
-        }
-    }
-
-    fn collapse_empty_selection(&mut self) {
-        if self.anchor == Some(self.cursor) {
-            self.anchor = None;
-        }
+            SelectionState::Caret(next_cursor)
+        };
+        self.phase = EditPhase::Idle(next_sel);
     }
 }
 
@@ -484,21 +637,22 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
+    let clamped = floor_char_boundary(s, idx);
+    if clamped == 0 {
         return 0;
     }
-    s[..idx]
+    s[..clamped]
         .char_indices()
         .next_back()
         .map_or(0, |(pos, _)| pos)
 }
 
 fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
+    let clamped = floor_char_boundary(s, idx);
+    let Some(ch) = s[clamped..].chars().next() else {
         return s.len();
-    }
-    let ch = s[idx..].chars().next().expect("idx < s.len()");
-    idx + ch.len_utf8()
+    };
+    clamped + ch.len_utf8()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -506,11 +660,13 @@ fn is_word_char(c: char) -> bool {
 }
 
 fn prev_word_boundary(s: &str, idx: usize) -> usize {
-    let mut pos = idx;
+    let mut pos = floor_char_boundary(s, idx);
     // Skip trailing whitespace / punctuation before the word.
     while pos > 0 {
         let prev = prev_char_boundary(s, pos);
-        let ch = s[prev..pos].chars().next().unwrap();
+        let Some(ch) = s[prev..pos].chars().next() else {
+            break;
+        };
         if is_word_char(ch) {
             break;
         }
@@ -519,7 +675,9 @@ fn prev_word_boundary(s: &str, idx: usize) -> usize {
     // Consume word characters.
     while pos > 0 {
         let prev = prev_char_boundary(s, pos);
-        let ch = s[prev..pos].chars().next().unwrap();
+        let Some(ch) = s[prev..pos].chars().next() else {
+            break;
+        };
         if !is_word_char(ch) {
             break;
         }
@@ -529,11 +687,13 @@ fn prev_word_boundary(s: &str, idx: usize) -> usize {
 }
 
 fn next_word_boundary(s: &str, idx: usize) -> usize {
-    let mut pos = idx;
+    let mut pos = floor_char_boundary(s, idx);
     // Skip leading non-word chars.
     while pos < s.len() {
         let next = next_char_boundary(s, pos);
-        let ch = s[pos..next].chars().next().unwrap();
+        let Some(ch) = s[pos..next].chars().next() else {
+            break;
+        };
         if is_word_char(ch) {
             break;
         }
@@ -542,7 +702,9 @@ fn next_word_boundary(s: &str, idx: usize) -> usize {
     // Consume word chars.
     while pos < s.len() {
         let next = next_char_boundary(s, pos);
-        let ch = s[pos..next].chars().next().unwrap();
+        let Some(ch) = s[pos..next].chars().next() else {
+            break;
+        };
         if !is_word_char(ch) {
             break;
         }
@@ -553,7 +715,7 @@ fn next_word_boundary(s: &str, idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::TextInput;
+    use super::{EditPhase, HistoryBrowse, SelectionState, TextInput};
 
     #[test]
     fn utf8_editing_and_selection_never_panic() {
@@ -603,10 +765,19 @@ mod tests {
     }
 
     #[test]
-    fn ime_preedit_and_commit_display_cleanly() {
+    fn ime_preedit_clears_selection_and_commits_cleanly() {
         let mut input = TextInput::with_value("", "ab");
+        input.select_all();
+        assert!(matches!(
+            input.edit_phase(),
+            EditPhase::Idle(SelectionState::Range { .. })
+        ));
         input.move_left(false);
+        input.move_right(true);
         input.set_preedit("かん".into(), Some(0..3));
+        // Active selection is cleared when entering Composing phase.
+        assert!(input.selected_range().is_none());
+        assert!(matches!(input.edit_phase(), EditPhase::Composing { .. }));
         let (display, caret) = input.display_text();
         assert_eq!(display, "aかんb");
         assert_eq!(caret, 1 + 3);
@@ -617,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn history_and_completion_preserve_draft() {
+    fn history_and_completion_preserve_and_drop_draft_cleanly() {
         let mut input = TextInput::new("");
         input.push_history("first");
         input.push_history("second");
@@ -626,6 +797,10 @@ mod tests {
 
         assert!(input.history_prev());
         assert_eq!(input.text(), "second");
+        assert!(matches!(
+            input.history_browse(),
+            HistoryBrowse::Browsing { .. }
+        ));
         assert!(input.history_prev());
         assert_eq!(input.text(), "first");
         assert!(!input.history_prev());
@@ -634,6 +809,13 @@ mod tests {
         assert_eq!(input.text(), "second");
         assert!(input.history_next());
         assert_eq!(input.text(), "draft");
+        assert_eq!(input.history_browse(), &HistoryBrowse::Editing);
+        assert!(!input.history_next());
+
+        // Editing while browsing immediately drops the saved draft.
+        assert!(input.history_prev());
+        input.insert_str(" edited");
+        assert_eq!(input.history_browse(), &HistoryBrowse::Editing);
         assert!(!input.history_next());
 
         input.set_text("/sn");

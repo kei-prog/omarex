@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -65,17 +65,73 @@ pub enum WaylandDndEvent {
     },
 }
 
+/// Registry tracking all spawned `omarex-dnd-read` threads so [`WaylandDndHandle::drop`]
+/// can guarantee zero active threads touch `WlDataOffer`/`Connection` after `wl_display` drops.
+struct ReaderThreadRegistry {
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ReaderThreadRegistry {
+    fn new() -> Self {
+        Self {
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, handle: JoinHandle<()>) {
+        let mut finished = Vec::new();
+        {
+            let mut guard = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < guard.len() {
+                if guard[idx].is_finished() {
+                    finished.push(guard.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            guard.push(handle);
+        }
+        for done in finished {
+            let _ = done.join();
+        }
+    }
+
+    fn join_all(&self) {
+        loop {
+            let batch: Vec<JoinHandle<()>> = {
+                let mut guard = self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// Owned handle keeping the native Wayland DnD thread alive until window shutdown.
 pub struct WaylandDndHandle {
     shutdown: Arc<AtomicBool>,
     shutdown_tx: OwnedFd,
+    current_drag_gen: Arc<AtomicU64>,
+    readers: Arc<ReaderThreadRegistry>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WaylandDndHandle {
     /// Attaches a native Wayland `wl_data_device` DnD listener to a `winit` window.
     ///
-    /// Returns `Ok(None)` cleanly on X11 or if the compositor does not advertise
+    /// Returns `None` cleanly on X11 or if the compositor does not advertise
     /// `wl_data_device_manager`.
     pub fn attach<W, F>(window: &W, on_event: F) -> Option<Self>
     where
@@ -92,14 +148,25 @@ impl WaylandDndHandle {
         };
 
         // SAFETY: `display_ptr` comes from `winit`'s live Wayland display and remains valid until
-        // after `WaylandDndHandle::drop` joins the thread and drops `Connection` in `shutdown_gracefully`.
+        // after `WaylandDndHandle::drop` joins both `omarex-wl-dnd` AND all `omarex-dnd-read`
+        // threads, dropping every `WlDataOffer` and `Connection` before `wl_display` is destroyed.
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
         let conn = Connection::from_backend(backend);
         let mut event_queue: EventQueue<DndState> = conn.new_event_queue();
         let qh = event_queue.handle();
 
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let current_drag_gen = Arc::new(AtomicU64::new(0));
+        let readers = Arc::new(ReaderThreadRegistry::new());
         let callback: Arc<dyn Fn(WaylandDndEvent) + Send + Sync> = Arc::new(on_event);
-        let mut state = DndState::new(surface_ptr, conn.clone(), callback);
+        let mut state = DndState::new(
+            surface_ptr,
+            conn.clone(),
+            callback,
+            Arc::clone(&shutdown),
+            Arc::clone(&current_drag_gen),
+            Arc::clone(&readers),
+        );
 
         let registry = conn.display().get_registry(&qh, ());
         state.registry = Some(registry);
@@ -128,7 +195,6 @@ impl WaylandDndHandle {
             }
         };
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
 
         tracing::info!(
@@ -146,6 +212,8 @@ impl WaylandDndHandle {
         Some(Self {
             shutdown,
             shutdown_tx,
+            current_drag_gen,
+            readers,
             thread: Some(thread),
         })
     }
@@ -154,10 +222,15 @@ impl WaylandDndHandle {
 impl Drop for WaylandDndHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.current_drag_gen.store(0, Ordering::Release);
         let _ = rustix::io::write(&self.shutdown_tx, &[1u8]);
+        // Join the Wayland dispatch loop first so no new `omarex-dnd-read` thread can be spawned.
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        // Join ALL in-flight `omarex-dnd-read` workers BEFORE returning so no thread can ever
+        // access `WlDataOffer` or `Connection` after `winit` destroys the foreign `wl_display`.
+        self.readers.join_all();
     }
 }
 
@@ -265,29 +338,949 @@ fn run_dnd_loop(
 }
 
 // ============================================================================
-// Wayland Protocol State & Dispatch Handlers
+// Explicit Wayland DnD State Machine & `WaylandDnd.tla` Conformance Model
 // ============================================================================
 
-struct ActiveDndOffer {
-    offer: WlDataOffer,
-    serial: u32,
-    x: f32,
-    y: f32,
-    accepted_mime: Option<String>,
+/// Pure explicit state machine and `WaylandDnd.tla` trace model shared by the live
+/// `wayland-client` dispatcher and conformance tests.
+pub mod dnd_fsm {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use wayland_client::protocol::wl_data_offer::WlDataOffer;
+
+    /// Explicit lifecycle state of the active Wayland DnD offer hovering over our target surface.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum DndOfferState<O = WlDataOffer> {
+        /// No offer is currently hovering over our target `wl_surface`.
+        Idle,
+        /// An offer entered our target surface, but no supported MIME has been accepted yet.
+        HoveringUnaccepted {
+            drag_id: u64,
+            offer: O,
+            serial: u32,
+            x: f32,
+            y: f32,
+        },
+        /// An offer entered our target surface and an accepted MIME was negotiated.
+        HoveringAccepted {
+            drag_id: u64,
+            offer: O,
+            serial: u32,
+            x: f32,
+            y: f32,
+            mime: String,
+        },
+    }
+
+    /// Parameters describing a compositor `wl_data_device::Event::Enter`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EnterParams<O> {
+        pub drag_id: u64,
+        pub offer: Option<O>,
+        pub is_target_surface: bool,
+        pub serial: u32,
+        pub x: f32,
+        pub y: f32,
+        pub best_mime: Option<String>,
+    }
+
+    /// Side effects produced by transitioning [`DndOfferState`] on `Enter`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EnterOutcome<O> {
+        /// Prior offer replaced by this `Enter` (must be destroyed).
+        pub replaced_offer: Option<O>,
+        /// Incoming offer targeting a different surface (must be destroyed).
+        pub rejected_new_offer: Option<O>,
+        /// Whether the replaced prior state was `HoveringAccepted`.
+        pub prev_was_accepted: bool,
+        /// Drag generation of the replaced `HoveringAccepted` offer, if any.
+        pub prev_accepted_drag_id: Option<u64>,
+        /// Whether the new offer entered our target surface.
+        pub entered_target: bool,
+        /// Accepted MIME for the new target offer, if any.
+        pub accepted_mime: Option<String>,
+    }
+
+    /// Side effects produced by re-negotiating an active offer after late `wl_data_offer::Offer`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum OfferNegotiateOutcome {
+        Unchanged,
+        Accepted {
+            drag_id: u64,
+            serial: u32,
+            x: f32,
+            y: f32,
+            mime: String,
+        },
+        Unaccepted {
+            drag_id: u64,
+            serial: u32,
+        },
+    }
+
+    /// Side effects produced by transitioning [`DndOfferState`] on `Leave`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum LeaveOutcome<O> {
+        /// Already `Idle` (e.g. another OS window's drag left) — suppress spurious `Leave`.
+        Idle,
+        /// Was `HoveringUnaccepted` — destroy offer without emitting UI `Leave`.
+        Unaccepted { offer: O },
+        /// Was `HoveringAccepted` — destroy offer and emit UI `Leave` for `drag_id`.
+        Accepted { drag_id: u64, offer: O },
+    }
+
+    /// Side effects produced by transitioning [`DndOfferState`] on `Drop`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum DropOutcome<O> {
+        /// Already `Idle` — suppress spurious `Leave`.
+        Idle,
+        /// Was `HoveringUnaccepted` — destroy offer WITHOUT receiving or finishing!
+        Unaccepted { offer: O },
+        /// Was `HoveringAccepted` — receive the accepted MIME on an off-thread reader.
+        Accepted {
+            drag_id: u64,
+            offer: O,
+            x: f32,
+            y: f32,
+            mime: String,
+        },
+    }
+
+    /// Decision computed atomically when an `omarex-dnd-read` worker completes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ReaderFinishDecision {
+        /// Whether `wl_data_offer::finish()` is permitted (`has_payload && was_accepted`).
+        pub should_call_finish: bool,
+        /// Whether this reader cleared `active_hover_gen` (`drop_drag_id -> 0`).
+        pub cleared_ui_hover: bool,
+        /// Whether to invoke callback with `WaylandDndEvent::Drop`.
+        pub should_emit_drop: bool,
+        /// Whether to invoke callback with `WaylandDndEvent::Leave`.
+        pub should_emit_leave: bool,
+    }
+
+    /// Computes exact protocol and callback actions when a drop reader thread finishes.
+    #[must_use]
+    pub fn reader_finish_decision(
+        has_payload: bool,
+        was_accepted: bool,
+        drop_drag_id: u64,
+        active_hover_gen: &AtomicU64,
+        shutdown: &AtomicBool,
+    ) -> ReaderFinishDecision {
+        let should_call_finish = has_payload && was_accepted;
+        let cleared_ui_hover = active_hover_gen
+            .compare_exchange(drop_drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        let is_shutting_down = shutdown.load(Ordering::Acquire);
+        ReaderFinishDecision {
+            should_call_finish,
+            cleared_ui_hover,
+            should_emit_drop: has_payload && !is_shutting_down,
+            should_emit_leave: !has_payload && !is_shutting_down && cleared_ui_hover,
+        }
+    }
+
+    impl<O> DndOfferState<O> {
+        #[must_use]
+        pub fn is_idle(&self) -> bool {
+            matches!(self, Self::Idle)
+        }
+
+        #[must_use]
+        pub fn is_accepted(&self) -> bool {
+            matches!(self, Self::HoveringAccepted { .. })
+        }
+
+        #[must_use]
+        pub fn drag_id(&self) -> Option<u64> {
+            match self {
+                Self::Idle => None,
+                Self::HoveringUnaccepted { drag_id, .. }
+                | Self::HoveringAccepted { drag_id, .. } => Some(*drag_id),
+            }
+        }
+
+        #[must_use]
+        pub fn offer(&self) -> Option<&O> {
+            match self {
+                Self::Idle => None,
+                Self::HoveringUnaccepted { offer, .. } | Self::HoveringAccepted { offer, .. } => {
+                    Some(offer)
+                }
+            }
+        }
+
+        #[must_use]
+        pub fn accepted_mime(&self) -> Option<&str> {
+            match self {
+                Self::HoveringAccepted { mime, .. } => Some(mime.as_str()),
+                Self::Idle | Self::HoveringUnaccepted { .. } => None,
+            }
+        }
+
+        pub fn on_enter(&mut self, params: EnterParams<O>) -> EnterOutcome<O> {
+            let prev = std::mem::replace(self, Self::Idle);
+            let (replaced_offer, prev_was_accepted, prev_accepted_drag_id) = match prev {
+                Self::Idle => (None, false, None),
+                Self::HoveringUnaccepted { offer, .. } => (Some(offer), false, None),
+                Self::HoveringAccepted { drag_id, offer, .. } => (Some(offer), true, Some(drag_id)),
+            };
+
+            let Some(offer) = params.offer else {
+                return EnterOutcome {
+                    replaced_offer,
+                    rejected_new_offer: None,
+                    prev_was_accepted,
+                    prev_accepted_drag_id,
+                    entered_target: false,
+                    accepted_mime: None,
+                };
+            };
+
+            if !params.is_target_surface {
+                return EnterOutcome {
+                    replaced_offer,
+                    rejected_new_offer: Some(offer),
+                    prev_was_accepted,
+                    prev_accepted_drag_id,
+                    entered_target: false,
+                    accepted_mime: None,
+                };
+            }
+
+            match params.best_mime {
+                Some(mime) => {
+                    *self = Self::HoveringAccepted {
+                        drag_id: params.drag_id,
+                        offer,
+                        serial: params.serial,
+                        x: params.x,
+                        y: params.y,
+                        mime: mime.clone(),
+                    };
+                    EnterOutcome {
+                        replaced_offer,
+                        rejected_new_offer: None,
+                        prev_was_accepted,
+                        prev_accepted_drag_id,
+                        entered_target: true,
+                        accepted_mime: Some(mime),
+                    }
+                }
+                None => {
+                    *self = Self::HoveringUnaccepted {
+                        drag_id: params.drag_id,
+                        offer,
+                        serial: params.serial,
+                        x: params.x,
+                        y: params.y,
+                    };
+                    EnterOutcome {
+                        replaced_offer,
+                        rejected_new_offer: None,
+                        prev_was_accepted,
+                        prev_accepted_drag_id,
+                        entered_target: true,
+                        accepted_mime: None,
+                    }
+                }
+            }
+        }
+
+        pub fn on_offer_negotiate(&mut self, best_mime: Option<String>) -> OfferNegotiateOutcome {
+            match std::mem::replace(self, Self::Idle) {
+                Self::Idle => OfferNegotiateOutcome::Unchanged,
+                Self::HoveringUnaccepted {
+                    drag_id,
+                    offer,
+                    serial,
+                    x,
+                    y,
+                } => match best_mime {
+                    Some(mime) => {
+                        *self = Self::HoveringAccepted {
+                            drag_id,
+                            offer,
+                            serial,
+                            x,
+                            y,
+                            mime: mime.clone(),
+                        };
+                        OfferNegotiateOutcome::Accepted {
+                            drag_id,
+                            serial,
+                            x,
+                            y,
+                            mime,
+                        }
+                    }
+                    None => {
+                        *self = Self::HoveringUnaccepted {
+                            drag_id,
+                            offer,
+                            serial,
+                            x,
+                            y,
+                        };
+                        OfferNegotiateOutcome::Unchanged
+                    }
+                },
+                Self::HoveringAccepted {
+                    drag_id,
+                    offer,
+                    serial,
+                    x,
+                    y,
+                    mime: prev_mime,
+                } => {
+                    if best_mime.as_deref() == Some(prev_mime.as_str()) {
+                        *self = Self::HoveringAccepted {
+                            drag_id,
+                            offer,
+                            serial,
+                            x,
+                            y,
+                            mime: prev_mime,
+                        };
+                        OfferNegotiateOutcome::Unchanged
+                    } else if let Some(new_mime) = best_mime {
+                        *self = Self::HoveringAccepted {
+                            drag_id,
+                            offer,
+                            serial,
+                            x,
+                            y,
+                            mime: new_mime.clone(),
+                        };
+                        OfferNegotiateOutcome::Accepted {
+                            drag_id,
+                            serial,
+                            x,
+                            y,
+                            mime: new_mime,
+                        }
+                    } else {
+                        *self = Self::HoveringUnaccepted {
+                            drag_id,
+                            offer,
+                            serial,
+                            x,
+                            y,
+                        };
+                        OfferNegotiateOutcome::Unaccepted { drag_id, serial }
+                    }
+                }
+            }
+        }
+
+        pub fn on_motion(&mut self, x: f32, y: f32) -> Option<(f32, f32, String)> {
+            match self {
+                Self::Idle => None,
+                Self::HoveringUnaccepted { x: ox, y: oy, .. } => {
+                    *ox = x;
+                    *oy = y;
+                    None
+                }
+                Self::HoveringAccepted {
+                    x: ox, y: oy, mime, ..
+                } => {
+                    *ox = x;
+                    *oy = y;
+                    Some((x, y, mime.clone()))
+                }
+            }
+        }
+
+        pub fn on_leave(&mut self) -> LeaveOutcome<O> {
+            match std::mem::replace(self, Self::Idle) {
+                Self::Idle => LeaveOutcome::Idle,
+                Self::HoveringUnaccepted { offer, .. } => LeaveOutcome::Unaccepted { offer },
+                Self::HoveringAccepted { drag_id, offer, .. } => {
+                    LeaveOutcome::Accepted { drag_id, offer }
+                }
+            }
+        }
+
+        pub fn on_drop(&mut self) -> DropOutcome<O> {
+            match std::mem::replace(self, Self::Idle) {
+                Self::Idle => DropOutcome::Idle,
+                Self::HoveringUnaccepted { offer, .. } => DropOutcome::Unaccepted { offer },
+                Self::HoveringAccepted {
+                    drag_id,
+                    offer,
+                    x,
+                    y,
+                    mime,
+                    ..
+                } => DropOutcome::Accepted {
+                    drag_id,
+                    offer,
+                    x,
+                    y,
+                    mime,
+                },
+            }
+        }
+    }
+
+    /// Lifecycle state of [`super::WaylandDndHandle`] matching `WaylandDnd.tla`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HandleLifecycle {
+        Attached,
+        Dropping,
+        Dropped,
+    }
+
+    impl HandleLifecycle {
+        #[must_use]
+        pub const fn as_tla_str(self) -> &'static str {
+            match self {
+                Self::Attached => "Attached",
+                Self::Dropping => "Dropping",
+                Self::Dropped => "Dropped",
+            }
+        }
+    }
+
+    /// Observable protocol & UI events emitted by [`DndProtocolModel`].
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ModelDndEvent {
+        Hover {
+            drag_id: u64,
+            x: f32,
+            y: f32,
+            mime: String,
+        },
+        Leave,
+        Drop {
+            drag_id: u64,
+            x: f32,
+            y: f32,
+        },
+        OfferFinish {
+            drag_id: u64,
+        },
+        OfferDestroy {
+            offer_id: u64,
+        },
+    }
+
+    /// Pure deterministic driver over [`DndOfferState`] and [`reader_finish_decision`]
+    /// with optional JSONL trace recording for `everystate conform` against `WaylandDnd.tla`.
+    pub struct DndProtocolModel {
+        next_drag_id: u64,
+        display_alive: bool,
+        handle_state: HandleLifecycle,
+        offer_state: DndOfferState<u64>,
+        active_has_mime: bool,
+        active_hover_gen: AtomicU64,
+        shutdown: AtomicBool,
+        readers: Vec<(u64, bool)>,
+        uaf_occurred: bool,
+        invalid_finish_occurred: bool,
+        stale_leave_clobbered: bool,
+        stuck_hover_on_reenter: bool,
+        emitted_events: Vec<ModelDndEvent>,
+        trace: Option<Vec<serde_json::Value>>,
+    }
+
+    impl Default for DndProtocolModel {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl DndProtocolModel {
+        #[must_use]
+        pub fn new() -> Self {
+            Self {
+                next_drag_id: 1,
+                display_alive: true,
+                handle_state: HandleLifecycle::Attached,
+                offer_state: DndOfferState::Idle,
+                active_has_mime: false,
+                active_hover_gen: AtomicU64::new(0),
+                shutdown: AtomicBool::new(false),
+                readers: Vec::new(),
+                uaf_occurred: false,
+                invalid_finish_occurred: false,
+                stale_leave_clobbered: false,
+                stuck_hover_on_reenter: false,
+                emitted_events: Vec::new(),
+                trace: None,
+            }
+        }
+
+        /// Creates a new model with JSONL trace recording enabled and logs the initial state.
+        #[must_use]
+        pub fn new_with_trace() -> Self {
+            let mut model = Self::new();
+            model.enable_trace();
+            model
+        }
+
+        /// Enables JSONL trace recording, emitting the current state as the initial observation.
+        pub fn enable_trace(&mut self) {
+            let init = serde_json::json!({ "state": self.snapshot_json() });
+            self.trace = Some(vec![init]);
+        }
+
+        fn snapshot_json(&self) -> serde_json::Value {
+            let readers_json: Vec<serde_json::Value> = self
+                .readers
+                .iter()
+                .map(|&(id, acc)| serde_json::json!([id, acc]))
+                .collect();
+            serde_json::json!({
+                "nextDragId": self.next_drag_id,
+                "displayAlive": self.display_alive,
+                "handleState": self.handle_state.as_tla_str(),
+                "activeDragId": self.offer_state.drag_id().unwrap_or(0),
+                "activeAccepted": self.offer_state.is_accepted(),
+                "activeHasMime": self.active_has_mime,
+                "uiHoverDrag": self.active_hover_gen.load(Ordering::Acquire),
+                "readers": readers_json,
+                "uafOccurred": self.uaf_occurred,
+                "invalidFinishOccurred": self.invalid_finish_occurred,
+                "staleLeaveClobbered": self.stale_leave_clobbered,
+                "stuckHoverOnReenter": self.stuck_hover_on_reenter,
+            })
+        }
+
+        fn record_action(&mut self, action: &str) {
+            if self.trace.is_none() {
+                return;
+            }
+            let state = self.snapshot_json();
+            if let Some(ref mut trace) = self.trace {
+                trace.push(serde_json::json!({
+                    "action": action,
+                    "state": state,
+                }));
+            }
+        }
+
+        /// Records an observation for a `\E`-quantified parameterized action in `WaylandDnd.tla`
+        /// (`ReaderFinishOk(r)` / `ReaderFinishFail(r)`). `everystate conform` checks quantified
+        /// actions via `Next` against the full `state` snapshot when `"action"` is omitted.
+        fn record_quantified_step(&mut self, label: &str, args: serde_json::Value) {
+            if self.trace.is_none() {
+                return;
+            }
+            let state = self.snapshot_json();
+            if let Some(ref mut trace) = self.trace {
+                trace.push(serde_json::json!({
+                    "label": label,
+                    "args": args,
+                    "state": state,
+                }));
+            }
+        }
+
+        /// `WaylandDnd.tla` action `CompositorEnterWithMime`.
+        pub fn compositor_enter_with_mime(&mut self, mime: &str) -> bool {
+            if self.handle_state != HandleLifecycle::Attached {
+                return false;
+            }
+            let drag_id = self.next_drag_id;
+            self.next_drag_id = self.next_drag_id.saturating_add(1);
+            let outcome = self.offer_state.on_enter(EnterParams {
+                drag_id,
+                offer: Some(drag_id),
+                is_target_surface: true,
+                serial: drag_id as u32,
+                x: 10.0,
+                y: 20.0,
+                best_mime: Some(mime.to_owned()),
+            });
+            if let Some(prev_id) = outcome.replaced_offer {
+                self.emitted_events
+                    .push(ModelDndEvent::OfferDestroy { offer_id: prev_id });
+            }
+            self.active_has_mime = true;
+            if let Some(accepted) = outcome.accepted_mime {
+                self.active_hover_gen.store(drag_id, Ordering::Release);
+                if !self.shutdown.load(Ordering::Acquire) {
+                    self.emitted_events.push(ModelDndEvent::Hover {
+                        drag_id,
+                        x: 10.0,
+                        y: 20.0,
+                        mime: accepted,
+                    });
+                }
+            }
+            self.record_action("CompositorEnterWithMime");
+            true
+        }
+
+        /// `WaylandDnd.tla` action `CompositorEnterWithoutMime`.
+        pub fn compositor_enter_without_mime(&mut self) -> bool {
+            if self.handle_state != HandleLifecycle::Attached {
+                return false;
+            }
+            let drag_id = self.next_drag_id;
+            self.next_drag_id = self.next_drag_id.saturating_add(1);
+            let outcome = self.offer_state.on_enter(EnterParams {
+                drag_id,
+                offer: Some(drag_id),
+                is_target_surface: true,
+                serial: drag_id as u32,
+                x: 10.0,
+                y: 20.0,
+                best_mime: None,
+            });
+            if let Some(prev_id) = outcome.replaced_offer {
+                self.emitted_events
+                    .push(ModelDndEvent::OfferDestroy { offer_id: prev_id });
+            }
+            self.active_has_mime = false;
+            let prev_hover = self.active_hover_gen.swap(0, Ordering::AcqRel);
+            if (outcome.prev_was_accepted || prev_hover != 0)
+                && !self.shutdown.load(Ordering::Acquire)
+            {
+                self.emitted_events.push(ModelDndEvent::Leave);
+            }
+            self.record_action("CompositorEnterWithoutMime");
+            true
+        }
+
+        /// Enters another surface or `None` offer (not a `WaylandDnd.tla` action; for unit tests).
+        pub fn compositor_enter_other_surface_or_none(&mut self, offer_id: Option<u64>) {
+            if self.handle_state != HandleLifecycle::Attached {
+                return;
+            }
+            let outcome = self.offer_state.on_enter(EnterParams {
+                drag_id: 0,
+                offer: offer_id,
+                is_target_surface: false,
+                serial: 0,
+                x: 0.0,
+                y: 0.0,
+                best_mime: None,
+            });
+            if let Some(prev_id) = outcome.replaced_offer {
+                self.emitted_events
+                    .push(ModelDndEvent::OfferDestroy { offer_id: prev_id });
+            }
+            if let Some(rej_id) = outcome.rejected_new_offer {
+                self.emitted_events
+                    .push(ModelDndEvent::OfferDestroy { offer_id: rej_id });
+            }
+            self.active_has_mime = false;
+            if let Some(prev_drag_id) = outcome.prev_accepted_drag_id {
+                let _ = self.active_hover_gen.compare_exchange(
+                    prev_drag_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                if !self.shutdown.load(Ordering::Acquire) {
+                    self.emitted_events.push(ModelDndEvent::Leave);
+                }
+            }
+        }
+
+        /// `WaylandDnd.tla` action `OfferMimeLate`.
+        pub fn offer_mime_late(&mut self, mime: &str) -> bool {
+            if self.handle_state != HandleLifecycle::Attached
+                || self.offer_state.is_idle()
+                || self.active_has_mime
+            {
+                return false;
+            }
+            match self.offer_state.on_offer_negotiate(Some(mime.to_owned())) {
+                OfferNegotiateOutcome::Accepted {
+                    drag_id,
+                    x,
+                    y,
+                    mime,
+                    ..
+                } => {
+                    self.active_has_mime = true;
+                    self.active_hover_gen.store(drag_id, Ordering::Release);
+                    if !self.shutdown.load(Ordering::Acquire) {
+                        self.emitted_events.push(ModelDndEvent::Hover {
+                            drag_id,
+                            x,
+                            y,
+                            mime,
+                        });
+                    }
+                }
+                OfferNegotiateOutcome::Unchanged | OfferNegotiateOutcome::Unaccepted { .. } => {
+                    return false;
+                }
+            }
+            self.record_action("OfferMimeLate");
+            true
+        }
+
+        /// `WaylandDnd.tla` action `CompositorLeave`.
+        pub fn compositor_leave(&mut self) -> bool {
+            if self.handle_state != HandleLifecycle::Attached || self.offer_state.is_idle() {
+                return false;
+            }
+            self.apply_leave();
+            self.record_action("CompositorLeave");
+            true
+        }
+
+        /// Applies `Leave` even when already `Idle` (for verifying no spurious `Leave` event).
+        pub fn compositor_leave_any_state(&mut self) {
+            if self.handle_state != HandleLifecycle::Attached {
+                return;
+            }
+            self.apply_leave();
+        }
+
+        fn apply_leave(&mut self) {
+            self.active_has_mime = false;
+            match self.offer_state.on_leave() {
+                LeaveOutcome::Idle => {}
+                LeaveOutcome::Unaccepted { offer } => {
+                    self.emitted_events
+                        .push(ModelDndEvent::OfferDestroy { offer_id: offer });
+                }
+                LeaveOutcome::Accepted { drag_id, offer } => {
+                    self.emitted_events
+                        .push(ModelDndEvent::OfferDestroy { offer_id: offer });
+                    let cleared = self
+                        .active_hover_gen
+                        .compare_exchange(drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if cleared && !self.shutdown.load(Ordering::Acquire) {
+                        self.emitted_events.push(ModelDndEvent::Leave);
+                    }
+                }
+            }
+        }
+
+        /// `WaylandDnd.tla` action `CompositorDrop`.
+        pub fn compositor_drop(&mut self) -> Option<(u64, bool)> {
+            if self.handle_state != HandleLifecycle::Attached || self.offer_state.is_idle() {
+                return None;
+            }
+            let spawned = self.apply_drop();
+            self.record_action("CompositorDrop");
+            spawned
+        }
+
+        /// Applies `Drop` even when already `Idle` (for verifying no spurious `Leave` event).
+        pub fn compositor_drop_any_state(&mut self) -> Option<(u64, bool)> {
+            if self.handle_state != HandleLifecycle::Attached {
+                return None;
+            }
+            self.apply_drop()
+        }
+
+        fn apply_drop(&mut self) -> Option<(u64, bool)> {
+            self.active_has_mime = false;
+            match self.offer_state.on_drop() {
+                DropOutcome::Idle => None,
+                DropOutcome::Unaccepted { offer } => {
+                    self.emitted_events
+                        .push(ModelDndEvent::OfferDestroy { offer_id: offer });
+                    None
+                }
+                DropOutcome::Accepted { drag_id, .. } => {
+                    let entry = (drag_id, true);
+                    if !self.readers.contains(&entry) {
+                        self.readers.push(entry);
+                        self.readers.sort_unstable();
+                    }
+                    Some(entry)
+                }
+            }
+        }
+
+        /// `WaylandDnd.tla` action `ReaderFinishOk(<<drag_id, was_accepted>>)`.
+        pub fn reader_finish_ok(&mut self, drag_id: u64) -> bool {
+            self.finish_reader(drag_id, true)
+        }
+
+        /// `WaylandDnd.tla` action `ReaderFinishFail(<<drag_id, was_accepted>>)`.
+        pub fn reader_finish_fail(&mut self, drag_id: u64) -> bool {
+            self.finish_reader(drag_id, false)
+        }
+
+        fn finish_reader(&mut self, drag_id: u64, has_payload: bool) -> bool {
+            let Some(pos) = self.readers.iter().position(|&(id, _)| id == drag_id) else {
+                return false;
+            };
+            let (_, was_accepted) = self.readers.remove(pos);
+
+            if !self.display_alive {
+                self.uaf_occurred = true;
+            }
+
+            let decision = reader_finish_decision(
+                has_payload,
+                was_accepted,
+                drag_id,
+                &self.active_hover_gen,
+                &self.shutdown,
+            );
+            if decision.should_call_finish {
+                if !was_accepted {
+                    self.invalid_finish_occurred = true;
+                }
+                self.emitted_events
+                    .push(ModelDndEvent::OfferFinish { drag_id });
+            }
+            self.emitted_events
+                .push(ModelDndEvent::OfferDestroy { offer_id: drag_id });
+
+            if decision.should_emit_drop {
+                self.emitted_events.push(ModelDndEvent::Drop {
+                    drag_id,
+                    x: 10.0,
+                    y: 20.0,
+                });
+            } else if decision.should_emit_leave {
+                self.emitted_events.push(ModelDndEvent::Leave);
+            }
+
+            let action = if has_payload {
+                "ReaderFinishOk"
+            } else {
+                "ReaderFinishFail"
+            };
+            self.record_quantified_step(action, serde_json::json!([[drag_id, was_accepted]]));
+            true
+        }
+
+        /// `WaylandDnd.tla` action `HandleBeginDrop`.
+        pub fn handle_begin_drop(&mut self) -> bool {
+            if self.handle_state != HandleLifecycle::Attached {
+                return false;
+            }
+            self.handle_state = HandleLifecycle::Dropping;
+            self.shutdown.store(true, Ordering::Release);
+            self.active_hover_gen.store(0, Ordering::Release);
+            match std::mem::replace(&mut self.offer_state, DndOfferState::Idle) {
+                DndOfferState::Idle => {}
+                DndOfferState::HoveringUnaccepted { offer, .. }
+                | DndOfferState::HoveringAccepted { offer, .. } => {
+                    self.emitted_events
+                        .push(ModelDndEvent::OfferDestroy { offer_id: offer });
+                }
+            }
+            self.active_has_mime = false;
+            self.record_action("HandleBeginDrop");
+            true
+        }
+
+        /// `WaylandDnd.tla` action `HandleFinishDrop` (blocks until all readers joined).
+        pub fn handle_finish_drop(&mut self) -> bool {
+            if self.handle_state != HandleLifecycle::Dropping || !self.readers.is_empty() {
+                return false;
+            }
+            self.handle_state = HandleLifecycle::Dropped;
+            self.record_action("HandleFinishDrop");
+            true
+        }
+
+        /// `WaylandDnd.tla` action `DisplayDestroy`.
+        pub fn display_destroy(&mut self) -> bool {
+            if self.handle_state != HandleLifecycle::Dropped || !self.display_alive {
+                return false;
+            }
+            self.display_alive = false;
+            self.record_action("DisplayDestroy");
+            true
+        }
+
+        #[must_use]
+        pub fn handle_state(&self) -> HandleLifecycle {
+            self.handle_state
+        }
+
+        #[must_use]
+        pub fn offer_state(&self) -> &DndOfferState<u64> {
+            &self.offer_state
+        }
+
+        #[must_use]
+        pub fn ui_hover_drag(&self) -> u64 {
+            self.active_hover_gen.load(Ordering::Acquire)
+        }
+
+        #[must_use]
+        pub fn display_alive(&self) -> bool {
+            self.display_alive
+        }
+
+        #[must_use]
+        pub fn active_readers(&self) -> &[(u64, bool)] {
+            &self.readers
+        }
+
+        #[must_use]
+        pub fn emitted_events(&self) -> &[ModelDndEvent] {
+            &self.emitted_events
+        }
+
+        pub fn take_emitted_events(&mut self) -> Vec<ModelDndEvent> {
+            std::mem::take(&mut self.emitted_events)
+        }
+
+        #[must_use]
+        pub fn has_safety_violation(&self) -> bool {
+            self.uaf_occurred
+                || self.invalid_finish_occurred
+                || self.stale_leave_clobbered
+                || self.stuck_hover_on_reenter
+        }
+
+        #[must_use]
+        pub fn trace_observations(&self) -> &[serde_json::Value] {
+            self.trace.as_deref().unwrap_or(&[])
+        }
+
+        /// Formats recorded trace observations as JSON Lines for `everystate conform`.
+        #[must_use]
+        pub fn to_jsonl(&self) -> String {
+            let mut out = String::new();
+            for entry in self.trace_observations() {
+                if let Ok(line) = serde_json::to_string(entry) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            out
+        }
+
+        /// Writes recorded JSONL observations to `path`.
+        pub fn write_jsonl(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::write(path, self.to_jsonl())
+        }
+    }
 }
+
+use dnd_fsm::{DndOfferState, DropOutcome, EnterParams, LeaveOutcome, OfferNegotiateOutcome};
+
+// ============================================================================
+// Wayland Protocol State & Dispatch Handlers
+// ============================================================================
 
 struct DndState {
     target_surface_ptr: usize,
     conn: Connection,
     callback: Arc<dyn Fn(WaylandDndEvent) + Send + Sync>,
+    shutdown: Arc<AtomicBool>,
+    current_drag_gen: Arc<AtomicU64>,
+    readers: Arc<ReaderThreadRegistry>,
+    next_drag_seq: u64,
     registry: Option<WlRegistry>,
     data_device_manager: Option<WlDataDeviceManager>,
     seats: Vec<(u32, WlSeat)>,
     data_devices: HashMap<u32, WlDataDevice>,
     /// Offered MIME types indexed by `WlDataOffer` `ObjectId`.
     offer_mimes: HashMap<ObjectId, Vec<String>>,
-    /// Currently hovered DnD offer over our window's `wl_surface`.
-    active_dnd: Option<ActiveDndOffer>,
+    /// Explicit lifecycle state of the currently hovered DnD offer over our window's `wl_surface`.
+    offer_state: DndOfferState<WlDataOffer>,
 }
 
 impl DndState {
@@ -295,18 +1288,31 @@ impl DndState {
         target_surface_ptr: usize,
         conn: Connection,
         callback: Arc<dyn Fn(WaylandDndEvent) + Send + Sync>,
+        shutdown: Arc<AtomicBool>,
+        current_drag_gen: Arc<AtomicU64>,
+        readers: Arc<ReaderThreadRegistry>,
     ) -> Self {
         Self {
             target_surface_ptr,
             conn,
             callback,
+            shutdown,
+            current_drag_gen,
+            readers,
+            next_drag_seq: 1,
             registry: None,
             data_device_manager: None,
             seats: Vec::new(),
             data_devices: HashMap::new(),
             offer_mimes: HashMap::new(),
-            active_dnd: None,
+            offer_state: DndOfferState::Idle,
         }
+    }
+
+    fn alloc_drag_id(&mut self) -> u64 {
+        let id = self.next_drag_seq;
+        self.next_drag_seq = self.next_drag_seq.saturating_add(1).max(1);
+        id
     }
 
     fn bind_missing_data_devices(&mut self, qh: &QueueHandle<Self>) {
@@ -322,37 +1328,62 @@ impl DndState {
     }
 
     fn negotiate_active_offer(&mut self) {
-        let Some(active) = self.active_dnd.as_mut() else {
+        let Some(offer_id) = self.offer_state.offer().map(Proxy::id) else {
             return;
         };
-        let offer_id = active.offer.id();
         let best = self
             .offer_mimes
             .get(&offer_id)
             .and_then(|mimes| choose_best_mime(mimes));
 
-        if best != active.accepted_mime {
-            active.offer.accept(active.serial, best.clone());
-            if active.offer.version() >= 3 {
-                if best.is_some() {
-                    active
-                        .offer
-                        .set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
-                } else {
-                    active
-                        .offer
-                        .set_actions(DndAction::empty(), DndAction::empty());
+        match self.offer_state.on_offer_negotiate(best) {
+            OfferNegotiateOutcome::Unchanged => {}
+            OfferNegotiateOutcome::Accepted {
+                drag_id,
+                serial,
+                x,
+                y,
+                mime,
+            } => {
+                if let Some(offer) = self.offer_state.offer() {
+                    offer.accept(serial, Some(mime.clone()));
+                    if offer.version() >= 3 {
+                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                    }
+                }
+                let _ = self.conn.flush();
+                self.current_drag_gen.store(drag_id, Ordering::Release);
+                if !self.shutdown.load(Ordering::Acquire) {
+                    (self.callback)(WaylandDndEvent::Hover { x, y, mime });
                 }
             }
-            active.accepted_mime = best;
-            let _ = self.conn.flush();
+            OfferNegotiateOutcome::Unaccepted { drag_id, serial } => {
+                if let Some(offer) = self.offer_state.offer() {
+                    offer.accept(serial, None);
+                    if offer.version() >= 3 {
+                        offer.set_actions(DndAction::empty(), DndAction::empty());
+                    }
+                }
+                let _ = self.conn.flush();
+                let cleared = self
+                    .current_drag_gen
+                    .compare_exchange(drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                if cleared && !self.shutdown.load(Ordering::Acquire) {
+                    (self.callback)(WaylandDndEvent::Leave);
+                }
+            }
         }
     }
 
     fn cleanup(&mut self) {
-        if let Some(active) = self.active_dnd.take() {
-            self.offer_mimes.remove(&active.offer.id());
-            active.offer.destroy();
+        match std::mem::replace(&mut self.offer_state, DndOfferState::Idle) {
+            DndOfferState::Idle => {}
+            DndOfferState::HoveringUnaccepted { offer, .. }
+            | DndOfferState::HoveringAccepted { offer, .. } => {
+                self.offer_mimes.remove(&offer.id());
+                offer.destroy();
+            }
         }
         for (_, dev) in self.data_devices.drain() {
             if dev.version() >= 2 {
@@ -367,6 +1398,12 @@ impl DndState {
         self.data_device_manager = None;
         self.registry = None;
         self.offer_mimes.clear();
+    }
+}
+
+impl Drop for DndState {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -459,20 +1496,11 @@ impl Dispatch<WlDataOffer, ()> for DndState {
                     entry.push(mime_type);
                 }
                 if state
-                    .active_dnd
-                    .as_ref()
-                    .is_some_and(|a| a.offer.id() == offer.id())
+                    .offer_state
+                    .offer()
+                    .is_some_and(|active| active.id() == offer.id())
                 {
                     state.negotiate_active_offer();
-                    if let Some(active) = &state.active_dnd
-                        && let Some(mime) = &active.accepted_mime
-                    {
-                        (state.callback)(WaylandDndEvent::Hover {
-                            x: active.x,
-                            y: active.y,
-                            mime: mime.clone(),
-                        });
-                    }
                 }
             }
             wl_data_offer::Event::SourceActions { .. } | wl_data_offer::Event::Action { .. } => {}
@@ -501,143 +1529,230 @@ impl Dispatch<WlDataDevice, u32> for DndState {
                 y,
                 id,
             } => {
-                // Clean up any stale prior active offer.
-                if let Some(prev) = state.active_dnd.take() {
-                    state.offer_mimes.remove(&prev.offer.id());
-                    prev.offer.destroy();
-                }
-                let Some(offer) = id else {
-                    return;
-                };
-                let entered_ptr = surface.id().as_ptr() as usize;
-                if entered_ptr != state.target_surface_ptr {
-                    state.offer_mimes.remove(&offer.id());
-                    offer.destroy();
-                    return;
-                }
-
-                let mimes = state
-                    .offer_mimes
-                    .get(&offer.id())
-                    .cloned()
-                    .unwrap_or_default();
-                let best = choose_best_mime(&mimes);
-                offer.accept(serial, best.clone());
-                if offer.version() >= 3 {
-                    if best.is_some() {
-                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
-                    } else {
-                        offer.set_actions(DndAction::empty(), DndAction::empty());
+                let (is_target_surface, best_mime, drag_id) = match id.as_ref() {
+                    Some(offer) if (surface.id().as_ptr() as usize) == state.target_surface_ptr => {
+                        let best = state
+                            .offer_mimes
+                            .get(&offer.id())
+                            .and_then(|mimes| choose_best_mime(mimes));
+                        (true, best, state.alloc_drag_id())
                     }
-                }
-                let _ = state.conn.flush();
-
+                    _ => (false, None, 0),
+                };
                 let fx = x as f32;
                 let fy = y as f32;
-                if let Some(mime) = &best {
-                    (state.callback)(WaylandDndEvent::Hover {
-                        x: fx,
-                        y: fy,
-                        mime: mime.clone(),
-                    });
-                }
-                state.active_dnd = Some(ActiveDndOffer {
-                    offer,
+                let outcome = state.offer_state.on_enter(EnterParams {
+                    drag_id,
+                    offer: id,
+                    is_target_surface,
                     serial,
                     x: fx,
                     y: fy,
-                    accepted_mime: best,
+                    best_mime,
                 });
-            }
-            wl_data_device::Event::Motion { x, y, .. } => {
-                if let Some(active) = state.active_dnd.as_mut() {
-                    active.x = x as f32;
-                    active.y = y as f32;
-                    let fx = active.x;
-                    let fy = active.y;
-                    let mime = active.accepted_mime.clone();
-                    if let Some(mime) = mime {
-                        (state.callback)(WaylandDndEvent::Hover { x: fx, y: fy, mime });
-                    }
+
+                let destroyed_any =
+                    outcome.replaced_offer.is_some() || outcome.rejected_new_offer.is_some();
+                if let Some(prev_offer) = outcome.replaced_offer {
+                    state.offer_mimes.remove(&prev_offer.id());
+                    prev_offer.destroy();
                 }
-            }
-            wl_data_device::Event::Leave => {
-                if let Some(prev) = state.active_dnd.take() {
-                    state.offer_mimes.remove(&prev.offer.id());
-                    prev.offer.destroy();
+                if let Some(rejected) = outcome.rejected_new_offer {
+                    state.offer_mimes.remove(&rejected.id());
+                    rejected.destroy();
                 }
-                (state.callback)(WaylandDndEvent::Leave);
-            }
-            wl_data_device::Event::Drop => {
-                let Some(active) = state.active_dnd.take() else {
-                    (state.callback)(WaylandDndEvent::Leave);
-                    return;
-                };
-                let offer_id = active.offer.id();
-                let mimes = state.offer_mimes.remove(&offer_id).unwrap_or_default();
-                let mime = active.accepted_mime.or_else(|| choose_best_mime(&mimes));
 
-                let Some(mime) = mime else {
-                    active.offer.destroy();
-                    let _ = state.conn.flush();
-                    (state.callback)(WaylandDndEvent::Leave);
-                    return;
-                };
-
-                let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC) else {
-                    active.offer.destroy();
-                    let _ = state.conn.flush();
-                    (state.callback)(WaylandDndEvent::Leave);
-                    return;
-                };
-
-                active.offer.receive(mime.clone(), write_fd.as_fd());
-                // Close our copy of the write end immediately so the reader hits EOF once the
-                // drag source finishes writing.
-                drop(write_fd);
-                let _ = state.conn.flush();
-
-                let offer = active.offer;
-                let conn = state.conn.clone();
-                let cb = Arc::clone(&state.callback);
-                let x = active.x;
-                let y = active.y;
-
-                // Stream the drop payload off-thread so large images/videos never stall Wayland.
-                let _ = thread::Builder::new()
-                    .name("omarex-dnd-read".to_owned())
-                    .spawn(move || {
-                        let mut payload = read_drop_payload(read_fd, &mime);
-
-                        // Browser drag fallback: browsers often offer `text/uri-list` containing an
-                        // `https://` URL alongside direct `image/*`/`video/*` bytes. If `text/uri-list`
-                        // had no local `file://` path, try receiving any offered binary media MIME
-                        // on the same `wl_data_offer` before finishing!
-                        if matches!(payload, None | Some(WaylandDropPayload::Text(_)))
-                            && mime.eq_ignore_ascii_case("text/uri-list")
-                            && let Some(media_mime) = choose_best_binary_media_mime(&mimes)
-                            && let Ok((media_rx, media_tx)) = pipe_with(PipeFlags::CLOEXEC)
-                        {
-                            offer.receive(media_mime.clone(), media_tx.as_fd());
-                            drop(media_tx);
-                            let _ = conn.flush();
-                            if let Some(media_payload) = read_drop_payload(media_rx, &media_mime) {
-                                payload = Some(media_payload);
+                if outcome.entered_target {
+                    if let Some(offer) = state.offer_state.offer() {
+                        offer.accept(serial, outcome.accepted_mime.clone());
+                        if offer.version() >= 3 {
+                            if outcome.accepted_mime.is_some() {
+                                offer.set_actions(
+                                    DndAction::Copy | DndAction::Move,
+                                    DndAction::Copy,
+                                );
+                            } else {
+                                offer.set_actions(DndAction::empty(), DndAction::empty());
                             }
                         }
+                    }
+                    let _ = state.conn.flush();
 
-                        if offer.version() >= 3 {
-                            offer.finish();
+                    if let Some(mime) = outcome.accepted_mime {
+                        state.current_drag_gen.store(drag_id, Ordering::Release);
+                        if !state.shutdown.load(Ordering::Acquire) {
+                            (state.callback)(WaylandDndEvent::Hover { x: fx, y: fy, mime });
                         }
-                        offer.destroy();
-                        let _ = conn.flush();
-
-                        match payload {
-                            Some(p) => cb(WaylandDndEvent::Drop { x, y, payload: p }),
-                            None => cb(WaylandDndEvent::Leave),
+                    } else {
+                        let prev_hover = state.current_drag_gen.swap(0, Ordering::AcqRel);
+                        if (outcome.prev_was_accepted || prev_hover != 0)
+                            && !state.shutdown.load(Ordering::Acquire)
+                        {
+                            (state.callback)(WaylandDndEvent::Leave);
                         }
-                    });
+                    }
+                } else if let Some(prev_drag_id) = outcome.prev_accepted_drag_id {
+                    let _ = state.current_drag_gen.compare_exchange(
+                        prev_drag_id,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    let _ = state.conn.flush();
+                    if !state.shutdown.load(Ordering::Acquire) {
+                        (state.callback)(WaylandDndEvent::Leave);
+                    }
+                } else if destroyed_any {
+                    let _ = state.conn.flush();
+                }
             }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some((fx, fy, mime)) = state.offer_state.on_motion(x as f32, y as f32)
+                    && !state.shutdown.load(Ordering::Acquire)
+                {
+                    (state.callback)(WaylandDndEvent::Hover { x: fx, y: fy, mime });
+                }
+            }
+            wl_data_device::Event::Leave => match state.offer_state.on_leave() {
+                LeaveOutcome::Idle => {
+                    // Another OS window's drag left; do NOT emit a spurious Leave for this window.
+                }
+                LeaveOutcome::Unaccepted { offer } => {
+                    state.offer_mimes.remove(&offer.id());
+                    offer.destroy();
+                    let _ = state.conn.flush();
+                }
+                LeaveOutcome::Accepted { drag_id, offer } => {
+                    state.offer_mimes.remove(&offer.id());
+                    offer.destroy();
+                    let _ = state.conn.flush();
+                    let cleared = state
+                        .current_drag_gen
+                        .compare_exchange(drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if cleared && !state.shutdown.load(Ordering::Acquire) {
+                        (state.callback)(WaylandDndEvent::Leave);
+                    }
+                }
+            },
+            wl_data_device::Event::Drop => match state.offer_state.on_drop() {
+                DropOutcome::Idle => {
+                    // Another OS window's drag dropped; do NOT emit a spurious Leave.
+                }
+                DropOutcome::Unaccepted { offer } => {
+                    // Never receive or finish an unaccepted MIME offer.
+                    state.offer_mimes.remove(&offer.id());
+                    offer.destroy();
+                    let _ = state.conn.flush();
+                }
+                DropOutcome::Accepted {
+                    drag_id,
+                    offer,
+                    x,
+                    y,
+                    mime,
+                } => {
+                    let offer_id = offer.id();
+                    let mimes = state.offer_mimes.remove(&offer_id).unwrap_or_default();
+
+                    let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC) else {
+                        offer.destroy();
+                        let _ = state.conn.flush();
+                        let cleared = state
+                            .current_drag_gen
+                            .compare_exchange(drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok();
+                        if cleared && !state.shutdown.load(Ordering::Acquire) {
+                            (state.callback)(WaylandDndEvent::Leave);
+                        }
+                        return;
+                    };
+
+                    offer.receive(mime.clone(), write_fd.as_fd());
+                    // Close our copy of the write end immediately so the reader hits EOF once the
+                    // drag source finishes writing.
+                    drop(write_fd);
+                    let _ = state.conn.flush();
+
+                    let offer_on_err = offer.clone();
+                    let conn = state.conn.clone();
+                    let cb = Arc::clone(&state.callback);
+                    let shutdown = Arc::clone(&state.shutdown);
+                    let current_drag_gen = Arc::clone(&state.current_drag_gen);
+
+                    // Stream the drop payload off-thread so large images/videos never stall Wayland.
+                    let spawn_res = thread::Builder::new()
+                        .name("omarex-dnd-read".to_owned())
+                        .spawn(move || {
+                            let mut payload = read_drop_payload(read_fd, &mime, &shutdown);
+
+                            // Browser drag fallback: browsers often offer `text/uri-list` containing an
+                            // `https://` URL alongside direct `image/*`/`video/*` bytes. If `text/uri-list`
+                            // had no local `file://` path, try receiving any offered binary media MIME
+                            // on the same `wl_data_offer` before finishing!
+                            if !shutdown.load(Ordering::Acquire)
+                                && matches!(payload, None | Some(WaylandDropPayload::Text(_)))
+                                && mime.eq_ignore_ascii_case("text/uri-list")
+                                && let Some(media_mime) = choose_best_binary_media_mime(&mimes)
+                                && let Ok((media_rx, media_tx)) = pipe_with(PipeFlags::CLOEXEC)
+                            {
+                                offer.receive(media_mime.clone(), media_tx.as_fd());
+                                drop(media_tx);
+                                let _ = conn.flush();
+                                if let Some(media_payload) =
+                                    read_drop_payload(media_rx, &media_mime, &shutdown)
+                                {
+                                    payload = Some(media_payload);
+                                }
+                            }
+
+                            let decision = dnd_fsm::reader_finish_decision(
+                                payload.is_some(),
+                                true,
+                                drag_id,
+                                &current_drag_gen,
+                                &shutdown,
+                            );
+
+                            // Call `offer.finish()` ONLY on a successful accepted drop so
+                            // `DndAction::Move` sources receive `cancelled` on read failure/abort.
+                            if decision.should_call_finish && offer.version() >= 3 {
+                                offer.finish();
+                            }
+                            offer.destroy();
+                            let _ = conn.flush();
+
+                            if let Some(p) = payload {
+                                if decision.should_emit_drop {
+                                    cb(WaylandDndEvent::Drop { x, y, payload: p });
+                                }
+                            } else if decision.should_emit_leave {
+                                cb(WaylandDndEvent::Leave);
+                            }
+                        });
+
+                    match spawn_res {
+                        Ok(handle) => {
+                            state.readers.register(handle);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to spawn Wayland DnD reader thread"
+                            );
+                            offer_on_err.destroy();
+                            let _ = state.conn.flush();
+                            let cleared = state
+                                .current_drag_gen
+                                .compare_exchange(drag_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok();
+                            if cleared && !state.shutdown.load(Ordering::Acquire) {
+                                (state.callback)(WaylandDndEvent::Leave);
+                            }
+                        }
+                    }
+                }
+            },
             wl_data_device::Event::Selection { id: Some(offer) } => {
                 // We use `arboard` / clipboard helpers for copy-paste; immediately destroy unused
                 // clipboard selection offers so we never leak Wayland proxy IDs.
@@ -790,8 +1905,54 @@ pub fn mime_to_extension(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn read_drop_payload(read_fd: OwnedFd, mime: &str) -> Option<WaylandDropPayload> {
-    let mut reader = std::fs::File::from(read_fd);
+/// Pipe reader wrapper that polls with a short bounded timeout so `WaylandDndHandle::drop`
+/// can promptly cancel and join any `omarex-dnd-read` worker stalled on an unresponsive drag source.
+struct CancellablePipeReader<'a> {
+    file: std::fs::File,
+    shutdown: &'a AtomicBool,
+}
+
+impl Read for CancellablePipeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let poll_timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "Wayland DnD shutting down",
+                ));
+            }
+            let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
+            match poll(&mut fds, Some(&poll_timeout)) {
+                Ok(0) => continue,
+                Ok(_) => {
+                    let revents = fds[0].revents();
+                    if revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                        return self.file.read(buf);
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(std::io::Error::from(err)),
+            }
+        }
+    }
+}
+
+fn read_drop_payload(
+    read_fd: OwnedFd,
+    mime: &str,
+    shutdown: &AtomicBool,
+) -> Option<WaylandDropPayload> {
+    if shutdown.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut reader = CancellablePipeReader {
+        file: std::fs::File::from(read_fd),
+        shutdown,
+    };
     let lower = mime.to_ascii_lowercase();
     let base = lower.split(';').next().unwrap_or(&lower).trim();
 
@@ -826,7 +1987,7 @@ fn read_drop_payload(read_fd: OwnedFd, mime: &str) -> Option<WaylandDropPayload>
             let key = String::from_utf8_lossy(&bytes)
                 .trim_matches(['\0', '\r', '\n', ' '])
                 .to_owned();
-            if key.is_empty() {
+            if key.is_empty() || shutdown.load(Ordering::Acquire) {
                 return None;
             }
             let paths = retrieve_portal_filetransfer(&key);
@@ -1190,5 +2351,165 @@ mod tests {
             parse_web_uri_list("# browser link\r\nhttps://example.com/clip.mp4\r\n"),
             vec!["https://example.com/clip.mp4".to_owned()]
         );
+    }
+
+    #[test]
+    fn dnd_fsm_never_calls_finish_on_failed_drop_or_unaccepted_offer() {
+        use dnd_fsm::{DndProtocolModel, ModelDndEvent};
+
+        let mut model = DndProtocolModel::new_with_trace();
+        assert!(model.compositor_enter_without_mime());
+        assert_eq!(model.ui_hover_drag(), 0);
+        // Dropping an unaccepted offer destroys it WITHOUT spawning a reader or calling finish.
+        assert!(model.compositor_drop().is_none());
+        assert!(model.active_readers().is_empty());
+        assert!(
+            !model
+                .emitted_events()
+                .iter()
+                .any(|e| matches!(e, ModelDndEvent::OfferFinish { .. }))
+        );
+        assert!(
+            !model
+                .emitted_events()
+                .iter()
+                .any(|e| matches!(e, ModelDndEvent::Leave))
+        );
+
+        // Accepted drop whose reader fails (e.g. empty pipe / >512 MiB / error):
+        // MUST destroy offer and emit Leave, and MUST NOT call offer.finish()!
+        let _ = model.take_emitted_events();
+        assert!(model.compositor_enter_with_mime("text/uri-list"));
+        assert_eq!(model.ui_hover_drag(), 2);
+        let spawned = model
+            .compositor_drop()
+            .expect("accepted drop spawns reader");
+        assert_eq!(spawned, (2, true));
+        assert!(model.reader_finish_fail(2));
+        let events = model.take_emitted_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ModelDndEvent::OfferFinish { .. })),
+            "failed drop must never call offer.finish(): {events:?}"
+        );
+        assert!(events.contains(&ModelDndEvent::OfferDestroy { offer_id: 2 }));
+        assert!(events.contains(&ModelDndEvent::Leave));
+        assert_eq!(model.ui_hover_drag(), 0);
+        assert!(!model.has_safety_violation());
+    }
+
+    #[test]
+    fn dnd_fsm_prevents_stale_leave_clobber_reenter_stuck_hover_and_spurious_idle_leave() {
+        use dnd_fsm::{DndProtocolModel, ModelDndEvent};
+
+        let mut model = DndProtocolModel::new_with_trace();
+
+        // Multi-window spurious Leave / Drop while Idle must emit ZERO Leave events.
+        model.compositor_leave_any_state();
+        assert!(model.compositor_drop_any_state().is_none());
+        assert!(model.take_emitted_events().is_empty());
+
+        // Drag 1 enters with MIME and drops; Reader 1 is still in-flight.
+        assert!(model.compositor_enter_with_mime("image/png"));
+        assert_eq!(model.compositor_drop(), Some((1, true)));
+        assert_eq!(model.ui_hover_drag(), 1);
+        let _ = model.take_emitted_events();
+
+        // Drag 2 enters with MIME BEFORE Reader 1 finishes -> hover advances to drag 2.
+        assert!(model.compositor_enter_with_mime("text/uri-list"));
+        assert_eq!(model.ui_hover_drag(), 2);
+        let _ = model.take_emitted_events();
+
+        // Reader 1 fails late -> MUST NOT clobber Drag 2's hover or emit Leave!
+        assert!(model.reader_finish_fail(1));
+        assert_eq!(model.ui_hover_drag(), 2);
+        assert!(
+            !model
+                .take_emitted_events()
+                .iter()
+                .any(|e| matches!(e, ModelDndEvent::Leave))
+        );
+
+        // Re-Enter onto another surface / None while HoveringAccepted(2) MUST emit Leave!
+        model.compositor_enter_other_surface_or_none(Some(99));
+        let events = model.take_emitted_events();
+        assert!(events.contains(&ModelDndEvent::Leave));
+        assert!(events.contains(&ModelDndEvent::OfferDestroy { offer_id: 2 }));
+        assert!(events.contains(&ModelDndEvent::OfferDestroy { offer_id: 99 }));
+        assert_eq!(model.ui_hover_drag(), 0);
+        assert!(!model.has_safety_violation());
+    }
+
+    #[test]
+    fn dnd_fsm_reenter_without_mime_clears_hover_and_handle_drop_joins_readers_before_display_destroy()
+     {
+        use dnd_fsm::{DndProtocolModel, HandleLifecycle, ModelDndEvent};
+
+        let mut model = DndProtocolModel::new_with_trace();
+        assert!(model.compositor_enter_with_mime("text/plain"));
+        assert_eq!(model.ui_hover_drag(), 1);
+        let _ = model.take_emitted_events();
+
+        // Re-enter WITHOUT MIME without prior Leave -> clears prior hover and emits Leave.
+        assert!(model.compositor_enter_without_mime());
+        assert_eq!(model.ui_hover_drag(), 0);
+        assert!(model.take_emitted_events().contains(&ModelDndEvent::Leave));
+
+        // Late Offer MIME negotiates drag 2 and starts Hover.
+        assert!(model.offer_mime_late("image/png"));
+        assert_eq!(model.ui_hover_drag(), 2);
+        assert_eq!(model.compositor_drop(), Some((2, true)));
+
+        // Handle begins drop while reader 2 is still active.
+        assert!(model.handle_begin_drop());
+        assert_eq!(model.handle_state(), HandleLifecycle::Dropping);
+        // HandleFinishDrop MUST NOT succeed while reader 2 is still running!
+        assert!(!model.handle_finish_drop());
+        assert!(model.display_alive());
+
+        // Reader 2 finishes cleanly while display is still alive (no callbacks after shutdown).
+        let _ = model.take_emitted_events();
+        assert!(model.reader_finish_ok(2));
+        let post_shutdown_events = model.take_emitted_events();
+        assert!(post_shutdown_events.contains(&ModelDndEvent::OfferFinish { drag_id: 2 }));
+        assert!(
+            !post_shutdown_events
+                .iter()
+                .any(|e| matches!(e, ModelDndEvent::Drop { .. } | ModelDndEvent::Leave))
+        );
+
+        // Now HandleFinishDrop succeeds and DisplayDestroy happens with zero UAF.
+        assert!(model.handle_finish_drop());
+        assert_eq!(model.handle_state(), HandleLifecycle::Dropped);
+        assert!(model.display_destroy());
+        assert!(!model.display_alive());
+        assert!(!model.has_safety_violation());
+        assert!(model.trace_observations().len() >= 8);
+        assert!(!model.to_jsonl().is_empty());
+    }
+
+    #[test]
+    fn cancellable_pipe_reader_aborts_blocked_read_on_shutdown_and_registry_joins_threads() {
+        let (read_fd, _write_fd) = pipe_with(PipeFlags::CLOEXEC).expect("create test pipe");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
+        let registry = ReaderThreadRegistry::new();
+
+        let handle = thread::Builder::new()
+            .name("omarex-dnd-read-test".to_owned())
+            .spawn(move || {
+                let res = read_drop_payload(read_fd, "text/plain", &shutdown_worker);
+                assert!(
+                    res.is_none(),
+                    "aborted pipe read on shutdown must return None"
+                );
+            })
+            .expect("spawn reader test thread");
+        registry.register(handle);
+
+        // Trigger shutdown while write_fd is still open (simulating a stalled drag source).
+        shutdown.store(true, Ordering::Release);
+        registry.join_all();
     }
 }

@@ -94,6 +94,51 @@ pub struct HydratedBlockMeta {
     pub title: Option<String>,
 }
 
+/// Scheduling mode for a pending terminal resize once `snapshot_ready` is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeTiming {
+    /// Flush immediately on the next drain pass (e.g. discrete tiling resize or ownership restore).
+    Immediate,
+    /// Coalesce continuous drag resizes over `resize_coalesce`, bounded by `MAX_RESIZE_DEFER`.
+    Debounced {
+        first_requested_at: Instant,
+        latest_requested_at: Instant,
+    },
+}
+
+/// Explicit READY-before-resize gating and coalescing FSM for a terminal block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockResizeState {
+    /// `GHOSTSNP` snapshot has not reached `READY` yet; at most one desired resize is deferred.
+    AwaitingSnapshotReady {
+        deferred: Option<TerminalResizeArgs>,
+    },
+    /// Snapshot reached `READY`; resizes are coalesced and reconciled against server state.
+    Ready {
+        last_sent: Option<TerminalResizeArgs>,
+        last_server: Option<(u16, u16)>,
+        pending: Option<(TerminalResizeArgs, ResizeTiming)>,
+    },
+}
+
+impl Default for BlockResizeState {
+    fn default() -> Self {
+        Self::AwaitingSnapshotReady { deferred: None }
+    }
+}
+
+/// Explicit listening-port scan state for a terminal block.
+#[derive(Debug, Clone, Default)]
+pub enum BlockPortsState {
+    #[default]
+    Unqueried,
+    Scanned {
+        status: PortScanStatus,
+        ports: Vec<PortEntry>,
+        processes: HashMap<i64, PortProcessEntry>,
+    },
+}
+
 /// Per-block runtime metadata tracked independently of `SessionView` rebuilds.
 #[derive(Debug, Clone, Default)]
 pub struct BlockRuntimeState {
@@ -106,23 +151,96 @@ pub struct BlockRuntimeState {
     pub program_resume_records: Vec<ProgramResumeRecord>,
     pub exited_code: Option<i32>,
     pub has_bell: bool,
-    /// `true` once `GHOSTSNP` reached the `READY` record and the pane is safe to resize.
-    pub snapshot_ready: bool,
-    /// Pending resize deferred until `snapshot_ready` becomes `true` or coalesce window elapses.
-    pub pending_resize: Option<CoalescedResize>,
-    /// Last resize successfully dispatched to Rex (avoids duplicate resize RPCs when server matches).
-    pub last_sent_resize: Option<TerminalResizeArgs>,
-    /// Authoritative `(columns, rows)` last reported by Rex via `RexApc::Resize` or `size_changed`.
-    pub last_server_size: Option<(u16, u16)>,
+    /// Explicit READY-before-resize and coalescing state machine.
+    pub resize_state: BlockResizeState,
     /// Live listening TCP ports reported by `terminal.ports` / `ports_changed`.
-    pub ports_status: Option<PortScanStatus>,
-    pub listening_ports: Vec<PortEntry>,
-    pub port_processes: HashMap<i64, PortProcessEntry>,
+    pub ports: BlockPortsState,
 }
 
 impl BlockRuntimeState {
+    /// Returns `true` once `GHOSTSNP` reached `READY` and the pane is safe to resize.
+    #[inline]
+    #[must_use]
+    pub fn snapshot_ready(&self) -> bool {
+        matches!(self.resize_state, BlockResizeState::Ready { .. })
+    }
+
+    /// Authoritative `(columns, rows)` last reported by Rex via `RexApc::Resize` or `size_changed`.
+    #[inline]
+    #[must_use]
+    pub fn last_server_size(&self) -> Option<(u16, u16)> {
+        match &self.resize_state {
+            BlockResizeState::Ready { last_server, .. } => *last_server,
+            BlockResizeState::AwaitingSnapshotReady { .. } => None,
+        }
+    }
+
+    /// Last resize successfully dispatched to Rex.
+    #[inline]
+    #[must_use]
+    pub fn last_sent_resize(&self) -> Option<&TerminalResizeArgs> {
+        match &self.resize_state {
+            BlockResizeState::Ready { last_sent, .. } => last_sent.as_ref(),
+            BlockResizeState::AwaitingSnapshotReady { .. } => None,
+        }
+    }
+
+    /// Pending resize awaiting `READY` or the coalesce window.
+    #[inline]
+    #[must_use]
+    pub fn pending_resize(&self) -> Option<&TerminalResizeArgs> {
+        match &self.resize_state {
+            BlockResizeState::AwaitingSnapshotReady { deferred } => deferred.as_ref(),
+            BlockResizeState::Ready { pending, .. } => pending.as_ref().map(|(args, _)| args),
+        }
+    }
+
+    /// Resets resize readiness when a fresh `GHOSTSNP` snapshot opens, preserving any deferred
+    /// desired resize so it flushes cleanly as soon as the new snapshot reaches `READY`.
+    pub fn reset_for_fresh_snapshot(&mut self) {
+        let deferred = match &mut self.resize_state {
+            BlockResizeState::AwaitingSnapshotReady { deferred } => deferred.take(),
+            BlockResizeState::Ready { pending, .. } => pending.take().map(|(args, _)| args),
+        };
+        self.resize_state = BlockResizeState::AwaitingSnapshotReady { deferred };
+    }
+
+    /// Resets resize readiness completely when a session is evicted to `Cold`.
+    pub fn reset_on_evict(&mut self) {
+        self.resize_state = BlockResizeState::AwaitingSnapshotReady { deferred: None };
+    }
+
+    /// Returns the scanned listening TCP ports for this block (empty when unqueried).
+    #[inline]
+    #[must_use]
+    pub fn listening_ports(&self) -> &[PortEntry] {
+        match &self.ports {
+            BlockPortsState::Unqueried => &[],
+            BlockPortsState::Scanned { ports, .. } => ports.as_slice(),
+        }
+    }
+
+    /// Returns the last port-scan status, if queried.
+    #[inline]
+    #[must_use]
+    pub fn ports_status(&self) -> Option<PortScanStatus> {
+        match &self.ports {
+            BlockPortsState::Unqueried => None,
+            BlockPortsState::Scanned { status, .. } => Some(*status),
+        }
+    }
+
+    /// Returns the process lookup table for the last port scan, if queried.
+    #[inline]
+    #[must_use]
+    pub fn port_processes(&self) -> Option<&HashMap<i64, PortProcessEntry>> {
+        match &self.ports {
+            BlockPortsState::Unqueried => None,
+            BlockPortsState::Scanned { processes, .. } => Some(processes),
+        }
+    }
+
     pub fn apply_ports_response(&mut self, resp: TerminalPortsResponse) {
-        self.ports_status = Some(resp.status);
         let mut ports: Vec<PortEntry> = resp
             .ports
             .into_iter()
@@ -134,16 +252,23 @@ impl BlockRuntimeState {
         // Deduplicate same port on multiple wildcard/loopback addresses so header pills stay clean,
         // preferring 127.0.0.1 / ::1 / 0.0.0.0.
         ports.dedup_by(|a, b| a.port == b.port);
-        self.listening_ports = ports;
-        self.port_processes.clear();
+        let mut processes = HashMap::with_capacity(resp.processes.len());
         for proc_entry in resp.processes {
-            self.port_processes.insert(proc_entry.pid, proc_entry);
+            processes.insert(proc_entry.pid, proc_entry);
         }
+        self.ports = BlockPortsState::Scanned {
+            status: resp.status,
+            ports,
+            processes,
+        };
     }
 
     pub fn port_process_label(&self, port: &PortEntry) -> Option<String> {
+        let BlockPortsState::Scanned { processes, .. } = &self.ports else {
+            return None;
+        };
         port.pid
-            .and_then(|pid| self.port_processes.get(&pid))
+            .and_then(|pid| processes.get(&pid))
             .map(|p| p.display_label().to_owned())
     }
 
@@ -155,6 +280,33 @@ impl BlockRuntimeState {
             .iter()
             .find(|r| r.chosen)
             .or_else(|| self.program_resume_records.first())
+    }
+
+    /// Snapshot of resize-ownership state matching `formal/app/MultiClientResizeOwnership.tla`.
+    #[cfg(test)]
+    pub fn conform_resize_state(
+        &self,
+        my_client_id: Option<&str>,
+        size_to_id: impl Fn(u16, u16) -> u64,
+    ) -> serde_json::Value {
+        let local_owner = if owned_by_other(self.owner.as_deref(), my_client_id) {
+            "RemoteB"
+        } else {
+            "Local"
+        };
+        let last_server = self
+            .last_server_size()
+            .map(|(c, r)| size_to_id(c, r))
+            .unwrap_or(0);
+        let last_sent = self
+            .last_sent_resize()
+            .map(|a| size_to_id(a.columns, a.rows))
+            .unwrap_or(0);
+        serde_json::json!({
+            "localKnownOwner": local_owner,
+            "lastServerSize": last_server,
+            "lastSentResize": last_sent,
+        })
     }
 }
 
@@ -180,13 +332,100 @@ pub fn format_port_http_url(host: &str, port: u16) -> String {
     }
 }
 
-/// Pending debounced terminal resize.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoalescedResize {
-    pub args: TerminalResizeArgs,
-    pub requested_at: Instant,
-    pub first_requested_at: Instant,
-    pub immediate: bool,
+/// Explicit single-flight view synchronization state machine for a tracked session.
+///
+/// Matches `formal/app/SessionViewSync.tla`: enforces at-most-one in-flight `session.view` RPC
+/// and models transient RPC failures explicitly via `NeedsRetry` so pending revisions never wedge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewSyncState {
+    /// No `SessionView` has been applied yet and no fetch is in flight.
+    #[default]
+    Uninitialized,
+    /// Latest observed revision has been applied; no fetch is in flight.
+    Idle { applied_rev: u64 },
+    /// Exactly one `session.view` RPC is in flight; `queued_rev` coalesces newer notifications.
+    Fetching {
+        applied_rev: u64,
+        in_flight_rev: u64,
+        queued_rev: Option<u64>,
+    },
+    /// A previous `session.view` RPC failed while `target_rev > applied_rev`;
+    /// caller should reschedule a single-flight retry fetch via `take_retry_fetch()`.
+    NeedsRetry { applied_rev: u64, target_rev: u64 },
+}
+
+impl ViewSyncState {
+    /// Highest applied view revision (`0` when uninitialized).
+    #[inline]
+    #[must_use]
+    pub const fn applied_revision(&self) -> u64 {
+        match *self {
+            Self::Uninitialized => 0,
+            Self::Idle { applied_rev }
+            | Self::Fetching { applied_rev, .. }
+            | Self::NeedsRetry { applied_rev, .. } => applied_rev,
+        }
+    }
+
+    /// Highest observed view revision (`>= applied_revision()`).
+    #[inline]
+    #[must_use]
+    pub const fn pending_revision(&self) -> u64 {
+        match *self {
+            Self::Uninitialized => 0,
+            Self::Idle { applied_rev } => applied_rev,
+            Self::Fetching {
+                applied_rev,
+                in_flight_rev,
+                queued_rev,
+            } => {
+                let target = match queued_rev {
+                    Some(q) => q,
+                    None => in_flight_rev,
+                };
+                if target > applied_rev {
+                    target
+                } else {
+                    applied_rev
+                }
+            }
+            Self::NeedsRetry {
+                applied_rev,
+                target_rev,
+            } => {
+                if target_rev > applied_rev {
+                    target_rev
+                } else {
+                    applied_rev
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when a `session.view` RPC is currently in flight.
+    #[inline]
+    #[must_use]
+    pub const fn is_fetching(&self) -> bool {
+        matches!(self, Self::Fetching { .. })
+    }
+
+    /// Returns `true` when a failed fetch still has an unapplied revision awaiting retry.
+    #[inline]
+    #[must_use]
+    pub const fn needs_retry(&self) -> bool {
+        matches!(self, Self::NeedsRetry { .. })
+    }
+
+    /// Canonical TLA+ state name matching `formal/app/SessionViewSync.tla`.
+    #[inline]
+    #[must_use]
+    pub const fn sync_state_name(&self) -> &'static str {
+        match self {
+            Self::Uninitialized | Self::Idle { .. } => "Idle",
+            Self::Fetching { .. } => "Fetching",
+            Self::NeedsRetry { .. } => "NeedsRetry",
+        }
+    }
 }
 
 /// Warmth level of a tracked session (prevents `orex`'s bug of tearing down panes on switch).
@@ -208,13 +447,9 @@ pub struct SessionEntry {
     pub warmth: SessionWarmth,
     /// Authoritative `SessionView` (preserved even if `windows` is temporarily empty!).
     pub view: Option<SessionView>,
-    /// Highest applied view revision (gates out-of-order `session_view_changed`).
-    pub applied_revision: u64,
-    /// Highest `session_view_changed` revision observed from server events.
-    pub pending_revision: u64,
-    /// Whether a `session.view` RPC is currently in flight (prevents duplicate fetches!).
-    pub view_fetch_in_flight: bool,
-    /// Per-block runtime metadata (`owner`, OSC 7501 status, `snapshot_ready`, coalesced resize).
+    /// Explicit single-flight view revision synchronization FSM (`SessionViewSync.tla`).
+    pub view_sync: ViewSyncState,
+    /// Per-block runtime metadata (`owner`, OSC 7501 status, `resize_state`, `ports`).
     pub blocks: HashMap<String, BlockRuntimeState>,
 }
 
@@ -225,11 +460,37 @@ impl SessionEntry {
             label: summary.label,
             warmth: SessionWarmth::Cold,
             view: None,
-            applied_revision: 0,
-            pending_revision: 0,
-            view_fetch_in_flight: false,
+            view_sync: ViewSyncState::Uninitialized,
             blocks: HashMap::new(),
         }
+    }
+
+    /// Highest applied view revision (gates out-of-order `session_view_changed`).
+    #[inline]
+    #[must_use]
+    pub const fn applied_revision(&self) -> u64 {
+        self.view_sync.applied_revision()
+    }
+
+    /// Highest `session_view_changed` revision observed from server events.
+    #[inline]
+    #[must_use]
+    pub const fn pending_revision(&self) -> u64 {
+        self.view_sync.pending_revision()
+    }
+
+    /// Whether a `session.view` RPC is currently in flight (single-flight guard).
+    #[inline]
+    #[must_use]
+    pub const fn view_fetch_in_flight(&self) -> bool {
+        self.view_sync.is_fetching()
+    }
+
+    /// Whether a transient fetch failure left a pending revision that needs a retry fetch.
+    #[inline]
+    #[must_use]
+    pub const fn needs_view_retry(&self) -> bool {
+        self.view_sync.needs_retry()
     }
 
     /// Returns `true` if `session_view_changed(revision)` requires a new `session.view` fetch.
@@ -238,15 +499,95 @@ impl SessionEntry {
     /// - Strictly monotonic: out-of-order lower/equal revisions are ignored.
     /// - Single-flight: never launches duplicate concurrent `session.view` RPCs for the same session.
     pub fn note_view_changed(&mut self, revision: u64) -> bool {
-        if revision <= self.applied_revision || revision <= self.pending_revision {
+        if revision <= self.applied_revision() || revision <= self.pending_revision() {
             return false;
         }
-        self.pending_revision = revision;
-        if self.view_fetch_in_flight {
-            false
-        } else {
-            self.view_fetch_in_flight = true;
-            true
+        match self.view_sync {
+            ViewSyncState::Uninitialized => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev: 0,
+                    in_flight_rev: revision,
+                    queued_rev: None,
+                };
+                true
+            }
+            ViewSyncState::Idle { applied_rev } => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev,
+                    in_flight_rev: revision,
+                    queued_rev: None,
+                };
+                true
+            }
+            ViewSyncState::Fetching {
+                applied_rev,
+                in_flight_rev,
+                ..
+            } => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev,
+                    in_flight_rev,
+                    queued_rev: Some(revision),
+                };
+                false
+            }
+            ViewSyncState::NeedsRetry { applied_rev, .. } => {
+                // No RPC is in flight in `NeedsRetry`; immediately promote to `Fetching` for the
+                // newer revision (equivalent to `RecvViewChanged(r)` followed by `RetryNeedsRetry`).
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev,
+                    in_flight_rev: revision,
+                    queued_rev: None,
+                };
+                true
+            }
+        }
+    }
+
+    /// Gates an unsolicited `session.view` RPC through single-flight synchronization.
+    ///
+    /// Returns `true` iff no fetch is currently in flight or awaiting retry and the session has
+    /// now transitioned to `ViewSyncState::Fetching`.
+    pub fn begin_unsolicited_fetch(&mut self) -> bool {
+        match self.view_sync {
+            ViewSyncState::Uninitialized => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev: 0,
+                    in_flight_rev: 0,
+                    queued_rev: None,
+                };
+                true
+            }
+            ViewSyncState::Idle { applied_rev } => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev,
+                    in_flight_rev: applied_rev,
+                    queued_rev: None,
+                };
+                true
+            }
+            ViewSyncState::Fetching { .. } | ViewSyncState::NeedsRetry { .. } => false,
+        }
+    }
+
+    /// Transitions `NeedsRetry -> Fetching` so the caller can dispatch a single-flight retry
+    /// `session.view` RPC. Returns `true` iff a retry fetch should be issued now.
+    pub fn take_retry_fetch(&mut self) -> bool {
+        match self.view_sync {
+            ViewSyncState::NeedsRetry {
+                applied_rev,
+                target_rev,
+            } => {
+                self.view_sync = ViewSyncState::Fetching {
+                    applied_rev,
+                    in_flight_rev: target_rev,
+                    queued_rev: None,
+                };
+                true
+            }
+            ViewSyncState::Uninitialized
+            | ViewSyncState::Idle { .. }
+            | ViewSyncState::Fetching { .. } => false,
         }
     }
 
@@ -258,13 +599,15 @@ impl SessionEntry {
     /// Returns `true` if another `session.view` fetch is needed immediately because a higher
     /// `session_view_changed` revision arrived while this fetch was in flight.
     pub fn apply_view(&mut self, view: SessionView) -> bool {
-        self.view_fetch_in_flight = false;
-        if view.revision < self.applied_revision {
+        let prev_applied = self.view_sync.applied_revision();
+        let prev_pending = self.view_sync.pending_revision();
+
+        if view.revision < prev_applied {
             // Stale out-of-order response; check if we still need to catch up.
-            return self.maybe_schedule_catchup_fetch();
+            return self.settle_after_view_response(prev_applied, prev_pending);
         }
 
-        self.applied_revision = view.revision;
+        let new_applied = view.revision;
         if !view.label.is_empty() {
             self.label = view.label.clone();
         }
@@ -285,20 +628,56 @@ impl SessionEntry {
         self.blocks.retain(|id, _| live_blocks.contains(id));
         self.view = Some(view);
 
-        self.maybe_schedule_catchup_fetch()
+        self.settle_after_view_response(new_applied, prev_pending)
     }
 
-    /// Resets `view_fetch_in_flight` after a failed `session.view` RPC so subsequent
-    /// `session_view_changed` events are never permanently wedged.
-    pub fn clear_view_fetch_in_flight(&mut self) {
-        self.view_fetch_in_flight = false;
+    /// Transitions out of `Fetching` after a failed `session.view` RPC.
+    ///
+    /// When an unapplied revision (`pending_revision > applied_revision`) remains, transitions to
+    /// `ViewSyncState::NeedsRetry` and returns `true` so callers can schedule a retry via
+    /// [`Self::take_retry_fetch`] instead of wedging forever.
+    pub fn clear_view_fetch_in_flight(&mut self) -> bool {
+        match self.view_sync {
+            ViewSyncState::Fetching {
+                applied_rev,
+                in_flight_rev,
+                queued_rev,
+            } => {
+                let target_rev = queued_rev.unwrap_or(in_flight_rev);
+                if target_rev > applied_rev {
+                    self.view_sync = ViewSyncState::NeedsRetry {
+                        applied_rev,
+                        target_rev,
+                    };
+                    true
+                } else {
+                    self.view_sync = if self.view.is_some() || applied_rev > 0 {
+                        ViewSyncState::Idle { applied_rev }
+                    } else {
+                        ViewSyncState::Uninitialized
+                    };
+                    false
+                }
+            }
+            ViewSyncState::NeedsRetry { .. } => true,
+            ViewSyncState::Uninitialized | ViewSyncState::Idle { .. } => false,
+        }
     }
 
-    fn maybe_schedule_catchup_fetch(&mut self) -> bool {
-        if self.pending_revision > self.applied_revision && !self.view_fetch_in_flight {
-            self.view_fetch_in_flight = true;
+    fn settle_after_view_response(&mut self, applied_rev: u64, prev_pending: u64) -> bool {
+        if prev_pending > applied_rev {
+            self.view_sync = ViewSyncState::Fetching {
+                applied_rev,
+                in_flight_rev: prev_pending,
+                queued_rev: None,
+            };
             true
         } else {
+            self.view_sync = if self.view.is_some() || applied_rev > 0 {
+                ViewSyncState::Idle { applied_rev }
+            } else {
+                ViewSyncState::Uninitialized
+            };
             false
         }
     }
@@ -307,6 +686,16 @@ impl SessionEntry {
     #[cfg(test)]
     pub fn is_empty_view(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.windows.is_empty())
+    }
+
+    /// Snapshot of view-sync state matching `formal/app/SessionViewSync.tla`.
+    #[cfg(test)]
+    pub fn conform_view_sync_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "syncState": self.view_sync.sync_state_name(),
+            "appliedRev": self.view_sync.applied_revision(),
+            "pendingRev": self.view_sync.pending_revision(),
+        })
     }
 
     /// Collect all block IDs currently placed in `view`.
@@ -394,6 +783,26 @@ impl HostEntry {
         }
     }
 
+    /// Clears volatile server metadata when a host permanently disconnects or is torn down.
+    pub fn clear_connection_metadata(&mut self) {
+        self.server_status = None;
+        self.server_version = None;
+        self.tailscale_status = None;
+        self.keymap_hash = None;
+        self.hosts_registry_hash = None;
+    }
+
+    /// Updates host connection status, clearing stale server/tailscale metadata on permanent
+    /// disconnect or terminal error (while preserving `server_status` during `Reconnecting` so
+    /// `apply_bootstrap` can still detect `instance_id` restarts).
+    pub fn mark_disconnected(&mut self, status: HostStatus) {
+        let clear_meta = matches!(status, HostStatus::Disconnected | HostStatus::Error(_));
+        self.status = status;
+        if clear_meta {
+            self.clear_connection_metadata();
+        }
+    }
+
     /// Apply a `session.bootstrap` snapshot cleanly in one pass.
     ///
     /// Returns `true` if `server_status.instance_id` changed from the previously connected server
@@ -415,29 +824,24 @@ impl HostEntry {
         self.server_status = Some(boot.server_status);
 
         if server_restarted {
-            // A restarted Rex server resets per-session view revisions and PTY stream state even
-            // when restored session/block IDs match previous ones. Reset cached revisions so fresh
-            // views and future `session_view_changed` events are never rejected as stale.
+            // A restarted Rex server resets per-session view revisions, layout views, and PTY
+            // stream state even when restored session/block IDs match previous ones. Clear cached
+            // views, blocks, and view-sync state so non-bootstrapped sessions never keep stale
+            // state and fresh views / `session_view_changed` events are never rejected as stale.
             for sess in self.sessions.values_mut() {
-                sess.applied_revision = 0;
-                sess.pending_revision = 0;
-                sess.view_fetch_in_flight = false;
+                sess.view = None;
+                sess.view_sync = ViewSyncState::Uninitialized;
                 sess.warmth = SessionWarmth::Cold;
-                for blk in sess.blocks.values_mut() {
-                    blk.snapshot_ready = false;
-                    blk.pending_resize = None;
-                    blk.last_sent_resize = None;
-                    blk.last_server_size = None;
-                    blk.program_resume_records.clear();
-                }
+                sess.blocks.clear();
             }
         }
 
         let mut new_order = Vec::with_capacity(boot.attach_all.sessions.len());
         let mut live_ids = HashSet::with_capacity(boot.attach_all.sessions.len());
         for summary in boot.attach_all.sessions {
-            live_ids.insert(summary.session_id.clone());
-            new_order.push(summary.session_id.clone());
+            if live_ids.insert(summary.session_id.clone()) {
+                new_order.push(summary.session_id.clone());
+            }
             self.sessions
                 .entry(summary.session_id.clone())
                 .and_modify(|e| e.label = summary.label.clone())
@@ -461,7 +865,11 @@ impl HostEntry {
 
     /// Upsert a newly created session at the end of `session_order`.
     pub fn on_session_created(&mut self, summary: SessionSummary) {
-        if !self.sessions.contains_key(&summary.session_id) {
+        if !self
+            .session_order
+            .iter()
+            .any(|id| id == &summary.session_id)
+        {
             self.session_order.push(summary.session_id.clone());
         }
         self.sessions
@@ -665,27 +1073,32 @@ impl WorkspaceState {
         if let Some(prev) = self.active_session.take() {
             let prev_pinned = self.pinned_sessions.contains(&prev);
             if let Some(entry) = self.session_mut(&prev) {
-                entry.warmth = if prev_pinned {
-                    SessionWarmth::Active
+                if prev_pinned {
+                    entry.warmth = SessionWarmth::Active;
                 } else {
-                    SessionWarmth::WarmBackground
-                };
+                    entry.warmth = SessionWarmth::WarmBackground;
+                    plan.demoted_to_warm = Some(prev.clone());
+                }
+                self.touch_lru(&prev);
             }
-            self.touch_lru(&prev);
-            plan.demoted_to_warm = Some(prev);
         }
 
-        // Promote target session.
-        let was_cold = match self.session_mut(&target) {
+        // Promote target session (never insert a nonexistent target into `warm_lru`).
+        let target_exists = match self.session_mut(&target) {
             Some(entry) => {
                 let cold = entry.warmth == SessionWarmth::Cold;
                 entry.warmth = SessionWarmth::Active;
-                cold
+                plan.needs_attach = cold;
+                true
             }
-            None => true,
+            None => {
+                plan.needs_attach = true;
+                false
+            }
         };
-        plan.needs_attach = was_cold;
-        self.touch_lru(&target);
+        if target_exists {
+            self.touch_lru(&target);
+        }
         self.active_session = Some(target.clone());
 
         // Evict only the oldest background sessions exceeding the bounded warm cache limit,
@@ -698,12 +1111,13 @@ impl WorkspaceState {
             else {
                 break;
             };
-            let oldest = self.warm_lru.remove(evict_idx).expect("valid warm_lru idx");
+            let Some(oldest) = self.warm_lru.remove(evict_idx) else {
+                break;
+            };
             if let Some(entry) = self.session_mut(&oldest) {
                 entry.warmth = SessionWarmth::Cold;
                 for blk in entry.blocks.values_mut() {
-                    blk.snapshot_ready = false;
-                    blk.pending_resize = None;
+                    blk.reset_on_evict();
                 }
             }
             plan.evicted_sessions.push(oldest);
@@ -724,6 +1138,7 @@ impl WorkspaceState {
         let Some(host) = self.hosts.get_mut(host_id) else {
             return false;
         };
+        let my_client_id = host.client_id().map(str::to_owned);
         let Some(session) = host.sessions.get_mut(session_id) else {
             return false;
         };
@@ -778,7 +1193,7 @@ impl WorkspaceState {
             }
             SessionEvent::BlockEvent(blk_ev) => {
                 let blk = session.blocks.entry(blk_ev.block_id.clone()).or_default();
-                apply_block_event_to_state(blk, blk_ev);
+                apply_block_event_to_state(blk, blk_ev, my_client_id.as_deref());
                 false
             }
             _ => false,
@@ -836,14 +1251,19 @@ impl WorkspaceState {
         for host in self.hosts.values() {
             for session in host.sessions.values() {
                 for blk in session.blocks.values() {
-                    if blk.snapshot_ready
-                        && let Some(pending) = &blk.pending_resize
+                    if let BlockResizeState::Ready {
+                        pending: Some((_, timing)),
+                        ..
+                    } = &blk.resize_state
                     {
-                        let due = if pending.immediate {
-                            pending.requested_at
-                        } else {
-                            (pending.requested_at + window)
-                                .min(pending.first_requested_at + max_defer)
+                        let due = match timing {
+                            ResizeTiming::Immediate => Instant::now(),
+                            ResizeTiming::Debounced {
+                                first_requested_at,
+                                latest_requested_at,
+                            } => {
+                                (*latest_requested_at + window).min(*first_requested_at + max_defer)
+                            }
                         };
                         earliest = Some(earliest.map_or(due, |prev| prev.min(due)));
                     }
@@ -862,23 +1282,37 @@ impl WorkspaceState {
         let me = host.client_id().map(str::to_owned);
         let session = host.sessions.get_mut(&key.session_id)?;
         let blk = session.blocks.entry(key.block_id.clone()).or_default();
-        blk.snapshot_ready = true;
-        if let Some(pending) = blk.pending_resize.take() {
-            let server_matches = owned_by_other(blk.owner.as_deref(), me.as_deref())
-                || blk
-                    .last_server_size
-                    .is_some_and(|(c, r)| c == pending.args.columns && r == pending.args.rows);
-            if blk.last_sent_resize.as_ref() != Some(&pending.args) || !server_matches {
-                blk.last_sent_resize = Some(pending.args.clone());
-                return Some(pending.args);
+        match &mut blk.resize_state {
+            BlockResizeState::AwaitingSnapshotReady { deferred } => {
+                let to_send = deferred.take();
+                blk.resize_state = BlockResizeState::Ready {
+                    last_sent: to_send.clone(),
+                    last_server: None,
+                    pending: None,
+                };
+                to_send
+            }
+            BlockResizeState::Ready {
+                last_sent,
+                last_server,
+                pending,
+            } => {
+                if let Some((args, _)) = pending.take() {
+                    let server_matches = owned_by_other(blk.owner.as_deref(), me.as_deref())
+                        || last_server.is_some_and(|(c, r)| c == args.columns && r == args.rows);
+                    if last_sent.as_ref() != Some(&args) || !server_matches {
+                        *last_sent = Some(args.clone());
+                        return Some(args);
+                    }
+                }
+                None
             }
         }
-        None
     }
 
     /// Record an authoritative size/owner update from Rex (`RexApc::Resize` or `size_changed`).
     ///
-    /// Clears stale `last_sent_resize` whenever the server's actual dimensions diverge from what
+    /// Clears stale `last_sent` whenever the server's actual dimensions diverge from what
     /// we previously sent (e.g. another client or side window shrank the block), ensuring that
     /// expanding back to the previous viewport dimensions is NEVER silently suppressed!
     pub fn note_server_resize(
@@ -896,21 +1330,27 @@ impl WorkspaceState {
             return;
         };
         let blk = session.blocks.entry(key.block_id.clone()).or_default();
-        blk.last_server_size = Some((cols, rows));
         blk.owner = owner;
-        // A size set by another owner says nothing about our desired size: keep it cached so we
-        // don't re-send it (and fight that device) on every frame.
-        if !owned_by_other(blk.owner.as_deref(), me.as_deref())
-            && blk
-                .last_sent_resize
-                .as_ref()
-                .is_some_and(|sent| sent.columns != cols || sent.rows != rows)
+        if let BlockResizeState::Ready {
+            last_sent,
+            last_server,
+            ..
+        } = &mut blk.resize_state
         {
-            blk.last_sent_resize = None;
+            *last_server = Some((cols, rows));
+            // A size set by another owner says nothing about our desired size: keep it cached so
+            // we don't re-send it (and fight that device) on every frame.
+            if !owned_by_other(blk.owner.as_deref(), me.as_deref())
+                && last_sent
+                    .as_ref()
+                    .is_some_and(|sent| sent.columns != cols || sent.rows != rows)
+            {
+                *last_sent = None;
+            }
         }
     }
 
-    /// Clears cached `last_sent_resize` for a block (e.g. after ownership transfers to us or a
+    /// Clears cached `last_sent` resize for a block (e.g. after ownership transfers to us or a
     /// fresh snapshot opens) so the next layout pass can immediately reconcile with the server.
     pub fn invalidate_sent_resize(&mut self, key: &BlockKey) {
         if let Some(blk) = self
@@ -918,29 +1358,78 @@ impl WorkspaceState {
             .get_mut(&key.host_id)
             .and_then(|h| h.sessions.get_mut(&key.session_id))
             .and_then(|s| s.blocks.get_mut(&key.block_id))
+            && let BlockResizeState::Ready { last_sent, .. } = &mut blk.resize_state
         {
-            blk.last_sent_resize = None;
+            *last_sent = None;
         }
     }
 
-    /// Resets `view_fetch_in_flight` for `(host_id, session_id)` after a failed `session.view` RPC.
-    pub fn clear_view_fetch_in_flight(&mut self, host_id: &str, session_id: &str) {
+    /// Transitions `(host_id, session_id)` out of `Fetching` after a failed `session.view` RPC.
+    ///
+    /// Returns `true` when an unapplied revision remains (`ViewSyncState::NeedsRetry`) and the
+    /// caller should reschedule a retry fetch via [`Self::take_retry_view_fetch`].
+    pub fn clear_view_fetch_in_flight(&mut self, host_id: &str, session_id: &str) -> bool {
         if let Some(sess) = self
             .hosts
             .get_mut(host_id)
             .and_then(|h| h.sessions.get_mut(session_id))
         {
-            sess.clear_view_fetch_in_flight();
+            sess.clear_view_fetch_in_flight()
+        } else {
+            false
         }
     }
 
-    /// Clears cached `last_sent_resize` across all blocks on `host_id` (e.g. after a transient
+    /// Transitions `(host_id, session_id)` from `NeedsRetry -> Fetching` for single-flight retry.
+    pub fn take_retry_view_fetch(&mut self, host_id: &str, session_id: &str) -> bool {
+        self.hosts
+            .get_mut(host_id)
+            .and_then(|h| h.sessions.get_mut(session_id))
+            .is_some_and(SessionEntry::take_retry_fetch)
+    }
+
+    /// Gates an unsolicited `session.view` fetch through single-flight `ViewSyncState`.
+    pub fn begin_unsolicited_view_fetch(&mut self, host_id: &str, session_id: &str) -> bool {
+        self.hosts
+            .get_mut(host_id)
+            .and_then(|h| h.sessions.get_mut(session_id))
+            .is_some_and(SessionEntry::begin_unsolicited_fetch)
+    }
+
+    /// Transitions all sessions in `NeedsRetry` to `Fetching` and returns their keys to dispatch.
+    pub fn take_all_retry_view_fetches(&mut self) -> Vec<SessionKey> {
+        let mut retries = Vec::new();
+        for (host_id, host) in &mut self.hosts {
+            for (session_id, sess) in &mut host.sessions {
+                if sess.take_retry_fetch() {
+                    retries.push(SessionKey::new(host_id.clone(), session_id.clone()));
+                }
+            }
+        }
+        retries
+    }
+
+    /// Clears the unread bell indicator for `key` (e.g. when the user focuses the pane).
+    /// Returns `true` if `has_bell` was previously set.
+    pub fn clear_bell(&mut self, key: &BlockKey) -> bool {
+        if let Some(blk) = self.block_mut(key) {
+            let had = blk.has_bell;
+            blk.has_bell = false;
+            had
+        } else {
+            false
+        }
+    }
+
+    /// Clears cached `last_sent` resize across all blocks on `host_id` (e.g. after a transient
     /// `com.superlogical.terminal.resize` `HostError`) so future resizes can retry cleanly.
     pub fn invalidate_host_sent_resizes(&mut self, host_id: &str) {
         if let Some(host) = self.hosts.get_mut(host_id) {
             for session in host.sessions.values_mut() {
                 for blk in session.blocks.values_mut() {
-                    blk.last_sent_resize = None;
+                    if let BlockResizeState::Ready { last_sent, .. } = &mut blk.resize_state {
+                        *last_sent = None;
+                    }
                 }
             }
         }
@@ -949,8 +1438,8 @@ impl WorkspaceState {
     /// Queue a desired resize for a block (coalesced over `self.resize_coalesce` and strictly gated
     /// behind `snapshot_ready`).
     ///
-    /// Re-queuing the exact same `args` NEVER resets `requested_at`, preventing continuous repaints
-    /// from starving the debounce timer.
+    /// Re-queuing the exact same `args` NEVER resets `latest_requested_at`, preventing continuous
+    /// repaints from starving the debounce timer.
     pub fn queue_resize(&mut self, key: &BlockKey, args: TerminalResizeArgs, now: Instant) {
         self.queue_resize_with_priority(key, args, now, false);
     }
@@ -982,39 +1471,54 @@ impl WorkspaceState {
         };
         let blk = session.blocks.entry(key.block_id.clone()).or_default();
 
-        // Only skip when BOTH last_sent_resize AND server's authoritative size already match `args`
-        // (another owner's size never counts as divergence — see `owned_by_other`).
-        let server_diverges = !owned_by_other(blk.owner.as_deref(), me.as_deref())
-            && blk
-                .last_server_size
-                .is_some_and(|(c, r)| c != args.columns || r != args.rows);
-        if !server_diverges
-            && blk.last_sent_resize.as_ref() == Some(&args)
-            && blk.pending_resize.is_none()
-        {
-            return;
-        }
-
-        // Critical: if identical args are already queued, keep the existing deadline (never starve!).
-        if let Some(existing) = blk.pending_resize.as_mut()
-            && existing.args == args
-        {
-            if immediate {
-                existing.immediate = true;
+        match &mut blk.resize_state {
+            BlockResizeState::AwaitingSnapshotReady { deferred } => {
+                *deferred = Some(args);
             }
-            return;
-        }
+            BlockResizeState::Ready {
+                last_sent,
+                last_server,
+                pending,
+            } => {
+                // Only skip when BOTH last_sent AND server's authoritative size already match
+                // `args` (another owner's size never counts as divergence — see `owned_by_other`).
+                let server_diverges = !owned_by_other(blk.owner.as_deref(), me.as_deref())
+                    && last_server.is_some_and(|(c, r)| c != args.columns || r != args.rows);
+                if !server_diverges && last_sent.as_ref() == Some(&args) && pending.is_none() {
+                    return;
+                }
 
-        let first_requested_at = blk
-            .pending_resize
-            .as_ref()
-            .map_or(now, |p| p.first_requested_at);
-        blk.pending_resize = Some(CoalescedResize {
-            args,
-            requested_at: now,
-            first_requested_at,
-            immediate,
-        });
+                // Critical: if identical args are already queued, keep the existing deadline
+                // (never starve!).
+                if let Some((existing_args, existing_timing)) = pending.as_mut()
+                    && *existing_args == args
+                {
+                    if immediate {
+                        *existing_timing = ResizeTiming::Immediate;
+                    }
+                    return;
+                }
+
+                let timing = if immediate {
+                    ResizeTiming::Immediate
+                } else {
+                    let first_requested_at = match pending.as_ref() {
+                        Some((
+                            _,
+                            ResizeTiming::Debounced {
+                                first_requested_at, ..
+                            },
+                        )) => *first_requested_at,
+                        _ => now,
+                    };
+                    ResizeTiming::Debounced {
+                        first_requested_at,
+                        latest_requested_at: now,
+                    }
+                };
+                *pending = Some((args, timing));
+            }
+        }
     }
 
     /// Drain all coalesced resizes whose `snapshot_ready == true` and coalesce deadline has elapsed.
@@ -1027,28 +1531,37 @@ impl WorkspaceState {
             let me = host.client_id().map(str::to_owned);
             for (session_id, session) in &mut host.sessions {
                 for (block_id, blk) in &mut session.blocks {
-                    if !blk.snapshot_ready {
+                    let BlockResizeState::Ready {
+                        last_sent,
+                        last_server,
+                        pending,
+                    } = &mut blk.resize_state
+                    else {
                         continue;
-                    }
-                    let due = blk.pending_resize.as_ref().is_some_and(|p| {
-                        p.immediate
-                            || now.saturating_duration_since(p.requested_at) >= window
-                            || now.saturating_duration_since(p.first_requested_at) >= max_defer
+                    };
+                    let due = pending.as_ref().is_some_and(|(_, timing)| match timing {
+                        ResizeTiming::Immediate => true,
+                        ResizeTiming::Debounced {
+                            first_requested_at,
+                            latest_requested_at,
+                        } => {
+                            now.saturating_duration_since(*latest_requested_at) >= window
+                                || now.saturating_duration_since(*first_requested_at) >= max_defer
+                        }
                     });
-                    if due && let Some(pending) = blk.pending_resize.take() {
+                    if due && let Some((args, _)) = pending.take() {
                         let server_diverges = !owned_by_other(blk.owner.as_deref(), me.as_deref())
-                            && blk.last_server_size.is_some_and(|(c, r)| {
-                                c != pending.args.columns || r != pending.args.rows
-                            });
-                        if blk.last_sent_resize.as_ref() != Some(&pending.args) || server_diverges {
-                            blk.last_sent_resize = Some(pending.args.clone());
+                            && last_server
+                                .is_some_and(|(c, r)| c != args.columns || r != args.rows);
+                        if last_sent.as_ref() != Some(&args) || server_diverges {
+                            *last_sent = Some(args.clone());
                             ready.push((
                                 BlockKey::new(
                                     host_id.clone(),
                                     session_id.clone(),
                                     block_id.clone(),
                                 ),
-                                pending.args,
+                                args,
                             ));
                         }
                     }
@@ -1072,19 +1585,20 @@ impl WorkspaceState {
             .decide(host.client_id(), current_owner, trigger)
     }
 
-    /// Remove a destroyed session from LRU and active selection.
+    /// Remove a destroyed session from LRU, pinned sessions, and active selection.
     pub fn on_session_destroyed(&mut self, host_id: &str, session_id: &str) {
         if let Some(host) = self.hosts.get_mut(host_id) {
             host.on_session_destroyed(session_id);
         }
         let target = SessionKey::new(host_id, session_id);
         self.warm_lru.retain(|k| k != &target);
+        self.pinned_sessions.remove(&target);
         if self.active_session.as_ref() == Some(&target) {
             self.active_session = None;
         }
     }
 
-    /// Removes a host and all of its tracked sessions from workspace state and LRU cache.
+    /// Removes a host and all of its tracked sessions from workspace state, pinned sessions, and LRU.
     pub fn remove_host(&mut self, host_id: &str) -> Vec<SessionKey> {
         let removed_sessions: Vec<SessionKey> = self
             .hosts
@@ -1098,6 +1612,7 @@ impl WorkspaceState {
             .unwrap_or_default();
         self.host_order.retain(|id| id != host_id);
         self.warm_lru.retain(|k| k.host_id != host_id);
+        self.pinned_sessions.retain(|k| k.host_id != host_id);
         if self
             .active_session
             .as_ref()
@@ -1114,7 +1629,11 @@ impl WorkspaceState {
     }
 }
 
-fn apply_block_event_to_state(blk: &mut BlockRuntimeState, ev: &BlockEventPayload) {
+fn apply_block_event_to_state(
+    blk: &mut BlockRuntimeState,
+    ev: &BlockEventPayload,
+    my_client_id: Option<&str>,
+) {
     match ev.name.as_str() {
         "program_status_changed" => {
             let raw = ev.payload.get("record").unwrap_or(&ev.payload);
@@ -1196,23 +1715,34 @@ fn apply_block_event_to_state(blk: &mut BlockRuntimeState, ev: &BlockEventPayloa
             }
         }
         "size_changed" => {
+            // Update owner FIRST so `owned_by_other` checks against the authoritative new owner
+            // (matches `formal/app/MultiClientResizeOwnership.tla`).
+            if let Some(owner_val) = ev.payload.get("owner") {
+                blk.owner = owner_val.as_str().map(str::to_owned);
+            }
             if let (Some(cols), Some(rows)) = (
                 ev.payload.get("columns").and_then(|v| v.as_u64()),
                 ev.payload.get("rows").and_then(|v| v.as_u64()),
             ) {
                 let c = cols.min(u64::from(u16::MAX)) as u16;
                 let r = rows.min(u64::from(u16::MAX)) as u16;
-                blk.last_server_size = Some((c, r));
-                if blk
-                    .last_sent_resize
-                    .as_ref()
-                    .is_some_and(|sent| sent.columns != c || sent.rows != r)
+                if let BlockResizeState::Ready {
+                    last_sent,
+                    last_server,
+                    ..
+                } = &mut blk.resize_state
                 {
-                    blk.last_sent_resize = None;
+                    *last_server = Some((c, r));
+                    // Never clear `last_sent` when another client owns the block: otherwise our
+                    // next render frame re-sends local dimensions and fights the remote device.
+                    if !owned_by_other(blk.owner.as_deref(), my_client_id)
+                        && last_sent
+                            .as_ref()
+                            .is_some_and(|sent| sent.columns != c || sent.rows != r)
+                    {
+                        *last_sent = None;
+                    }
                 }
-            }
-            if let Some(owner_val) = ev.payload.get("owner") {
-                blk.owner = owner_val.as_str().map(str::to_owned);
             }
         }
         "ports_changed" => {
@@ -1243,10 +1773,165 @@ pub fn theme_palette_to_rex_args(palette: &ThemePalette) -> TerminalSetThemeArgs
     }
 }
 
+/// Test-only JSONL trace recorder emitting observations matching `formal/app/SessionViewSync.tla`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct ViewSyncConformTrace {
+    lines: Vec<String>,
+}
+
+#[cfg(test)]
+impl ViewSyncConformTrace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_init(&mut self, entry: &SessionEntry) {
+        let obs = serde_json::json!({
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_server_advance_rev(&mut self) {
+        self.lines
+            .push(serde_json::json!({ "action": "ServerAdvanceRev" }).to_string());
+    }
+
+    pub fn record_recv_view_changed(&mut self, rev: u64, entry: &SessionEntry) {
+        let obs = serde_json::json!({
+            "action": "RecvViewChanged",
+            "params": [rev],
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_unsolicited_fetch(&mut self, entry: &SessionEntry) {
+        let obs = serde_json::json!({
+            "action": "UnsolicitedFetchView",
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_rpc_return_ok(&mut self, entry: &SessionEntry) {
+        // `RpcReturnOk` quantifies over state variable `inFlightRpcs`, so `everystate conform`
+        // matches it via `state` (omitting `action`; `step` is informational metadata).
+        let obs = serde_json::json!({
+            "step": "RpcReturnOk",
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_rpc_return_fail(&mut self, entry: &SessionEntry) {
+        let obs = serde_json::json!({
+            "step": "RpcReturnFail",
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_retry_needs_retry(&mut self, entry: &SessionEntry) {
+        let obs = serde_json::json!({
+            "action": "RetryNeedsRetry",
+            "state": entry.conform_view_sync_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn to_jsonl(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Test-only JSONL trace recorder emitting observations matching
+/// `formal/app/MultiClientResizeOwnership.tla`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct ResizeConformTrace {
+    lines: Vec<String>,
+}
+
+#[cfg(test)]
+impl ResizeConformTrace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_init(
+        &mut self,
+        blk: &BlockRuntimeState,
+        my_client_id: Option<&str>,
+        size_to_id: impl Fn(u16, u16) -> u64,
+    ) {
+        let obs = serde_json::json!({
+            "state": blk.conform_resize_state(my_client_id, size_to_id),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_remote_takes_and_resizes(&mut self) {
+        self.lines
+            .push(serde_json::json!({ "action": "RemoteDeviceTakesAndResizes" }).to_string());
+    }
+
+    pub fn record_local_recv_size_changed(
+        &mut self,
+        blk: &BlockRuntimeState,
+        my_client_id: Option<&str>,
+        size_to_id: impl Fn(u16, u16) -> u64,
+    ) {
+        let obs = serde_json::json!({
+            "action": "LocalRecvSizeChanged",
+            "state": blk.conform_resize_state(my_client_id, size_to_id),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_local_window_render_resize(
+        &mut self,
+        win_id: u64,
+        blk: &BlockRuntimeState,
+        my_client_id: Option<&str>,
+        size_to_id: impl Fn(u16, u16) -> u64,
+    ) {
+        let obs = serde_json::json!({
+            "action": "LocalWindowRenderResize",
+            "params": [win_id],
+            "state": blk.conform_resize_state(my_client_id, size_to_id),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_switch_local_focus(&mut self, focused_win: u64) {
+        let obs = serde_json::json!({
+            "action": "SwitchLocalFocus",
+            "state": { "focusedLocalWin": focused_win },
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn to_jsonl(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rex_proto::types::{BlockView, LayerView, LayoutNode, WindowView};
+    use rex_proto::types::{
+        AttachAllSnapshot, AttachedSessionSnapshot, BlockView, LayerView, LayoutNode, WindowView,
+    };
 
     fn dummy_view(session_id: &str, rev: u64, block_ids: &[&str]) -> SessionView {
         let windows = block_ids
@@ -1330,7 +2015,7 @@ mod tests {
         assert!(entry.apply_view(dummy_view("s1", 10, &["b1"])));
         // Completing rev 12 settles cleanly with no further fetch.
         assert!(!entry.apply_view(dummy_view("s1", 12, &["b1"])));
-        assert_eq!(entry.applied_revision, 12);
+        assert_eq!(entry.applied_revision(), 12);
         // Out-of-order rev 11 is ignored cleanly.
         assert!(!entry.note_view_changed(11));
     }
@@ -1347,7 +2032,7 @@ mod tests {
         // Empty windows array during tr3x sync must NEVER destroy the session!
         entry.apply_view(dummy_view("t3", 6, &[]));
         assert!(entry.is_empty_view());
-        assert_eq!(entry.applied_revision, 6);
+        assert_eq!(entry.applied_revision(), 6);
         assert_eq!(entry.label, "T3 Code");
         assert!(entry.blocks.is_empty());
     }
@@ -1648,23 +2333,24 @@ mod tests {
         let mut ws = setup_workspace_with_sessions(4, &["s1"]);
         let sk = SessionKey::new("local", "s1");
 
-        // First view-changed event sets `view_fetch_in_flight = true`.
+        // First view-changed event transitions to Fetching.
         assert!(ws.apply_session_event(
             "local",
             "s1",
             &SessionEvent::SessionViewChanged { revision: 2 },
         ));
-        assert!(ws.session(&sk).unwrap().view_fetch_in_flight);
+        assert!(ws.session(&sk).unwrap().view_fetch_in_flight());
 
-        // Simulate `session.view` failing (e.g. transient disconnect): resetting the flag allows
-        // the next higher revision to trigger a fresh fetch instead of deadlocking forever.
-        ws.clear_view_fetch_in_flight("local", "s1");
-        assert!(!ws.session(&sk).unwrap().view_fetch_in_flight);
+        // Transient failure transitions to NeedsRetry (not in flight, retry required).
+        assert!(ws.clear_view_fetch_in_flight("local", "s1"));
+        assert!(!ws.session(&sk).unwrap().view_fetch_in_flight());
+        assert!(ws.session(&sk).unwrap().needs_view_retry());
         assert!(ws.apply_session_event(
             "local",
             "s1",
             &SessionEvent::SessionViewChanged { revision: 3 },
         ));
+        assert!(ws.session(&sk).unwrap().view_fetch_in_flight());
     }
 
     #[test]
@@ -1692,8 +2378,9 @@ mod tests {
             truncated: None,
             id: None,
         });
-        assert_eq!(blk.listening_ports.len(), 1);
-        assert_eq!(blk.listening_ports[0].port, 3000);
+        assert_eq!(blk.listening_ports().len(), 1);
+        assert_eq!(blk.listening_ports()[0].port, 3000);
+        assert_eq!(blk.ports_status(), Some(PortScanStatus::Ok));
         assert_eq!(normalize_tunnel_host("fe80::1%1"), "fe80::1%1");
         assert_eq!(
             format_port_http_url(&normalize_tunnel_host("fe80::1%1"), 3000),
@@ -1703,5 +2390,227 @@ mod tests {
             format_port_http_url(&normalize_tunnel_host("0.0.0.0"), 8080),
             "http://127.0.0.1:8080"
         );
+    }
+
+    #[test]
+    fn view_sync_state_retries_after_failure_and_gates_unsolicited_fetches() {
+        let mut entry = SessionEntry::new(SessionSummary {
+            session_id: "s1".into(),
+            label: "S1".into(),
+        });
+        entry.apply_view(dummy_view("s1", 1, &["b1"]));
+
+        let mut trace = ViewSyncConformTrace::new();
+        trace.record_init(&entry);
+
+        // Unsolicited fetch succeeds only when Idle.
+        assert!(entry.begin_unsolicited_fetch());
+        trace.record_unsolicited_fetch(&entry);
+        assert!(!entry.begin_unsolicited_fetch());
+
+        // Server advances to rev 2 while unsolicited fetch is in flight.
+        trace.record_server_advance_rev();
+        assert!(!entry.note_view_changed(2));
+        trace.record_recv_view_changed(2, &entry);
+
+        // RPC fails -> transitions to NeedsRetry (pending rev 2 > applied rev 1).
+        assert!(entry.clear_view_fetch_in_flight());
+        trace.record_rpc_return_fail(&entry);
+        assert!(matches!(
+            entry.view_sync,
+            ViewSyncState::NeedsRetry {
+                applied_rev: 1,
+                target_rev: 2,
+            }
+        ));
+        assert!(!entry.begin_unsolicited_fetch());
+
+        // Retry transitions NeedsRetry -> Fetching, then apply_view(2) settles to Idle.
+        assert!(entry.take_retry_fetch());
+        trace.record_retry_needs_retry(&entry);
+        assert!(!entry.take_retry_fetch());
+        assert!(!entry.apply_view(dummy_view("s1", 2, &["b1"])));
+        trace.record_rpc_return_ok(&entry);
+        assert_eq!(entry.view_sync, ViewSyncState::Idle { applied_rev: 2 });
+        assert!(trace.to_jsonl().contains("\"RetryNeedsRetry\""));
+    }
+
+    #[test]
+    fn size_changed_event_preserves_last_sent_when_remote_takes_ownership() {
+        let mut ws = setup_workspace_with_sessions(4, &["t3"]);
+        let key = BlockKey::new("local", "t3", "b1");
+        let _ = ws.mark_snapshot_ready(&key);
+
+        let wide = TerminalResizeArgs {
+            columns: 200,
+            rows: 50,
+            cell_width_px: Some(9),
+            cell_height_px: Some(18),
+        };
+        let t0 = Instant::now();
+        ws.queue_resize_immediate(&key, wide.clone(), t0);
+        assert_eq!(
+            ws.drain_ready_resizes(t0),
+            vec![(key.clone(), wide.clone())]
+        );
+
+        let size_to_id = |cols: u16, _rows: u16| match cols {
+            200 => 1,
+            98 => 2,
+            _ => 3,
+        };
+        let mut trace = ResizeConformTrace::new();
+        // Seed initial server size = 200x50 owned by local.
+        ws.note_server_resize(&key, 200, 50, Some("client:me".into()));
+        trace.record_init(ws.block(&key).unwrap(), Some("client:me"), size_to_id);
+
+        // Remote client takes ownership and shrinks PTY to 82x50 via BlockEvent("size_changed").
+        trace.record_remote_takes_and_resizes();
+        let ev = SessionEvent::BlockEvent(BlockEventPayload {
+            block_id: "b1".into(),
+            creator_name: Some("com.superlogical.terminal".into()),
+            name: "size_changed".into(),
+            payload: serde_json::json!({
+                "columns": 82,
+                "rows": 50,
+                "owner": "client:remote-b"
+            }),
+        });
+        assert!(!ws.apply_session_event("local", "t3", &ev));
+        let blk = ws.block(&key).unwrap();
+        trace.record_local_recv_size_changed(blk, Some("client:me"), size_to_id);
+        assert_eq!(blk.owner.as_deref(), Some("client:remote-b"));
+        assert_eq!(blk.last_server_size(), Some((82, 50)));
+        assert_eq!(
+            blk.last_sent_resize(),
+            Some(&wide),
+            "size_changed owned by remote client must preserve last_sent_resize"
+        );
+
+        // Re-queuing local desired size does NOT fight the remote owner!
+        ws.queue_resize_immediate(&key, wide, t0 + Duration::from_millis(20));
+        assert!(
+            ws.drain_ready_resizes(t0 + Duration::from_millis(20))
+                .is_empty()
+        );
+        assert!(trace.to_jsonl().contains("\"LocalRecvSizeChanged\""));
+    }
+
+    #[test]
+    fn apply_bootstrap_server_restart_clears_stale_views_blocks_and_dedupes_order() {
+        let mut host = HostEntry::new(
+            "local",
+            "Local",
+            RexEndpoint::parse("unix:///run/user/1000/rex/server.sock").unwrap(),
+        );
+        let mk_boot = |inst: &str, rev: u64, dup_s2: bool| {
+            let mut sessions = vec![
+                SessionSummary {
+                    session_id: "s1".into(),
+                    label: "One".into(),
+                },
+                SessionSummary {
+                    session_id: "s2".into(),
+                    label: "Two".into(),
+                },
+            ];
+            if dup_s2 {
+                sessions.push(SessionSummary {
+                    session_id: "s2".into(),
+                    label: "Two".into(),
+                });
+            }
+            SessionBootstrapResponse {
+                client_id: format!("cli-{inst}"),
+                server_status: ServerStatus {
+                    pid: 100,
+                    instance_id: inst.into(),
+                    host_id: Some("h1".into()),
+                    started_at: "2026-11-29T10:00:00Z".into(),
+                    exit_empty: false,
+                    session_count: 2,
+                    tailscale: None,
+                    api_revision: Some(24),
+                    api_min_revision: Some(0),
+                    config: None,
+                    listeners: Vec::new(),
+                },
+                attach_all: AttachAllSnapshot { sessions },
+                selected_session: Some(AttachedSessionSnapshot {
+                    session: SessionSummary {
+                        session_id: "s1".into(),
+                        label: "One".into(),
+                    },
+                    view: dummy_view("s1", rev, &["b1"]),
+                }),
+                attached_sessions: Vec::new(),
+                data_tickets: Vec::new(),
+            }
+        };
+
+        assert!(!host.apply_bootstrap(mk_boot("inst-1", 10, true), 24));
+        assert_eq!(host.session_order, vec!["s1", "s2"]);
+        host.sessions
+            .get_mut("s2")
+            .unwrap()
+            .apply_view(dummy_view("s2", 42, &["stale-blk"]));
+        assert!(host.sessions["s2"].view.is_some());
+        assert!(host.sessions["s2"].blocks.contains_key("stale-blk"));
+
+        // Server restarts with new instance_id: non-bootstrapped `s2` must lose stale view & blocks.
+        assert!(host.apply_bootstrap(mk_boot("inst-2", 1, false), 24));
+        assert_eq!(host.sessions["s1"].applied_revision(), 1);
+        assert_eq!(host.sessions["s2"].applied_revision(), 0);
+        assert!(host.sessions["s2"].view.is_none());
+        assert!(host.sessions["s2"].blocks.is_empty());
+    }
+
+    #[test]
+    fn select_session_pinned_and_nonexistent_and_bell_and_disconnect_cleanup() {
+        let mut ws = setup_workspace_with_sessions(2, &["s1", "s2"]);
+        let s1 = SessionKey::new("local", "s1");
+        let s2 = SessionKey::new("local", "s2");
+        let ghost = SessionKey::new("local", "does-not-exist");
+
+        ws.pinned_sessions.insert(s1.clone());
+        let _ = ws.select_session(s1.clone());
+
+        // Switching away from pinned `s1` keeps `s1` Active and does NOT report `demoted_to_warm`.
+        let p2 = ws.select_session(s2.clone());
+        assert_eq!(p2.demoted_to_warm, None);
+        assert_eq!(ws.session(&s1).unwrap().warmth, SessionWarmth::Active);
+
+        // Selecting a nonexistent target does not pollute `warm_lru`.
+        let p_ghost = ws.select_session(ghost.clone());
+        assert!(p_ghost.needs_attach);
+        assert!(!ws.warm_lru.contains(&ghost));
+
+        // Bell clears cleanly on focus.
+        let bk = BlockKey::new("local", "s1", "b1");
+        ws.apply_session_event(
+            "local",
+            "s1",
+            &SessionEvent::BlockEvent(BlockEventPayload {
+                block_id: "b1".into(),
+                creator_name: None,
+                name: "bell".into(),
+                payload: serde_json::json!({}),
+            }),
+        );
+        assert!(ws.block(&bk).unwrap().has_bell);
+        assert!(ws.clear_bell(&bk));
+        assert!(!ws.block(&bk).unwrap().has_bell);
+        assert!(!ws.clear_bell(&bk));
+
+        // Destroying session / removing host prunes `pinned_sessions`.
+        ws.on_session_destroyed("local", "s1");
+        assert!(!ws.pinned_sessions.contains(&s1));
+        ws.pinned_sessions.insert(s2.clone());
+        ws.host_mut("local")
+            .unwrap()
+            .mark_disconnected(HostStatus::Disconnected);
+        assert!(ws.host("local").unwrap().server_status.is_none());
+        let _ = ws.remove_host("local");
+        assert!(!ws.pinned_sessions.contains(&s2));
     }
 }

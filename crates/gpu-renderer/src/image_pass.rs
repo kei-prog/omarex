@@ -195,6 +195,28 @@ impl ImageTextureCache {
     pub fn set_max_vram_bytes(&mut self, max_bytes: usize) {
         self.max_vram_bytes = max_bytes.max(1024 * 1024);
         self.evict_to_budget(None);
+        self.debug_assert_invariants();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_vram_bytes_exact(&mut self, max_bytes: usize) {
+        self.max_vram_bytes = max_bytes;
+        self.evict_to_budget(None);
+        self.debug_assert_invariants();
+    }
+
+    fn debug_assert_invariants(&self) {
+        let sum: usize = self.entries.values().map(|e| e.vram_bytes).sum();
+        debug_assert_eq!(
+            self.total_vram_bytes, sum,
+            "ImageTextureCache total_vram_bytes drifted from entry sum"
+        );
+        debug_assert!(
+            self.total_vram_bytes <= self.max_vram_bytes,
+            "ImageTextureCache exceeded max_vram_bytes ({} > {})",
+            self.total_vram_bytes,
+            self.max_vram_bytes
+        );
     }
 
     /// Returns `true` if `id` is already cached at the exact `generation`.
@@ -282,37 +304,8 @@ impl ImageTextureCache {
             return Err(RenderError::InvalidDimensions { width, height });
         }
 
-        // Fast path: reuse existing GPU texture & bind group in-place when dimensions match
-        // (avoids per-frame Vulkan texture/bind-group reallocation for video & animated GIFs).
-        if let Some(existing) = self.entries.get_mut(&upload.id)
-            && existing.width == width
-            && existing.height == height
-        {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &existing.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &owned_rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            existing.generation = upload.generation;
-            existing.last_used_frame = self.frame_counter;
-            return Ok(true);
-        }
-
-        self.insert_rgba8_texture(
+        // Fast path & texture insertion unified with `upload_rgba8_frame`.
+        self.upload_rgba8_inner(
             device,
             queue,
             upload.id,
@@ -320,8 +313,7 @@ impl ImageTextureCache {
             width,
             height,
             &owned_rgba,
-        )?;
-        Ok(true)
+        )
     }
 
     /// Uploads or replaces a dynamic RGBA8 frame (e.g. viewer image, animated GIF, or video frame)
@@ -356,6 +348,31 @@ impl ImageTextureCache {
             )));
         }
 
+        self.upload_rgba8_inner(device, queue, id, generation, width, height, rgba)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rgba8_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<bool, RenderError> {
+        let vram_bytes = checked_byte_len(width, height, 4)?;
+        if vram_bytes > self.max_vram_bytes {
+            return Err(RenderError::ImageBudgetExceeded {
+                id,
+                bytes: vram_bytes,
+                budget: self.max_vram_bytes,
+            });
+        }
+
+        // Fast path: reuse existing GPU texture & bind group in-place when dimensions match
+        // (avoids per-frame Vulkan texture/bind-group reallocation for video & animated GIFs).
         if let Some(existing) = self.entries.get_mut(&id)
             && existing.width == width
             && existing.height == height
@@ -381,10 +398,14 @@ impl ImageTextureCache {
             );
             existing.generation = generation;
             existing.last_used_frame = self.frame_counter;
+            self.debug_assert_invariants();
             return Ok(true);
         }
 
-        self.insert_rgba8_texture(device, queue, id, generation, width, height, rgba)?;
+        self.insert_rgba8_texture(
+            device, queue, id, generation, width, height, vram_bytes, rgba,
+        )?;
+        self.debug_assert_invariants();
         Ok(true)
     }
 
@@ -397,9 +418,10 @@ impl ImageTextureCache {
         generation: u64,
         width: u32,
         height: u32,
+        vram_bytes: usize,
         rgba: &[u8],
     ) -> Result<(), RenderError> {
-        let vram_bytes = (width as usize) * (height as usize) * 4;
+        debug_assert!(vram_bytes <= self.max_vram_bytes);
 
         // Remove previous version of this ID before accounting budget.
         if let Some(prev) = self.entries.remove(&id) {
@@ -596,7 +618,14 @@ pub fn rasterize_svg_rgba8(
 
     // tiny-skia produces premultiplied sRGB RGBA8; unpremultiply into straight sRGB RGBA8
     // to match Rgba8UnormSrgb sampling + ALPHA_BLENDING.
-    let raw = pixmap.data();
+    let rgba = unpremultiply_srgb_rgba8(pixmap.data());
+
+    Ok((px_w, px_h, rgba, orig_w, orig_h))
+}
+
+/// Converts premultiplied sRGB RGBA8 pixels (from `tiny-skia`) into straight-alpha sRGB RGBA8
+/// matching `Rgba8UnormSrgb` sampling with `BlendState::ALPHA_BLENDING`.
+pub(crate) fn unpremultiply_srgb_rgba8(raw: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(raw.len());
     for px in raw.as_chunks::<4>().0 {
         let a = px[3];
@@ -613,8 +642,7 @@ pub fn rasterize_svg_rgba8(
             rgba.extend_from_slice(&[unpremul(px[0]), unpremul(px[1]), unpremul(px[2]), a]);
         }
     }
-
-    Ok((px_w, px_h, rgba, orig_w, orig_h))
+    rgba
 }
 
 #[cfg(test)]

@@ -8,15 +8,20 @@ pub mod transfer;
 pub mod transport;
 pub mod types;
 
+#[cfg(test)]
+mod formal_tests;
+
 use thiserror::Error;
 
-pub use control::{ControlClient, ControlConfig, ControlNotification, RpcOutcome};
-pub use data_stream::{
-    BytesDataStream, DataCloseAction, DataReconnectToken, DataRejectReason, DataWelcome,
-    FramedChunk, RecoveryOutcome, RexApcFramer, RexControlMessage, TerminalDataStream,
-    TerminalStreamChunk,
+pub use control::{
+    ConnectionStatus, ControlClient, ControlConfig, ControlNotification, RpcOutcome,
 };
-pub use endpoint::RexEndpoint;
+pub use data_stream::{
+    BytesDataStream, BytesStreamPhase, DataCloseAction, DataReconnectToken, DataRejectReason,
+    DataWelcome, FramedChunk, RecoveryOutcome, RexApcFramer, RexControlMessage,
+    TerminalCloseReason, TerminalDataStream, TerminalStreamChunk, TerminalStreamPhase,
+};
+pub use endpoint::{ApiPath, RexEndpoint, TcpScheme};
 pub use transfer::{
     DEFAULT_MAX_DOWNLOAD_BYTES, DownloadResult, TRANSFER_CHUNK_BYTES, TransferProgress,
     UploadBatch, UploadResult, download_file, upload_file,

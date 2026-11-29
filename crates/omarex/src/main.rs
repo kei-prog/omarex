@@ -4,9 +4,13 @@ pub mod app;
 pub mod audio_chime;
 pub mod bridge;
 pub mod config;
+#[cfg(test)]
+mod formal_conform;
 pub mod host_manager;
 pub(crate) mod media_viewer;
 pub mod pane_store;
+#[cfg(test)]
+mod property_invariants;
 #[cfg(target_os = "linux")]
 pub mod wayland_dnd;
 pub mod workspace;
@@ -106,9 +110,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     let mut headless_path: Option<PathBuf> = None;
     let mut headless_viewers: Vec<String> = Vec::new();
     let mut headless_scenario: Option<HeadlessScenario> = None;
-    let mut width: u32 = 1440;
-    let mut height: u32 = 900;
-    let mut scale: f32 = 1.0;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut scale: Option<f32> = None;
     let mut force_light = false;
     let mut app_id: Option<String> = None;
     let mut window_title: Option<String> = None;
@@ -131,17 +135,19 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
             headless_scenario =
                 Some(HeadlessScenario::parse(val).map_err(|msg| anyhow::anyhow!("{msg}"))?);
         } else if let Some(val) = arg.strip_prefix("--width=") {
-            width = val
-                .parse::<u32>()
-                .map_err(|_| anyhow::anyhow!("invalid --width `{val}`"))?
-                .clamp(320, 8192);
+            width = Some(
+                val.parse::<u32>()
+                    .map_err(|_| anyhow::anyhow!("invalid --width `{val}`"))?
+                    .clamp(320, 8192),
+            );
         } else if let Some(val) = arg.strip_prefix("--height=") {
-            height = val
-                .parse::<u32>()
-                .map_err(|_| anyhow::anyhow!("invalid --height `{val}`"))?
-                .clamp(240, 8192);
+            height = Some(
+                val.parse::<u32>()
+                    .map_err(|_| anyhow::anyhow!("invalid --height `{val}`"))?
+                    .clamp(240, 8192),
+            );
         } else if let Some(val) = arg.strip_prefix("--scale=") {
-            scale = parse_scale_arg(val)?;
+            scale = Some(parse_scale_arg(val)?);
         } else if let Some(val) = arg
             .strip_prefix("--class=")
             .or_else(|| arg.strip_prefix("--app-id="))
@@ -194,27 +200,29 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
                     let Some(val) = args.get(i) else {
                         bail!("missing value for --width");
                     };
-                    width = val
-                        .parse::<u32>()
-                        .map_err(|_| anyhow::anyhow!("invalid --width `{val}`"))?
-                        .clamp(320, 8192);
+                    width = Some(
+                        val.parse::<u32>()
+                            .map_err(|_| anyhow::anyhow!("invalid --width `{val}`"))?
+                            .clamp(320, 8192),
+                    );
                 }
                 "--height" => {
                     i += 1;
                     let Some(val) = args.get(i) else {
                         bail!("missing value for --height");
                     };
-                    height = val
-                        .parse::<u32>()
-                        .map_err(|_| anyhow::anyhow!("invalid --height `{val}`"))?
-                        .clamp(240, 8192);
+                    height = Some(
+                        val.parse::<u32>()
+                            .map_err(|_| anyhow::anyhow!("invalid --height `{val}`"))?
+                            .clamp(240, 8192),
+                    );
                 }
                 "--scale" => {
                     i += 1;
                     let Some(val) = args.get(i) else {
                         bail!("missing value for --scale");
                     };
-                    scale = parse_scale_arg(val)?;
+                    scale = Some(parse_scale_arg(val)?);
                 }
                 "--light" => {
                     force_light = true;
@@ -274,20 +282,38 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction> {
     }
 
     if let Some(out_path) = headless_path {
+        if command.is_some() || wait_after_command {
+            bail!(
+                "GUI command options (-e/--command, --hold) cannot be combined with --headless-render"
+            );
+        }
         Ok(CliAction::HeadlessRender {
             out_path,
             options: HeadlessRenderOptions {
                 server_override: server,
                 session_filter: session,
-                width,
-                height,
-                scale_factor: scale,
+                width: width.unwrap_or(1440),
+                height: height.unwrap_or(900),
+                scale_factor: scale.unwrap_or(1.0),
                 force_light,
                 viewer_paths: headless_viewers,
                 scenario: headless_scenario,
             },
         })
     } else {
+        if headless_scenario.is_some()
+            || !headless_viewers.is_empty()
+            || width.is_some()
+            || height.is_some()
+            || scale.is_some()
+        {
+            bail!(
+                "headless-only options (--headless-scenario, --headless-viewer, --width, --height, --scale) require --headless-render <PATH>"
+            );
+        }
+        if wait_after_command && command.is_none() {
+            bail!("--wait-after-command / --hold requires -e / --command");
+        }
         Ok(CliAction::RunGui(GuiLaunchOptions {
             server_override: server,
             preferred_session: session,
@@ -489,5 +515,59 @@ mod tests {
             }
             other => panic!("expected HeadlessRender, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_rejects_conflicting_gui_and_headless_options() {
+        // GUI command flags combined with --headless-render must fail.
+        for args in [
+            vec!["--headless-render", "/tmp/o.png", "-e", "echo", "hi"],
+            vec!["--headless-render", "/tmp/o.png", "--hold"],
+        ] {
+            assert!(
+                parse_cli_args(&s(&args)).is_err(),
+                "expected conflict error for {args:?}"
+            );
+        }
+
+        // Headless-only flags without --headless-render must fail.
+        for args in [
+            vec!["--headless-scenario", "split-panes"],
+            vec!["--headless-viewer", "README.md"],
+            vec!["--width", "1920"],
+            vec!["--height", "1080"],
+            vec!["--scale", "2.0"],
+            vec!["--hold"],
+        ] {
+            assert!(
+                parse_cli_args(&s(&args)).is_err(),
+                "expected mode error for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_headless_accepts_window_metadata_and_working_directory_flags() {
+        let act = parse_cli_args(&s(&[
+            "--headless-render",
+            "/tmp/o.png",
+            "--class",
+            "omarex-test-class",
+            "--title",
+            "Custom Test Title",
+            "--working-directory",
+            "/tmp",
+        ]))
+        .expect("--headless-render must accept --class, --title, and --working-directory");
+        assert!(matches!(act, CliAction::HeadlessRender { .. }));
+
+        let act_eq = parse_cli_args(&s(&[
+            "--headless-render=/tmp/o.png",
+            "--app-id=custom.app",
+            "--title=Pinned",
+            "--dir=/tmp",
+        ]))
+        .expect("--headless-render must accept = forms of --app-id, --title, and --dir");
+        assert!(matches!(act_eq, CliAction::HeadlessRender { .. }));
     }
 }

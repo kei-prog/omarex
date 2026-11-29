@@ -14,10 +14,12 @@ use etagere::{BucketedAtlasAllocator, size2};
 use tracing::{debug, info, warn};
 
 use crate::context::RenderError;
+pub use crate::draw_list::AtlasEpoch;
 use crate::draw_list::{
     ClipRect, Color, FontFamily, FontStyle, FontWeight, GLYPH_MODE_COLOR, GLYPH_MODE_MONO,
     GlyphInstance, IconDraw, TextAlign, TextRun,
 };
+use crate::image_pass::unpremultiply_srgb_rgba8;
 
 pub const MONO_ATLAS_SIZE: u32 = 2048;
 pub const COLOR_ATLAS_SIZE: u32 = 1024;
@@ -136,6 +138,54 @@ struct RelativeGlyph {
 
 const MAX_SHAPED_RUN_CACHE_ENTRIES: usize = 2048;
 
+/// Explicit outcome of attempting to allocate & upload a tile into an [`AtlasPlane`].
+///
+/// Separates `Full` (recoverable by resetting the plane) from `InvalidOrOversized`
+/// (unrecoverable — must NEVER trigger a plane wipe/thrash, per `formal/gpu/AtlasFrameEpoch.tla`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PlaneAlloc {
+    Allocated([f32; 4]),
+    Full,
+    InvalidOrOversized,
+}
+
+/// Bounded two-level cache (`StyleKey -> (Text -> V)`) keeping entry count strictly synchronized
+/// with map contents without manual counter drift.
+struct BoundedNestedCache<S, V> {
+    buckets: HashMap<S, HashMap<String, V>>,
+    entries: usize,
+    max_entries: usize,
+}
+
+impl<S: Eq + std::hash::Hash, V> BoundedNestedCache<S, V> {
+    fn with_capacity(bucket_cap: usize, max_entries: usize) -> Self {
+        Self {
+            buckets: HashMap::with_capacity(bucket_cap),
+            entries: 0,
+            max_entries,
+        }
+    }
+
+    fn get(&self, style: &S, text: &str) -> Option<&V> {
+        self.buckets.get(style).and_then(|bucket| bucket.get(text))
+    }
+
+    fn insert(&mut self, style: S, text: String, value: V) {
+        if self.entries >= self.max_entries {
+            self.clear();
+        }
+        let prev = self.buckets.entry(style).or_default().insert(text, value);
+        if prev.is_none() {
+            self.entries += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.entries = 0;
+    }
+}
+
 struct AtlasPlane {
     size: u32,
     bytes_per_pixel: u32,
@@ -197,24 +247,38 @@ impl AtlasPlane {
         width: u32,
         height: u32,
         pixels: &[u8],
-    ) -> Option<[f32; 4]> {
+    ) -> PlaneAlloc {
         if width == 0 || height == 0 {
-            return None;
+            return PlaneAlloc::InvalidOrOversized;
         }
-        let padded_w = width.checked_add(TILE_PADDING * 2)?;
-        let padded_h = height.checked_add(TILE_PADDING * 2)?;
+        let Some(padded_w) = width.checked_add(TILE_PADDING * 2) else {
+            return PlaneAlloc::InvalidOrOversized;
+        };
+        let Some(padded_h) = height.checked_add(TILE_PADDING * 2) else {
+            return PlaneAlloc::InvalidOrOversized;
+        };
         if padded_w > self.size || padded_h > self.size {
-            return None;
+            return PlaneAlloc::InvalidOrOversized;
         }
 
-        let alloc = self
+        let bpp = self.bytes_per_pixel as usize;
+        let expected_src = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(bpp));
+        if expected_src != Some(pixels.len()) {
+            return PlaneAlloc::InvalidOrOversized;
+        }
+
+        let Some(alloc) = self
             .allocator
-            .allocate(size2(padded_w as i32, padded_h as i32))?;
+            .allocate(size2(padded_w as i32, padded_h as i32))
+        else {
+            return PlaneAlloc::Full;
+        };
         let origin_x = alloc.rectangle.min.x as u32;
         let origin_y = alloc.rectangle.min.y as u32;
 
         // Pack into reusable scratch buffer with a 1px zeroed border to prevent bleed.
-        let bpp = self.bytes_per_pixel as usize;
         let row_bytes = (padded_w as usize) * bpp;
         let total_bytes = row_bytes * (padded_h as usize);
         self.scratch.clear();
@@ -259,7 +323,7 @@ impl AtlasPlane {
         let v0 = ((origin_y + TILE_PADDING) as f32) * inv;
         let u1 = ((origin_x + TILE_PADDING + width) as f32) * inv;
         let v1 = ((origin_y + TILE_PADDING + height) as f32) * inv;
-        Some([u0, v0, u1, v1])
+        PlaneAlloc::Allocated([u0, v0, u1, v1])
     }
 }
 
@@ -278,14 +342,12 @@ pub struct GlyphAtlas {
     glyph_cache: HashMap<CacheKey, Option<AtlasEntry>>,
     ascii_cache: HashMap<AsciiCellKey, CachedAsciiGlyph>,
     box_drawing_cache: HashMap<BoxDrawingKey, Option<AtlasEntry>>,
-    terminal_run_cache: HashMap<TerminalRunStyleKey, HashMap<String, Vec<CachedTerminalRunGlyph>>>,
-    terminal_run_entries: usize,
-    shaped_run_cache: HashMap<ShapedRunStyleKey, HashMap<String, Vec<RelativeGlyph>>>,
-    shaped_run_entries: usize,
+    terminal_run_cache: BoundedNestedCache<TerminalRunStyleKey, Vec<CachedTerminalRunGlyph>>,
+    shaped_run_cache: BoundedNestedCache<ShapedRunStyleKey, Vec<RelativeGlyph>>,
     icon_sources: HashMap<String, Vec<u8>>,
     icon_cache: HashMap<IconCacheKey, Option<AtlasEntry>>,
 
-    generation: u64,
+    epoch: AtlasEpoch,
     /// Reusable `cosmic_text::Buffer` for single-run shaping (avoids repeated allocations).
     scratch_buffer: Buffer,
 }
@@ -294,6 +356,16 @@ impl GlyphAtlas {
     /// Initializes system font discovery, creates the 2048x2048 R8 and 1024x1024 RGBA8 GPU
     /// atlases, and registers minimal built-in fallback SVG icons.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_with_plane_sizes(device, MONO_ATLAS_SIZE, COLOR_ATLAS_SIZE)
+    }
+
+    /// Initializes a `GlyphAtlas` with explicit plane dimensions (used by tests to exercise
+    /// real GPU plane overflow & oversized-glyph rejection deterministically).
+    pub(crate) fn new_with_plane_sizes(
+        device: &wgpu::Device,
+        mono_size: u32,
+        color_size: u32,
+    ) -> Self {
         let mut font_system = FontSystem::new();
         let (mono_family, sans_family) = discover_preferred_families(&font_system);
         info!(
@@ -306,14 +378,14 @@ impl GlyphAtlas {
         let mono_plane = AtlasPlane::new(
             device,
             "omarex-glyph-atlas-r8",
-            MONO_ATLAS_SIZE,
+            mono_size,
             wgpu::TextureFormat::R8Unorm,
             1,
         );
         let color_plane = AtlasPlane::new(
             device,
             "omarex-glyph-atlas-rgba8",
-            COLOR_ATLAS_SIZE,
+            color_size,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             4,
         );
@@ -415,13 +487,14 @@ impl GlyphAtlas {
             glyph_cache: HashMap::with_capacity(512),
             ascii_cache: HashMap::with_capacity(256),
             box_drawing_cache: HashMap::with_capacity(128),
-            terminal_run_cache: HashMap::with_capacity(16),
-            terminal_run_entries: 0,
-            shaped_run_cache: HashMap::with_capacity(32),
-            shaped_run_entries: 0,
+            terminal_run_cache: BoundedNestedCache::with_capacity(
+                16,
+                MAX_TERMINAL_RUN_CACHE_ENTRIES,
+            ),
+            shaped_run_cache: BoundedNestedCache::with_capacity(32, MAX_SHAPED_RUN_CACHE_ENTRIES),
             icon_sources: HashMap::new(),
             icon_cache: HashMap::new(),
-            generation: 1,
+            epoch: AtlasEpoch::INITIAL,
             scratch_buffer,
         };
         atlas.register_builtin_fallback_icons();
@@ -444,9 +517,27 @@ impl GlyphAtlas {
         &self.sans_family
     }
 
-    /// Monotonically increasing generation incremented whenever an atlas plane resets on overflow.
+    /// Separate monotonic reset epochs for the monochrome R8 and color RGBA8 planes.
+    pub fn epoch(&self) -> AtlasEpoch {
+        self.epoch
+    }
+
+    /// Monotonically increasing epoch of the monochrome R8 plane.
+    pub fn mono_generation(&self) -> u64 {
+        self.epoch.mono_gen
+    }
+
+    /// Monotonically increasing epoch of the color RGBA8 plane.
+    pub fn color_generation(&self) -> u64 {
+        self.epoch.color_gen
+    }
+
+    /// Combined monotonically increasing generation incremented on either plane reset or font change.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.epoch
+            .mono_gen
+            .saturating_add(self.epoch.color_gen)
+            .saturating_sub(1)
     }
 
     pub fn mono_upload_count(&self) -> u64 {
@@ -461,6 +552,14 @@ impl GlyphAtlas {
         self.mono_plane.reset_count + self.color_plane.reset_count
     }
 
+    pub fn mono_reset_count(&self) -> u64 {
+        self.mono_plane.reset_count
+    }
+
+    pub fn color_reset_count(&self) -> u64 {
+        self.color_plane.reset_count
+    }
+
     /// Overrides the preferred monospace font family (e.g. from Ghostty/Omarchy config).
     pub fn set_mono_family(&mut self, family: impl Into<String>) {
         let family = family.into();
@@ -470,10 +569,8 @@ impl GlyphAtlas {
         self.mono_family = family;
         self.ascii_cache.clear();
         self.terminal_run_cache.clear();
-        self.terminal_run_entries = 0;
         self.shaped_run_cache.clear();
-        self.shaped_run_entries = 0;
-        self.generation = self.generation.saturating_add(1);
+        self.epoch.mono_gen = self.epoch.mono_gen.saturating_add(1);
     }
 
     /// Overrides the preferred UI sans-serif font family.
@@ -484,8 +581,7 @@ impl GlyphAtlas {
         }
         self.sans_family = family;
         self.shaped_run_cache.clear();
-        self.shaped_run_entries = 0;
-        self.generation = self.generation.saturating_add(1);
+        self.epoch.mono_gen = self.epoch.mono_gen.saturating_add(1);
     }
 
     /// Registers an SVG document by icon name (overwriting any previous definition).
@@ -675,11 +771,7 @@ impl GlyphAtlas {
         };
 
         // Fast path: zero-allocation lookup for cached shaped UI text runs.
-        if let Some(cached) = self
-            .shaped_run_cache
-            .get(&style_key)
-            .and_then(|bucket| bucket.get(run.text.as_str()))
-        {
+        if let Some(cached) = self.shaped_run_cache.get(&style_key, run.text.as_str()) {
             out.reserve(cached.len());
             for g in cached {
                 out.push(GlyphInstance {
@@ -740,50 +832,54 @@ impl GlyphAtlas {
             }
         }
 
-        let gen_before = self.generation;
+        // Emit with single retry if an atlas overflow resets mid-run so `out` never contains
+        // mixed-epoch UVs from before and after the wipe.
+        let out_start = out.len();
         let mut relative_glyphs = Vec::with_capacity(shaped.len());
-        for (cache_key, px, py) in shaped {
-            if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
-                let rel = RelativeGlyph {
-                    offset_x: (px + entry.left_px) as f32,
-                    offset_y: (py - entry.top_px) as f32,
-                    width: entry.width_px as f32,
-                    height: entry.height_px as f32,
-                    uv_bounds: entry.uv_bounds,
-                    is_color: entry.is_color,
-                };
-                out.push(GlyphInstance {
-                    bounds: [
-                        origin_x_px + rel.offset_x,
-                        origin_y_px + rel.offset_y,
-                        rel.width,
-                        rel.height,
-                    ],
-                    uv_bounds: rel.uv_bounds,
-                    clip_rect: clip_px,
-                    color,
-                    mode: if rel.is_color {
-                        GLYPH_MODE_COLOR
-                    } else {
-                        GLYPH_MODE_MONO
-                    },
-                    _pad: [0; 3],
-                });
-                relative_glyphs.push(rel);
+        let mut coherent = false;
+        for _attempt in 0..2 {
+            out.truncate(out_start);
+            relative_glyphs.clear();
+            let epoch_before = self.epoch;
+            for &(cache_key, px, py) in &shaped {
+                if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
+                    let rel = RelativeGlyph {
+                        offset_x: (px + entry.left_px) as f32,
+                        offset_y: (py - entry.top_px) as f32,
+                        width: entry.width_px as f32,
+                        height: entry.height_px as f32,
+                        uv_bounds: entry.uv_bounds,
+                        is_color: entry.is_color,
+                    };
+                    out.push(GlyphInstance {
+                        bounds: [
+                            origin_x_px + rel.offset_x,
+                            origin_y_px + rel.offset_y,
+                            rel.width,
+                            rel.height,
+                        ],
+                        uv_bounds: rel.uv_bounds,
+                        clip_rect: clip_px,
+                        color,
+                        mode: if rel.is_color {
+                            GLYPH_MODE_COLOR
+                        } else {
+                            GLYPH_MODE_MONO
+                        },
+                        _pad: [0; 3],
+                    });
+                    relative_glyphs.push(rel);
+                }
+            }
+            if self.epoch == epoch_before {
+                coherent = true;
+                break;
             }
         }
 
-        // Only cache if an atlas overflow reset didn't occur mid-run.
-        if self.generation == gen_before {
-            if self.shaped_run_entries >= MAX_SHAPED_RUN_CACHE_ENTRIES {
-                self.shaped_run_cache.clear();
-                self.shaped_run_entries = 0;
-            }
+        if coherent {
             self.shaped_run_cache
-                .entry(style_key)
-                .or_default()
-                .insert(run.text.clone(), relative_glyphs);
-            self.shaped_run_entries += 1;
+                .insert(style_key, run.text.clone(), relative_glyphs);
         }
     }
 
@@ -985,11 +1081,7 @@ impl GlyphAtlas {
             cell_h_bits: cell_h_px.to_bits(),
         };
 
-        if let Some(cached) = self
-            .terminal_run_cache
-            .get(&style_key)
-            .and_then(|bucket| bucket.get(text))
-        {
+        if let Some(cached) = self.terminal_run_cache.get(&style_key, text) {
             emit_cached_terminal_run(cached, run_cells, cell_w_px, baseline_y_px, color, out);
             return;
         }
@@ -1116,33 +1208,34 @@ impl GlyphAtlas {
             }
         }
 
-        let gen_before = self.generation;
         let mut cached_run = Vec::with_capacity(shaped_keys.len());
-        for (cluster_byte, px_dx, py_dy, is_rtl, rtl_x_px, cache_key) in shaped_keys {
-            if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
-                cached_run.push(CachedTerminalRunGlyph {
-                    cluster_byte,
-                    px_dx,
-                    py_dy,
-                    is_rtl,
-                    rtl_x_px,
-                    entry,
-                });
+        let mut coherent = false;
+        for _attempt in 0..2 {
+            cached_run.clear();
+            let epoch_before = self.epoch;
+            for &(cluster_byte, px_dx, py_dy, is_rtl, rtl_x_px, cache_key) in &shaped_keys {
+                if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
+                    cached_run.push(CachedTerminalRunGlyph {
+                        cluster_byte,
+                        px_dx,
+                        py_dy,
+                        is_rtl,
+                        rtl_x_px,
+                        entry,
+                    });
+                }
+            }
+            if self.epoch == epoch_before {
+                coherent = true;
+                break;
             }
         }
 
         emit_cached_terminal_run(&cached_run, run_cells, cell_w_px, baseline_y_px, color, out);
 
-        if self.generation == gen_before {
-            if self.terminal_run_entries >= MAX_TERMINAL_RUN_CACHE_ENTRIES {
-                self.terminal_run_cache.clear();
-                self.terminal_run_entries = 0;
-            }
+        if coherent {
             self.terminal_run_cache
-                .entry(style_key)
-                .or_default()
-                .insert(text.to_owned(), cached_run);
-            self.terminal_run_entries += 1;
+                .insert(style_key, text.to_owned(), cached_run);
         }
     }
 
@@ -1227,22 +1320,30 @@ impl GlyphAtlas {
             }
         }
 
-        for (cache_key, px, py) in shaped {
-            if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
-                let x = (px + entry.left_px) as f32;
-                let y = (py - entry.top_px) as f32;
-                out.push(GlyphInstance {
-                    bounds: [x, y, entry.width_px as f32, entry.height_px as f32],
-                    uv_bounds: entry.uv_bounds,
-                    clip_rect: ClipRect::UNBOUNDED.to_array(),
-                    color: color.to_array(),
-                    mode: if entry.is_color {
-                        GLYPH_MODE_COLOR
-                    } else {
-                        GLYPH_MODE_MONO
-                    },
-                    _pad: [0; 3],
-                });
+        let out_start = out.len();
+        for _attempt in 0..2 {
+            out.truncate(out_start);
+            let epoch_before = self.epoch;
+            for &(cache_key, px, py) in &shaped {
+                if let Some(entry) = self.get_or_rasterize_glyph(cache_key, queue) {
+                    let x = (px + entry.left_px) as f32;
+                    let y = (py - entry.top_px) as f32;
+                    out.push(GlyphInstance {
+                        bounds: [x, y, entry.width_px as f32, entry.height_px as f32],
+                        uv_bounds: entry.uv_bounds,
+                        clip_rect: ClipRect::UNBOUNDED.to_array(),
+                        color: color.to_array(),
+                        mode: if entry.is_color {
+                            GLYPH_MODE_COLOR
+                        } else {
+                            GLYPH_MODE_MONO
+                        },
+                        _pad: [0; 3],
+                    });
+                }
+            }
+            if self.epoch == epoch_before {
+                break;
             }
         }
     }
@@ -1405,12 +1506,18 @@ impl GlyphAtlas {
         h: u32,
         pixels: &[u8],
     ) -> Option<[f32; 4]> {
-        if let Some(uv) = self.mono_plane.allocate_and_upload(queue, w, h, pixels) {
-            return Some(uv);
+        match self.mono_plane.allocate_and_upload(queue, w, h, pixels) {
+            PlaneAlloc::Allocated(uv) => Some(uv),
+            PlaneAlloc::InvalidOrOversized => None,
+            PlaneAlloc::Full => {
+                warn!("R8 glyph atlas full; resetting monochrome atlas and incrementing mono_gen");
+                self.reset_mono_plane();
+                match self.mono_plane.allocate_and_upload(queue, w, h, pixels) {
+                    PlaneAlloc::Allocated(uv) => Some(uv),
+                    PlaneAlloc::Full | PlaneAlloc::InvalidOrOversized => None,
+                }
+            }
         }
-        warn!("R8 glyph atlas full; resetting monochrome atlas and incrementing generation");
-        self.reset_mono_plane();
-        self.mono_plane.allocate_and_upload(queue, w, h, pixels)
     }
 
     fn upload_color_with_reset(
@@ -1420,40 +1527,69 @@ impl GlyphAtlas {
         h: u32,
         pixels: &[u8],
     ) -> Option<[f32; 4]> {
-        if let Some(uv) = self.color_plane.allocate_and_upload(queue, w, h, pixels) {
-            return Some(uv);
+        match self.color_plane.allocate_and_upload(queue, w, h, pixels) {
+            PlaneAlloc::Allocated(uv) => Some(uv),
+            PlaneAlloc::InvalidOrOversized => None,
+            PlaneAlloc::Full => {
+                warn!("RGBA8 color atlas full; resetting color atlas and incrementing color_gen");
+                self.reset_color_plane();
+                match self.color_plane.allocate_and_upload(queue, w, h, pixels) {
+                    PlaneAlloc::Allocated(uv) => Some(uv),
+                    PlaneAlloc::Full | PlaneAlloc::InvalidOrOversized => None,
+                }
+            }
         }
-        warn!("RGBA8 color atlas full; resetting color atlas and incrementing generation");
-        self.reset_color_plane();
-        self.color_plane.allocate_and_upload(queue, w, h, pixels)
     }
 
     /// Explicitly resets the monochrome atlas plane (also triggered automatically on overflow).
+    /// Increments only `epoch.mono_gen`, leaving color plane entries intact.
     pub fn reset_mono_plane(&mut self) {
         self.mono_plane.clear();
         self.glyph_cache
             .retain(|_, v| v.is_some_and(|entry| entry.is_color));
-        self.ascii_cache.clear();
+        self.ascii_cache
+            .retain(|_, v| v.entry.is_some_and(|entry| entry.is_color));
         self.box_drawing_cache.clear();
         self.terminal_run_cache.clear();
-        self.terminal_run_entries = 0;
         self.shaped_run_cache.clear();
-        self.shaped_run_entries = 0;
         self.icon_cache.retain(|k, _| !k.mono_mask);
-        self.generation = self.generation.saturating_add(1);
+        self.epoch.mono_gen = self.epoch.mono_gen.saturating_add(1);
     }
 
     /// Explicitly resets the color atlas plane (also triggered automatically on overflow).
+    /// Increments only `epoch.color_gen`, isolating monochrome terminal caches from color resets.
     pub fn reset_color_plane(&mut self) {
         self.color_plane.clear();
         self.glyph_cache
             .retain(|_, v| v.is_some_and(|entry| !entry.is_color));
+        self.ascii_cache
+            .retain(|_, v| v.entry.is_none_or(|entry| !entry.is_color));
         self.terminal_run_cache.clear();
-        self.terminal_run_entries = 0;
         self.shaped_run_cache.clear();
-        self.shaped_run_entries = 0;
         self.icon_cache.retain(|k, _| k.mono_mask);
-        self.generation = self.generation.saturating_add(1);
+        self.epoch.color_gen = self.epoch.color_gen.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_upload_mono_tile(
+        &mut self,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+    ) -> Option<[f32; 4]> {
+        self.upload_mono_with_reset(queue, w, h, pixels)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_upload_color_tile(
+        &mut self,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+    ) -> Option<[f32; 4]> {
+        self.upload_color_with_reset(queue, w, h, pixels)
     }
 
     fn register_builtin_fallback_icons(&mut self) {
@@ -1598,23 +1734,7 @@ fn rasterize_svg_bytes(
     } else {
         // tiny-skia produces premultiplied sRGB RGBA8; unpremultiply into straight sRGB RGBA8
         // so Rgba8UnormSrgb sampling + ALPHA_BLENDING matches swash emoji and PNG textures.
-        let mut rgba = Vec::with_capacity(raw.len());
-        for px in raw.as_chunks::<4>().0 {
-            let a = px[3];
-            if a == 0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else if a == 255 {
-                rgba.extend_from_slice(px);
-            } else {
-                let a_u16 = u16::from(a);
-                let unpremul = |c: u8| -> u8 {
-                    let v = (u16::from(c) * 255 + (a_u16 / 2)) / a_u16;
-                    v.min(255) as u8
-                };
-                rgba.extend_from_slice(&[unpremul(px[0]), unpremul(px[1]), unpremul(px[2]), a]);
-            }
-        }
-        Ok(RasterizedSvg::Color(rgba))
+        Ok(RasterizedSvg::Color(unpremultiply_srgb_rgba8(raw)))
     }
 }
 

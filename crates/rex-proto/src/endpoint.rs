@@ -5,6 +5,41 @@ use std::path::PathBuf;
 
 use crate::ProtoError;
 
+/// Typed Rex WebSocket API endpoint path (eliminates silent fallback on invalid path strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApiPath {
+    /// Control plane WebSocket (`/api/control`, subprotocol `rex.control.v1`).
+    Control,
+    /// Data plane WebSocket (`/api/data`, subprotocol `rex.data.terminal.v1` or `rex.data.bytes.v1`).
+    Data,
+}
+
+impl ApiPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "/api/control",
+            Self::Data => "/api/data",
+        }
+    }
+}
+
+/// Transport security mode for TCP endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcpScheme {
+    Plain,
+    Tls,
+}
+
+impl TcpScheme {
+    pub const fn from_tls(tls: bool) -> Self {
+        if tls { Self::Tls } else { Self::Plain }
+    }
+
+    pub const fn is_tls(self) -> bool {
+        matches!(self, Self::Tls)
+    }
+}
+
 /// Normalized Rex server endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RexEndpoint {
@@ -130,13 +165,9 @@ impl RexEndpoint {
         }
     }
 
-    /// Build the WebSocket request URI for `/api/control` or `/api/data`.
-    pub fn ws_uri(&self, api_path: &str) -> String {
-        let path = if api_path.starts_with('/') {
-            api_path
-        } else {
-            "/api/control"
-        };
+    /// Build the WebSocket request URI for a typed [`ApiPath`].
+    pub fn ws_uri_for(&self, api_path: ApiPath) -> String {
+        let path = api_path.as_str();
         match self {
             Self::Unix(_) | Self::Ssh { .. } => format!("ws://localhost{path}"),
             Self::Tcp {
@@ -155,6 +186,14 @@ impl RexEndpoint {
                     format!("{scheme}://{formatted_host}:{port}{prefix}{path}")
                 }
             }
+        }
+    }
+
+    /// Returns the typed [`TcpScheme`] if this is a TCP endpoint.
+    pub const fn tcp_scheme(&self) -> Option<TcpScheme> {
+        match self {
+            Self::Tcp { tls, .. } => Some(TcpScheme::from_tls(*tls)),
+            Self::Unix(_) | Self::Ssh { .. } => None,
         }
     }
 
@@ -385,19 +424,25 @@ mod tests {
     #[test]
     fn builds_ws_uris_correctly() {
         let unix = RexEndpoint::parse("unix:///run/user/1000/rex/server.sock").unwrap();
-        assert_eq!(unix.ws_uri("/api/control"), "ws://localhost/api/control");
+        assert_eq!(
+            unix.ws_uri_for(ApiPath::Control),
+            "ws://localhost/api/control"
+        );
+        assert_eq!(unix.tcp_scheme(), None);
 
         let ts = RexEndpoint::parse("studio.tail1234.ts.net").unwrap();
         assert_eq!(
-            ts.ws_uri("/api/data"),
+            ts.ws_uri_for(ApiPath::Data),
             "wss://studio.tail1234.ts.net/api/data"
         );
+        assert_eq!(ts.tcp_scheme(), Some(TcpScheme::Tls));
 
         let tcp = RexEndpoint::parse("http://[::1]:7297/rex").unwrap();
         assert_eq!(
-            tcp.ws_uri("/api/control"),
+            tcp.ws_uri_for(ApiPath::Control),
             "ws://[::1]:7297/rex/api/control"
         );
+        assert_eq!(tcp.tcp_scheme(), Some(TcpScheme::Plain));
     }
 
     #[test]

@@ -166,10 +166,9 @@ pub const GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD: GhosttyFormatterExtras = 1 << 
 pub const GHOSTTY_FORMATTER_EXTRA_CHARSETS: GhosttyFormatterExtras = 1 << 11;
 pub const GHOSTTY_FORMATTER_EXTRAS_NONE: GhosttyFormatterExtras = 0;
 pub const GHOSTTY_FORMATTER_EXTRAS_ALL: GhosttyFormatterExtras = 0xFFF;
-pub const GHOSTTY_FORMATTER_EXTRAS_DEFAULT: GhosttyFormatterExtras =
-    GHOSTTY_FORMATTER_EXTRA_PALETTE
-        | GHOSTTY_FORMATTER_EXTRA_STYLE
-        | GHOSTTY_FORMATTER_EXTRA_HYPERLINK;
+pub const GHOSTTY_FORMATTER_EXTRAS_DEFAULT: GhosttyFormatterExtras = GHOSTTY_FORMATTER_EXTRA_PALETTE
+    | GHOSTTY_FORMATTER_EXTRA_STYLE
+    | GHOSTTY_FORMATTER_EXTRA_HYPERLINK;
 
 pub type GhosttyFormatterOption = c_int;
 pub const GHOSTTY_FORMATTER_OPT_INVALID: GhosttyFormatterOption = 0;
@@ -1567,10 +1566,8 @@ unsafe extern "C" {
         event: GhosttyKeyEvent,
         composing: bool,
     ) -> GhosttyResult;
-    pub fn ghostty_key_event_set_utf8(
-        event: GhosttyKeyEvent,
-        utf8: GhosttyString,
-    ) -> GhosttyResult;
+    pub fn ghostty_key_event_set_utf8(event: GhosttyKeyEvent, utf8: GhosttyString)
+    -> GhosttyResult;
     pub fn ghostty_key_event_set_unshifted_codepoint(
         event: GhosttyKeyEvent,
         codepoint: u32,

@@ -433,13 +433,41 @@ pub struct KeyBinding {
     pub aliased_from_ctrl_cmd: bool,
 }
 
+/// Explicit target of a [`WhichKeyHint`] (makes `is_prefix: true` + `action: Some(_)` unrepresentable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhichKeyTarget {
+    Action(String),
+    Prefix,
+}
+
 /// Hint row for the which-key sequence/mode overlay (`docs/gui-spec.md §3.4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhichKeyHint {
     pub next_key: KeyChord,
     pub display_key: String,
-    pub action: Option<String>,
-    pub is_prefix: bool,
+    pub target: WhichKeyTarget,
+}
+
+impl WhichKeyHint {
+    pub fn action(next_key: KeyChord, action: impl Into<String>) -> Self {
+        Self {
+            display_key: next_key.to_display_string(),
+            next_key,
+            target: WhichKeyTarget::Action(action.into()),
+        }
+    }
+
+    pub fn prefix(next_key: KeyChord) -> Self {
+        Self {
+            display_key: next_key.to_display_string(),
+            next_key,
+            target: WhichKeyTarget::Prefix,
+        }
+    }
+
+    pub fn target(&self) -> WhichKeyTarget {
+        self.target.clone()
+    }
 }
 
 /// Result of resolving a keypress against [`KeymapEngine`].
@@ -490,7 +518,43 @@ impl Default for KeymapOptions {
     }
 }
 
-/// Stateful keybinding, sequence, and key-mode engine.
+/// Pending multi-key sequence active inside a named mode, pinning which scope initiated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingModeSequence {
+    /// `Some(mode)` if the prefix started in that mode's bindings; `None` if it fell through to global.
+    pub scope: Option<String>,
+    pub prefix: Vec<KeyChord>,
+}
+
+/// Explicit input-resolution state machine for [`KeymapEngine`] (`KeymapEngine.tla`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KeymapInputState {
+    #[default]
+    Normal,
+    PendingGlobal {
+        prefix: Vec<KeyChord>,
+    },
+    InMode {
+        /// Non-empty, duplicate-free stack of active mode names (top is `stack.last()`).
+        stack: Vec<String>,
+        pending: Option<PendingModeSequence>,
+    },
+}
+
+/// Explicit server keymap synchronization state (`KeymapEngine.tla`: `HashAndGenerationConsistent`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KeymapSyncState {
+    #[default]
+    DefaultsOnly,
+    Synced {
+        generation: u64,
+        hash: Option<String>,
+        instance_id: String,
+    },
+}
+
+/// Stateful keybinding, sequence, and key-mode engine backed by explicit [`KeymapInputState`]
+/// and [`KeymapSyncState`] enums (`KeymapEngine.tla`).
 #[derive(Debug, Clone)]
 pub struct KeymapEngine {
     options: KeymapOptions,
@@ -499,10 +563,8 @@ pub struct KeymapEngine {
     user_overrides: Vec<KeyBinding>,
     effective: Vec<KeyBinding>,
     modes: HashMap<String, KeyMode>,
-    mode_stack: Vec<String>,
-    pending_sequence: Vec<KeyChord>,
-    last_config_hash: Option<String>,
-    last_generation: u64,
+    input_state: KeymapInputState,
+    sync_state: KeymapSyncState,
 }
 
 impl Default for KeymapEngine {
@@ -522,10 +584,8 @@ impl KeymapEngine {
             user_overrides: Vec::new(),
             effective: Vec::new(),
             modes: HashMap::new(),
-            mode_stack: Vec::new(),
-            pending_sequence: Vec::new(),
-            last_config_hash: None,
-            last_generation: 0,
+            input_state: KeymapInputState::Normal,
+            sync_state: KeymapSyncState::DefaultsOnly,
         };
         engine.rebuild_effective();
         engine
@@ -537,31 +597,84 @@ impl KeymapEngine {
 
     pub fn set_options(&mut self, options: KeymapOptions) {
         self.options = options;
+        self.clear_pending_sequence();
         self.rebuild_effective();
+    }
+
+    /// Returns the explicit input state machine (`Normal`, `PendingGlobal`, or `InMode`).
+    pub fn input_state(&self) -> &KeymapInputState {
+        &self.input_state
+    }
+
+    /// Returns the explicit server sync state (`DefaultsOnly` or `Synced`).
+    pub fn sync_state(&self) -> &KeymapSyncState {
+        &self.sync_state
     }
 
     /// Returns `true` when an incoming `keymap_changed` event carries a new config hash.
     pub fn needs_refresh(&self, hash: &str) -> bool {
-        self.last_config_hash.as_deref() != Some(hash)
+        match &self.sync_state {
+            KeymapSyncState::DefaultsOnly => true,
+            KeymapSyncState::Synced {
+                hash: current_hash, ..
+            } => current_hash.as_deref() != Some(hash),
+        }
     }
 
     pub fn last_generation(&self) -> u64 {
-        self.last_generation
+        match &self.sync_state {
+            KeymapSyncState::DefaultsOnly => 0,
+            KeymapSyncState::Synced { generation, .. } => *generation,
+        }
     }
 
     /// Active key mode name (top of mode stack), if any.
     pub fn active_mode(&self) -> Option<&str> {
-        self.mode_stack.last().map(String::as_str)
+        match &self.input_state {
+            KeymapInputState::InMode { stack, .. } => stack.last().map(String::as_str),
+            KeymapInputState::Normal | KeymapInputState::PendingGlobal { .. } => None,
+        }
     }
 
     /// Pending multi-key sequence chords, if any.
     pub fn pending_sequence(&self) -> &[KeyChord] {
-        &self.pending_sequence
+        match &self.input_state {
+            KeymapInputState::Normal => &[],
+            KeymapInputState::PendingGlobal { prefix } => prefix,
+            KeymapInputState::InMode {
+                pending: Some(p), ..
+            } => &p.prefix,
+            KeymapInputState::InMode { pending: None, .. } => &[],
+        }
+    }
+
+    fn clear_pending_sequence(&mut self) {
+        match &mut self.input_state {
+            KeymapInputState::Normal => {}
+            KeymapInputState::PendingGlobal { .. } => {
+                self.input_state = KeymapInputState::Normal;
+            }
+            KeymapInputState::InMode { pending, .. } => {
+                *pending = None;
+            }
+        }
+    }
+
+    fn set_pending_sequence(&mut self, scope: Option<String>, prefix: Vec<KeyChord>) {
+        match &mut self.input_state {
+            KeymapInputState::InMode { pending, .. } => {
+                *pending = Some(PendingModeSequence { scope, prefix });
+            }
+            KeymapInputState::Normal | KeymapInputState::PendingGlobal { .. } => {
+                self.input_state = KeymapInputState::PendingGlobal { prefix };
+            }
+        }
     }
 
     /// Replaces user-level overrides (highest priority per Rex spec) and rebuilds table.
     pub fn set_user_overrides(&mut self, overrides: Vec<KeyBinding>) {
         self.user_overrides = overrides;
+        self.clear_pending_sequence();
         self.rebuild_effective();
     }
 
@@ -580,6 +693,11 @@ impl KeymapEngine {
     }
 
     /// Merges a live `client.keymap` response from the Rex server.
+    ///
+    /// Guarantees (`KeymapEngine.tla`):
+    /// - Atomically replaces `sync_state` (never retains stale hash when new hash is empty).
+    /// - Clears any in-progress pending sequence so stale prefixes cannot survive reload.
+    /// - Prunes any active mode from `mode_stack` that was removed from the reloaded server map.
     pub fn apply_server_keymap(&mut self, response: &ClientKeymapResponse) {
         self.modes.clear();
         for mode in &response.modes {
@@ -602,11 +720,43 @@ impl KeymapEngine {
         }
 
         self.server_bindings = parsed;
-        if !response.config.hash.is_empty() {
-            self.last_config_hash = Some(response.config.hash.clone());
-        }
-        self.last_generation = response.config.generation;
+        self.sync_state = KeymapSyncState::Synced {
+            generation: response.config.generation,
+            hash: (!response.config.hash.is_empty()).then(|| response.config.hash.clone()),
+            instance_id: response.config.instance_id.clone(),
+        };
         self.rebuild_effective();
+
+        // Prune removed modes and clear pending sequences on reload.
+        match std::mem::take(&mut self.input_state) {
+            KeymapInputState::InMode { mut stack, .. } => {
+                stack.retain(|m| self.is_known_mode(m));
+                if stack.is_empty() {
+                    self.input_state = KeymapInputState::Normal;
+                } else {
+                    self.input_state = KeymapInputState::InMode {
+                        stack,
+                        pending: None,
+                    };
+                }
+            }
+            KeymapInputState::Normal | KeymapInputState::PendingGlobal { .. } => {
+                self.input_state = KeymapInputState::Normal;
+            }
+        }
+    }
+
+    /// Returns `true` if `mode` (case-insensitive) is a non-empty mode present in the mode
+    /// registry or referenced by at least one effective binding
+    /// (`KeymapEngine.tla`: `ActiveModesExistInRegistry`).
+    pub fn is_known_mode(&self, mode: &str) -> bool {
+        let lower = mode.to_ascii_lowercase();
+        !lower.is_empty()
+            && (self.modes.contains_key(&lower)
+                || self
+                    .effective
+                    .iter()
+                    .any(|b| b.mode.as_deref() == Some(lower.as_str())))
     }
 
     /// Looks up the best human-readable shortcut label for an action (for Command Palette).
@@ -638,42 +788,96 @@ impl KeymapEngine {
         &self.effective
     }
 
-    /// Enters a named key mode and returns its which-key hints.
+    /// Enters a registered key mode (deduplicating if already present on the stack) and returns its
+    /// which-key hints (`KeymapEngine.tla`: `ActiveModesExistInRegistry`, `NoDuplicateModeInStack`).
+    /// Unknown or empty mode names are rejected without mutating `input_state`.
     pub fn enter_mode(&mut self, mode: &str) -> Vec<WhichKeyHint> {
         let lower = mode.to_ascii_lowercase();
-        self.pending_sequence.clear();
-        self.mode_stack.push(lower.clone());
+        if !self.is_known_mode(&lower) {
+            return Vec::new();
+        }
+        let mut stack = match std::mem::take(&mut self.input_state) {
+            KeymapInputState::InMode { mut stack, .. } => {
+                stack.retain(|m| m != &lower);
+                stack
+            }
+            KeymapInputState::Normal | KeymapInputState::PendingGlobal { .. } => Vec::new(),
+        };
+        stack.push(lower.clone());
+        self.input_state = KeymapInputState::InMode {
+            stack,
+            pending: None,
+        };
         self.hints_for(Some(&lower), &[])
     }
 
     /// Exits the current key mode.
     pub fn exit_mode(&mut self) -> bool {
-        self.pending_sequence.clear();
-        self.mode_stack.pop().is_some()
+        match std::mem::take(&mut self.input_state) {
+            KeymapInputState::InMode { mut stack, .. } => {
+                let popped = stack.pop().is_some();
+                if stack.is_empty() {
+                    self.input_state = KeymapInputState::Normal;
+                } else {
+                    self.input_state = KeymapInputState::InMode {
+                        stack,
+                        pending: None,
+                    };
+                }
+                popped
+            }
+            KeymapInputState::Normal | KeymapInputState::PendingGlobal { .. } => {
+                self.input_state = KeymapInputState::Normal;
+                false
+            }
+        }
     }
 
     /// Exits all stacked key modes and cancels any pending sequence.
     pub fn exit_all_modes(&mut self) {
-        self.pending_sequence.clear();
-        self.mode_stack.clear();
+        self.input_state = KeymapInputState::Normal;
     }
 
     /// Resolves a keypress chord through active key mode, sequence buffer, and effective map.
     pub fn resolve_key(&mut self, chord: KeyChord) -> KeyResolution {
         // Escape cancels a pending multi-key sequence first, or exits an active mode.
         if chord.mods == Modifiers::NONE && chord.key == "escape" {
-            if !self.pending_sequence.is_empty() {
-                self.pending_sequence.clear();
+            if !self.pending_sequence().is_empty() {
+                self.clear_pending_sequence();
                 return KeyResolution::ModeExited;
             }
-            if self.mode_stack.pop().is_some() {
+            if self.exit_mode() {
                 return KeyResolution::ModeExited;
             }
         }
 
-        let mut candidate = self.pending_sequence.clone();
+        let (active_mode, pinned_scope, mut candidate) = match &self.input_state {
+            KeymapInputState::Normal => (None, None, Vec::with_capacity(1)),
+            KeymapInputState::PendingGlobal { prefix } => (None, Some(None), prefix.clone()),
+            KeymapInputState::InMode { stack, pending } => {
+                let mode = stack.last().cloned();
+                match pending {
+                    Some(p) => (mode, Some(p.scope.clone()), p.prefix.clone()),
+                    None => (mode, None, Vec::with_capacity(1)),
+                }
+            }
+        };
         candidate.push(chord.clone());
-        let active_mode = self.mode_stack.last().cloned();
+
+        // If continuing a pending sequence that already pinned a specific scope, resolve in that scope.
+        if let Some(scope) = pinned_scope {
+            if let Some(res) = self.match_in_scope(scope.as_deref(), &candidate, &chord) {
+                return res;
+            }
+            self.clear_pending_sequence();
+            if let Some(mode_name) = active_mode.as_deref()
+                && let Some(meta) = self.modes.get(mode_name)
+                && (meta.exclusive || meta.blocks_sequence(&candidate))
+            {
+                return KeyResolution::Blocked;
+            }
+            return KeyResolution::PassThrough;
+        }
 
         if let Some(res) = self.match_in_scope(active_mode.as_deref(), &candidate, &chord) {
             return res;
@@ -692,12 +896,12 @@ impl KeymapEngine {
                     return res;
                 }
             } else {
-                self.pending_sequence.clear();
+                self.clear_pending_sequence();
                 return KeyResolution::Blocked;
             }
         }
 
-        self.pending_sequence.clear();
+        self.clear_pending_sequence();
         KeyResolution::PassThrough
     }
 
@@ -727,8 +931,8 @@ impl KeymapEngine {
             let action = hit.action.clone();
             let args = hit.args.clone();
             let source = hit.source.clone();
-            let prefix = self.pending_sequence.clone();
-            self.pending_sequence.clear();
+            let prefix = self.pending_sequence().to_vec();
+            self.clear_pending_sequence();
 
             if action == "client.key.forward" {
                 return Some(KeyResolution::ForwardToServer {
@@ -742,11 +946,12 @@ impl KeymapEngine {
                     .and_then(|v| v.get("mode").or_else(|| v.get("name")))
                     .and_then(|v| v.as_str())
             {
-                let hints = self.enter_mode(target);
-                return Some(KeyResolution::ModeEntered {
-                    mode: target.to_ascii_lowercase(),
-                    hints,
-                });
+                let lower = target.to_ascii_lowercase();
+                if self.is_known_mode(&lower) {
+                    let hints = self.enter_mode(&lower);
+                    return Some(KeyResolution::ModeEntered { mode: lower, hints });
+                }
+                return None;
             }
             if action == "client.mode.exit" {
                 self.exit_mode();
@@ -765,7 +970,7 @@ impl KeymapEngine {
         }
 
         if has_longer_prefix {
-            self.pending_sequence = candidate.to_vec();
+            self.set_pending_sequence(mode.map(ToOwned::to_owned), candidate.to_vec());
             let hints = self.hints_for(mode, candidate);
             return Some(KeyResolution::PendingSequence {
                 prefix: candidate.to_vec(),
@@ -791,13 +996,11 @@ impl KeymapEngine {
             if !seen.insert(next.clone()) {
                 continue;
             }
-            let is_prefix = b.keys.len() > prefix.len() + 1;
-            hints.push(WhichKeyHint {
-                display_key: next.to_display_string(),
-                next_key: next,
-                action: (!is_prefix).then(|| b.action.clone()),
-                is_prefix,
-            });
+            if b.keys.len() > prefix.len() + 1 {
+                hints.push(WhichKeyHint::prefix(next));
+            } else {
+                hints.push(WhichKeyHint::action(next, b.action.clone()));
+            }
         }
         hints
     }

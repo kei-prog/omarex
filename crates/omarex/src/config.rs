@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use omarchy_theme::MaterialStyle;
@@ -97,9 +98,120 @@ pub struct SavedHost {
     pub auto_connect: bool,
 }
 
+/// Explicit theme selection mode replacing the implicit `None | Some("") | Some("omarchy-live")`
+/// string sentinel convention.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ThemeSelection {
+    /// Follow the live Omarchy system theme (`~/.config/omarchy/current/theme/`).
+    #[default]
+    FollowLive,
+    /// Pin a specific built-in or installed Omarchy theme by name.
+    Pinned(String),
+}
+
+impl ThemeSelection {
+    /// Normalizes a raw optional theme name from config JSON or UI into an explicit variant.
+    pub fn from_name(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::FollowLive;
+        };
+        if trimmed == omarchy_theme::OMARCHY_LIVE_THEME_NAME {
+            Self::FollowLive
+        } else {
+            Self::Pinned(trimmed.to_owned())
+        }
+    }
+
+    /// Returns the pinned theme name if explicitly pinned, or `None` when following live Omarchy.
+    pub fn pinned_name(&self) -> Option<&str> {
+        match self {
+            Self::FollowLive => None,
+            Self::Pinned(name) => Some(name.as_str()),
+        }
+    }
+
+    /// Returns `true` when the user pinned a static theme and live watcher updates should be ignored.
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(_))
+    }
+
+    /// Wire representation for `settings.json` (`None` for live tracking, `Some(name)` for pinned).
+    pub fn to_wire_name(&self) -> Option<String> {
+        self.pinned_name().map(str::to_owned)
+    }
+
+    fn sanitize(&mut self) {
+        *self = Self::from_name(self.pinned_name());
+    }
+}
+
+/// Coupled `(host_id, session_id)` reference to the last active session.
+///
+/// Storing a single `Option<SavedSessionRef>` makes half-populated `(Some(host), None)` or
+/// `(None, Some(session))` states unrepresentable at compile time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSessionRef {
+    pub host_id: String,
+    pub session_id: String,
+}
+
+impl SavedSessionRef {
+    /// Constructs a validated reference when both `host_id` and `session_id` are non-empty.
+    pub fn new(host_id: impl Into<String>, session_id: impl Into<String>) -> Option<Self> {
+        let host_id = host_id.into();
+        let session_id = session_id.into();
+        if host_id.trim().is_empty() || session_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            host_id,
+            session_id,
+        })
+    }
+}
+
+/// On-disk JSON wire schema preserving 100% backwards compatibility with existing `settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct UserSettingsWire {
+    sidebar_position: SidebarPosition,
+    sidebar_behavior: SidebarBehavior,
+    sidebar_width_px: f32,
+    density: LayoutDensity,
+    pane_header_mode: SavedPaneHeaderMode,
+    highlight_active_border: bool,
+    fade_inactive_panes: bool,
+    adaptive_rounding: bool,
+    #[serde(default = "default_true")]
+    program_color_header: bool,
+    #[serde(default)]
+    theme_name: Option<String>,
+    #[serde(default = "default_true")]
+    chime_enabled: bool,
+    #[serde(default = "default_true")]
+    desktop_notifications: bool,
+    material: WindowMaterial,
+    font_family: String,
+    font_size_pt: f32,
+    warm_session_cache_limit: usize,
+    remap_ctrl_cmd_to_ctrl_alt: bool,
+    saved_hosts: Vec<SavedHost>,
+    collapsed_sessions: BTreeSet<String>,
+    muted_sessions: BTreeSet<String>,
+    muted_blocks: BTreeSet<String>,
+    last_host_id: Option<String>,
+    last_session_id: Option<String>,
+}
+
+impl Default for UserSettingsWire {
+    fn default() -> Self {
+        UserSettings::default().into()
+    }
+}
+
 /// Persistent user settings for `omarex`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "UserSettingsWire", into = "UserSettingsWire")]
 pub struct UserSettings {
     /// Toolbar / sidebar dock edge (`left` default for `tr3x`).
     pub sidebar_position: SidebarPosition,
@@ -118,16 +230,12 @@ pub struct UserSettings {
     /// Adapt corner rounding to Hyprland's live `decoration:rounding`.
     pub adaptive_rounding: bool,
     /// Tint the pane header with sampled fullscreen TUI program background colors.
-    #[serde(default = "default_true")]
     pub program_color_header: bool,
-    /// Optional pinned Omarchy/built-in theme name (`None` or `"omarchy-live"` tracks live Omarchy).
-    #[serde(default)]
-    pub theme_name: Option<String>,
+    /// Explicit live-tracking vs pinned Omarchy/built-in theme selection.
+    pub theme_selection: ThemeSelection,
     /// Subtle PipeWire micro-chimes on OSC 7501 `Blocked`/`Done` transitions.
-    #[serde(default = "default_true")]
     pub chime_enabled: bool,
     /// Desktop notifications for unfocused OSC 7501 / OSC 9/777 events.
-    #[serde(default = "default_true")]
     pub desktop_notifications: bool,
     /// Surface material (`classic` vs `translucent`).
     pub material: WindowMaterial,
@@ -148,8 +256,74 @@ pub struct UserSettings {
     /// Block IDs with desktop/bell notifications muted (`"<host_id>/<block_id>"`).
     pub muted_blocks: BTreeSet<String>,
     /// Last active `(host_id, session_id)` to pass as `preferred_session_id` on startup.
-    pub last_host_id: Option<String>,
-    pub last_session_id: Option<String>,
+    pub last_session: Option<SavedSessionRef>,
+}
+
+impl From<UserSettingsWire> for UserSettings {
+    fn from(wire: UserSettingsWire) -> Self {
+        let last_session = match (wire.last_host_id, wire.last_session_id) {
+            (Some(host_id), Some(session_id)) => SavedSessionRef::new(host_id, session_id),
+            _ => None,
+        };
+        Self {
+            sidebar_position: wire.sidebar_position,
+            sidebar_behavior: wire.sidebar_behavior,
+            sidebar_width_px: wire.sidebar_width_px,
+            density: wire.density,
+            pane_header_mode: wire.pane_header_mode,
+            highlight_active_border: wire.highlight_active_border,
+            fade_inactive_panes: wire.fade_inactive_panes,
+            adaptive_rounding: wire.adaptive_rounding,
+            program_color_header: wire.program_color_header,
+            theme_selection: ThemeSelection::from_name(wire.theme_name.as_deref()),
+            chime_enabled: wire.chime_enabled,
+            desktop_notifications: wire.desktop_notifications,
+            material: wire.material,
+            font_family: wire.font_family,
+            font_size_pt: wire.font_size_pt,
+            warm_session_cache_limit: wire.warm_session_cache_limit,
+            remap_ctrl_cmd_to_ctrl_alt: wire.remap_ctrl_cmd_to_ctrl_alt,
+            saved_hosts: wire.saved_hosts,
+            collapsed_sessions: wire.collapsed_sessions,
+            muted_sessions: wire.muted_sessions,
+            muted_blocks: wire.muted_blocks,
+            last_session,
+        }
+    }
+}
+
+impl From<UserSettings> for UserSettingsWire {
+    fn from(s: UserSettings) -> Self {
+        let (last_host_id, last_session_id) = match s.last_session {
+            Some(saved) => (Some(saved.host_id), Some(saved.session_id)),
+            None => (None, None),
+        };
+        Self {
+            sidebar_position: s.sidebar_position,
+            sidebar_behavior: s.sidebar_behavior,
+            sidebar_width_px: s.sidebar_width_px,
+            density: s.density,
+            pane_header_mode: s.pane_header_mode,
+            highlight_active_border: s.highlight_active_border,
+            fade_inactive_panes: s.fade_inactive_panes,
+            adaptive_rounding: s.adaptive_rounding,
+            program_color_header: s.program_color_header,
+            theme_name: s.theme_selection.to_wire_name(),
+            chime_enabled: s.chime_enabled,
+            desktop_notifications: s.desktop_notifications,
+            material: s.material,
+            font_family: s.font_family,
+            font_size_pt: s.font_size_pt,
+            warm_session_cache_limit: s.warm_session_cache_limit,
+            remap_ctrl_cmd_to_ctrl_alt: s.remap_ctrl_cmd_to_ctrl_alt,
+            saved_hosts: s.saved_hosts,
+            collapsed_sessions: s.collapsed_sessions,
+            muted_sessions: s.muted_sessions,
+            muted_blocks: s.muted_blocks,
+            last_host_id,
+            last_session_id,
+        }
+    }
 }
 
 impl Default for UserSettings {
@@ -164,7 +338,7 @@ impl Default for UserSettings {
             fade_inactive_panes: false,
             adaptive_rounding: true,
             program_color_header: true,
-            theme_name: None,
+            theme_selection: ThemeSelection::FollowLive,
             chime_enabled: true,
             desktop_notifications: true,
             material: WindowMaterial::Classic,
@@ -176,8 +350,7 @@ impl Default for UserSettings {
             collapsed_sessions: BTreeSet::new(),
             muted_sessions: BTreeSet::new(),
             muted_blocks: BTreeSet::new(),
-            last_host_id: None,
-            last_session_id: None,
+            last_session: None,
         }
     }
 }
@@ -213,6 +386,12 @@ impl UserSettings {
         }
         if self.font_family.trim().is_empty() {
             self.font_family = "JetBrainsMono Nerd Font".to_owned();
+        }
+        self.theme_selection.sanitize();
+        if let Some(saved) = &self.last_session
+            && (saved.host_id.trim().is_empty() || saved.session_id.trim().is_empty())
+        {
+            self.last_session = None;
         }
     }
 
@@ -254,6 +433,8 @@ impl UserSettings {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
 
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -262,7 +443,10 @@ impl UserSettings {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("settings.json");
-        let tmp_path = parent.join(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+        let tmp_path = parent.join(format!(
+            ".{file_name}.{}.{nanos}.{seq}.tmp",
+            std::process::id()
+        ));
 
         let payload = serde_json::to_vec_pretty(&sanitized)?;
         {
@@ -273,13 +457,16 @@ impl UserSettings {
             f.sync_all()?;
         }
 
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "failed to atomically replace {} with {}",
-                path.display(),
-                tmp_path.display()
-            )
-        })?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to atomically replace {} with {}",
+                    path.display(),
+                    tmp_path.display()
+                )
+            });
+        }
         Ok(())
     }
 
@@ -393,15 +580,39 @@ mod tests {
         assert_eq!(missing, UserSettings::default());
         assert!(missing.chime_enabled);
         assert!(missing.desktop_notifications);
-        assert_eq!(missing.theme_name, None);
+        assert_eq!(missing.theme_selection, ThemeSelection::FollowLive);
 
         // Legacy JSON missing new M4 fields must deserialize with safe defaults.
         let legacy: UserSettings =
             serde_json::from_str(r#"{"font_size_pt": 13.0}"#).expect("legacy json");
         assert!(legacy.chime_enabled);
         assert!(legacy.desktop_notifications);
-        assert_eq!(legacy.theme_name, None);
+        assert_eq!(legacy.theme_selection, ThemeSelection::FollowLive);
         assert_eq!(missing.pane_header_mode, SavedPaneHeaderMode::Always);
+
+        // Half-populated last_host_id/last_session_id or sentinel theme names normalize safely.
+        let normalized: UserSettings = serde_json::from_str(
+            r#"{"theme_name": "omarchy-live", "last_host_id": "local", "last_session_id": null}"#,
+        )
+        .expect("normalize partial legacy json");
+        assert_eq!(normalized.theme_selection, ThemeSelection::FollowLive);
+        assert_eq!(normalized.last_session, None);
+
+        let coupled: UserSettings = serde_json::from_str(
+            r#"{"theme_name": "tokyo-night", "last_host_id": "local", "last_session_id": "s1"}"#,
+        )
+        .expect("deserialize coupled saved session");
+        assert_eq!(
+            coupled.theme_selection,
+            ThemeSelection::Pinned("tokyo-night".to_owned())
+        );
+        assert_eq!(
+            coupled.last_session,
+            Some(SavedSessionRef {
+                host_id: "local".to_owned(),
+                session_id: "s1".to_owned(),
+            })
+        );
 
         let mut cfg = UserSettings {
             sidebar_position: SidebarPosition::Right,

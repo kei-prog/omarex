@@ -3,7 +3,7 @@
 //! nonce-verified `RexApcFramer`), chunked file transfers, `omarchy-theme` live watchers,
 //! and D-Bus `DesktopNotifier`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -892,20 +892,38 @@ impl GhostSnpBoundaryScanner {
 /// Coordinates per-host `session.attach` state so concurrent `data.connect` (`OpenBlockStream`)
 /// and `session.own_block` / `session.disown_block` RPCs never race ahead of `session.attach`
 /// and trigger Rex `409 conflict` or `400 bad_request` errors.
+///
+/// Epoch-guarded per `formal/app/HostManagerLifecycle.tla`: every non-resumed reconnect
+/// (`clear_all`) increments `epoch`, so in-flight attaches and `Drop` guards from a prior
+/// connection epoch can never mark the new epoch attached or delete a newer `Attaching` slot.
 #[derive(Default)]
 struct HostAttachState {
     inner: Mutex<HostAttachInner>,
 }
 
-#[derive(Default)]
+enum SessionAttachSlot {
+    Attaching { epoch: u64, notify: Arc<Notify> },
+    Attached { epoch: u64 },
+}
+
 struct HostAttachInner {
-    attached: HashSet<String>,
-    in_flight: HashMap<String, Arc<Notify>>,
+    epoch: u64,
+    slots: HashMap<String, SessionAttachSlot>,
+}
+
+impl Default for HostAttachInner {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            slots: HashMap::new(),
+        }
+    }
 }
 
 struct AttachInFlightGuard<'a> {
     state: &'a HostAttachState,
     session_id: String,
+    my_epoch: u64,
     armed: bool,
 }
 
@@ -913,7 +931,14 @@ impl Drop for AttachInFlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(notify) = g.in_flight.remove(&self.session_id) {
+            if g.epoch == self.my_epoch
+                && matches!(
+                    g.slots.get(&self.session_id),
+                    Some(SessionAttachSlot::Attaching { epoch, .. }) if *epoch == self.my_epoch
+                )
+                && let Some(SessionAttachSlot::Attaching { notify, .. }) =
+                    g.slots.remove(&self.session_id)
+            {
                 notify.notify_waiters();
             }
         }
@@ -923,43 +948,86 @@ impl Drop for AttachInFlightGuard<'_> {
 impl HostAttachState {
     fn mark_attached(&self, session_id: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.attached.insert(session_id.to_owned());
-        if let Some(notify) = g.in_flight.remove(session_id) {
+        let cur_epoch = g.epoch;
+        if let Some(SessionAttachSlot::Attaching { notify, .. }) = g.slots.insert(
+            session_id.to_owned(),
+            SessionAttachSlot::Attached { epoch: cur_epoch },
+        ) {
             notify.notify_waiters();
         }
     }
 
     fn clear_session(&self, session_id: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.attached.remove(session_id);
-        if let Some(notify) = g.in_flight.remove(session_id) {
+        if let Some(SessionAttachSlot::Attaching { notify, .. }) = g.slots.remove(session_id) {
             notify.notify_waiters();
         }
     }
 
     fn clear_all(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.attached.clear();
-        for (_, notify) in g.in_flight.drain() {
-            notify.notify_waiters();
+        g.epoch = g.epoch.saturating_add(1);
+        for (_, slot) in g.slots.drain() {
+            if let SessionAttachSlot::Attaching { notify, .. } = slot {
+                notify.notify_waiters();
+            }
         }
     }
 
     fn is_attached(&self, session_id: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .attached
-            .contains(session_id)
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            g.slots.get(session_id),
+            Some(SessionAttachSlot::Attached { epoch }) if *epoch == g.epoch
+        )
+    }
+
+    #[cfg(test)]
+    fn current_epoch(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    fn complete_attach_for_epoch(
+        &self,
+        session_id: &str,
+        my_epoch: u64,
+        ok: bool,
+    ) -> Option<Arc<Notify>> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.epoch != my_epoch {
+            return None;
+        }
+        let matches_slot = matches!(
+            g.slots.get(session_id),
+            Some(SessionAttachSlot::Attaching { epoch, .. }) if *epoch == my_epoch
+        );
+        if !matches_slot {
+            return None;
+        }
+        let prev = if ok {
+            g.slots.insert(
+                session_id.to_owned(),
+                SessionAttachSlot::Attached { epoch: my_epoch },
+            )
+        } else {
+            g.slots.remove(session_id)
+        };
+        match prev {
+            Some(SessionAttachSlot::Attaching { notify, .. }) => Some(notify),
+            _ => None,
+        }
     }
 
     async fn wait_if_attaching(&self, session_id: &str) {
         loop {
             let notified = {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.in_flight
-                    .get(session_id)
-                    .map(|n| Arc::clone(n).notified_owned())
+                match g.slots.get(session_id) {
+                    Some(SessionAttachSlot::Attaching { notify, .. }) => {
+                        Some(Arc::clone(notify).notified_owned())
+                    }
+                    _ => None,
+                }
             };
             match notified {
                 Some(fut) => fut.await,
@@ -981,43 +1049,50 @@ impl HostAttachState {
         force: bool,
     ) -> Result<Option<(SessionView, u64)>, rex_proto::ProtoError> {
         loop {
-            let wait_fut = {
+            let wait_or_epoch = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !force && g.attached.contains(session_id) {
-                    return Ok(None);
-                }
-                if let Some(existing) = g.in_flight.get(session_id) {
-                    Some(Arc::clone(existing).notified_owned())
-                } else {
-                    g.in_flight
-                        .insert(session_id.to_owned(), Arc::new(Notify::new()));
-                    None
+                let cur_epoch = g.epoch;
+                match g.slots.get(session_id) {
+                    Some(SessionAttachSlot::Attached { epoch })
+                        if !force && *epoch == cur_epoch =>
+                    {
+                        return Ok(None);
+                    }
+                    Some(SessionAttachSlot::Attaching { notify, .. }) => {
+                        Err(Arc::clone(notify).notified_owned())
+                    }
+                    _ => {
+                        g.slots.insert(
+                            session_id.to_owned(),
+                            SessionAttachSlot::Attaching {
+                                epoch: cur_epoch,
+                                notify: Arc::new(Notify::new()),
+                            },
+                        );
+                        Ok(cur_epoch)
+                    }
                 }
             };
 
-            if let Some(fut) = wait_fut {
-                fut.await;
-                if !force && self.is_attached(session_id) {
-                    return Ok(None);
+            let my_epoch = match wait_or_epoch {
+                Ok(ep) => ep,
+                Err(fut) => {
+                    fut.await;
+                    if !force && self.is_attached(session_id) {
+                        return Ok(None);
+                    }
+                    continue;
                 }
-                continue;
-            }
+            };
 
             let mut guard = AttachInFlightGuard {
                 state: self,
                 session_id: session_id.to_owned(),
+                my_epoch,
                 armed: true,
             };
             let res = client.session_attach(session_id).await;
-            let notify = {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if res.is_ok() {
-                    g.attached.insert(session_id.to_owned());
-                } else {
-                    g.attached.remove(session_id);
-                }
-                g.in_flight.remove(session_id)
-            };
+            let notify = self.complete_attach_for_epoch(session_id, my_epoch, res.is_ok());
             guard.armed = false;
             if let Some(n) = notify {
                 n.notify_waiters();
@@ -1100,38 +1175,227 @@ fn emit_rpc_error(
     }
 }
 
-struct ManagedHost {
-    client: ControlClient,
-    attach_state: Arc<HostAttachState>,
-    event_task: tokio::task::JoinHandle<()>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostSlotPhase {
+    Dialing { epoch: u64 },
+    Connected { epoch: u64 },
+    Restarting { epoch: u64 },
+    Stopping { epoch: u64 },
+}
+
+/// Explicit per-host lifecycle FSM matching `formal/app/HostManagerLifecycle.tla`.
+enum HostSlot {
+    Dialing {
+        epoch: u64,
+        cancel_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    },
+    Connected {
+        epoch: u64,
+        client: Box<ControlClient>,
+        attach_state: Arc<HostAttachState>,
+        event_task: tokio::task::JoinHandle<()>,
+    },
+    Restarting {
+        epoch: u64,
+        task: tokio::task::JoinHandle<()>,
+    },
+    Stopping {
+        epoch: u64,
+    },
+}
+
+impl HostSlot {
+    fn phase(&self) -> HostSlotPhase {
+        match self {
+            Self::Dialing { epoch, .. } => HostSlotPhase::Dialing { epoch: *epoch },
+            Self::Connected { epoch, .. } => HostSlotPhase::Connected { epoch: *epoch },
+            Self::Restarting { epoch, .. } => HostSlotPhase::Restarting { epoch: *epoch },
+            Self::Stopping { epoch } => HostSlotPhase::Stopping { epoch: *epoch },
+        }
+    }
+
+    fn teardown(self) {
+        match self {
+            Self::Dialing {
+                cancel_tx, task, ..
+            } => {
+                let _ = cancel_tx.send(true);
+                task.abort();
+            }
+            Self::Connected {
+                client,
+                attach_state,
+                event_task,
+                ..
+            } => {
+                attach_state.clear_all();
+                client.shutdown();
+                event_task.abort();
+            }
+            Self::Restarting { task, .. } => {
+                task.abort();
+            }
+            Self::Stopping { .. } => {}
+        }
+    }
+}
+
+fn accepts_host_established(phase: Option<HostSlotPhase>, incoming_epoch: u64) -> bool {
+    matches!(phase, Some(HostSlotPhase::Dialing { epoch }) if epoch == incoming_epoch)
+}
+
+fn stream_ended_matches(tracked_gen: Option<u64>, ended_gen: u64) -> bool {
+    tracked_gen == Some(ended_gen)
+}
+
+fn alloc_monotonic_id(counter: &mut u64) -> u64 {
+    let next = counter.wrapping_add(1).max(1);
+    *counter = next;
+    next
+}
+
+fn connected_host(
+    hosts: &HashMap<String, HostSlot>,
+    host_id: &str,
+) -> Option<(u64, ControlClient, Arc<HostAttachState>)> {
+    match hosts.get(host_id) {
+        Some(HostSlot::Connected {
+            epoch,
+            client,
+            attach_state,
+            ..
+        }) => Some((*epoch, (**client).clone(), Arc::clone(attach_state))),
+        _ => None,
+    }
+}
+
+fn connected_client(hosts: &HashMap<String, HostSlot>, host_id: &str) -> Option<ControlClient> {
+    match hosts.get(host_id) {
+        Some(HostSlot::Connected { client, .. }) => Some((**client).clone()),
+        _ => None,
+    }
+}
+
+fn teardown_host_streams_and_tunnels(
+    streams: &mut HashMap<BlockKey, ActiveStream>,
+    tunnels: &mut HashMap<u64, ActiveTunnelTask>,
+    host_id: &str,
+    exclude_epoch: Option<u64>,
+) {
+    tunnels.retain(|_, tun| {
+        if tun.host_id == host_id && exclude_epoch.is_none_or(|keep| tun.host_epoch != keep) {
+            let _ = tun.cancel_tx.send(true);
+            false
+        } else {
+            true
+        }
+    });
+    let matching: Vec<BlockKey> = streams
+        .iter()
+        .filter(|(k, st)| {
+            k.host_id == host_id && exclude_epoch.is_none_or(|keep| st.host_epoch != keep)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in matching {
+        if let Some(mut st) = streams.remove(&key)
+            && let Some(tx) = st.cancel_tx.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_host_dial(
+    hosts: &mut HashMap<String, HostSlot>,
+    streams: &mut HashMap<BlockKey, ActiveStream>,
+    tunnels: &mut HashMap<u64, ActiveTunnelTask>,
+    next_host_epoch: &mut u64,
+    host_id: String,
+    endpoint: RexEndpoint,
+    preferred_session_id: Option<String>,
+    client_label: Option<String>,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    let epoch = alloc_monotonic_id(next_host_epoch);
+    if let Some(old_slot) = hosts.remove(&host_id) {
+        teardown_host_streams_and_tunnels(streams, tunnels, &host_id, Some(epoch));
+        old_slot.teardown();
+    }
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = spawn_host_dial(
+        host_id.clone(),
+        epoch,
+        endpoint,
+        preferred_session_id,
+        client_label,
+        cancel_rx,
+        internal_tx.clone(),
+    );
+    hosts.insert(
+        host_id,
+        HostSlot::Dialing {
+            epoch,
+            cancel_tx,
+            task,
+        },
+    );
 }
 
 struct ActiveStream {
+    stream_gen: u64,
+    host_epoch: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 struct ActiveTunnelTask {
     host_id: String,
+    host_epoch: u64,
     cancel_tx: watch::Sender<bool>,
 }
 
 enum InternalMsg {
     HostEstablished {
         host_id: String,
+        epoch: u64,
+        preferred_session_id: Option<String>,
+        client: Box<ControlClient>,
+        notifications: mpsc::UnboundedReceiver<ControlNotification>,
+    },
+    HostDialFailed {
+        host_id: String,
+        epoch: u64,
+        message: String,
+    },
+    TeardownHost {
+        host_id: String,
+        epoch: u64,
+        reason: String,
+    },
+    StopLocalServerFailed {
+        host_id: String,
+        epoch: u64,
         client: Box<ControlClient>,
         attach_state: Arc<HostAttachState>,
         event_task: tokio::task::JoinHandle<()>,
     },
-    TeardownHost {
-        host_id: String,
-        reason: String,
-    },
     DialLocalHost {
         host_id: String,
+        expected_epoch: Option<u64>,
+    },
+    RestartFinishedFailed {
+        host_id: String,
+        epoch: u64,
     },
     StreamEnded {
         key: BlockKey,
+        stream_gen: u64,
+    },
+    TunnelEnded {
+        tunnel_id: u64,
     },
 }
 
@@ -1140,9 +1404,11 @@ async fn run_host_manager(
     mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
     emitter: EventEmitter,
 ) {
-    let mut hosts: HashMap<String, ManagedHost> = HashMap::new();
+    let mut hosts: HashMap<String, HostSlot> = HashMap::new();
     let mut streams: HashMap<BlockKey, ActiveStream> = HashMap::new();
     let mut tunnels: HashMap<u64, ActiveTunnelTask> = HashMap::new();
+    let mut next_host_epoch: u64 = 0;
+    let mut next_stream_gen: u64 = 0;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
 
     // Optional live Omarchy theme + Hyprland IPC watcher.
@@ -1188,14 +1454,16 @@ async fn run_host_manager(
 
     // Auto-dial local default Rex server if configured.
     if let Some(local_ep) = local_endpoint.clone() {
-        spawn_host_dial(
+        begin_host_dial(
+            &mut hosts,
+            &mut streams,
+            &mut tunnels,
+            &mut next_host_epoch,
             LOCAL_HOST_ID.to_owned(),
             local_ep,
             preferred_local_session_id.clone(),
             client_label.clone(),
-            Arc::clone(&keymap_req),
-            emitter.clone(),
-            internal_tx.clone(),
+            &internal_tx,
         );
     }
 
@@ -1203,14 +1471,16 @@ async fn run_host_manager(
     for saved in config.saved_hosts {
         if saved.auto_connect {
             match RexEndpoint::parse(&saved.endpoint) {
-                Ok(ep) => spawn_host_dial(
+                Ok(ep) => begin_host_dial(
+                    &mut hosts,
+                    &mut streams,
+                    &mut tunnels,
+                    &mut next_host_epoch,
                     saved.id,
                     ep,
                     None,
                     client_label.clone(),
-                    Arc::clone(&keymap_req),
-                    emitter.clone(),
-                    internal_tx.clone(),
+                    &internal_tx,
                 ),
                 Err(err) => emitter.emit(RuntimeEvent::HostError {
                     host_id: saved.id,
@@ -1227,60 +1497,185 @@ async fn run_host_manager(
 
             Some(internal) = internal_rx.recv() => {
                 match internal {
-                    InternalMsg::HostEstablished { host_id, client, attach_state, event_task } => {
-                        if let Some(old) = hosts.insert(host_id, ManagedHost { client: *client, attach_state, event_task }) {
-                            old.attach_state.clear_all();
-                            old.client.shutdown();
-                            old.event_task.abort();
+                    InternalMsg::HostEstablished {
+                        host_id,
+                        epoch,
+                        preferred_session_id,
+                        client,
+                        notifications,
+                    } => {
+                        let phase = hosts.get(&host_id).map(HostSlot::phase);
+                        if !accepts_host_established(phase, epoch) {
+                            tracing::debug!(
+                                host = %host_id,
+                                epoch,
+                                current_phase = ?phase,
+                                "rejecting stale HostEstablished for removed, stopping, or superseded host"
+                            );
+                            client.shutdown();
+                            continue;
                         }
-                    }
-                    InternalMsg::TeardownHost { host_id, reason } => {
-                        tunnels.retain(|_, tun| {
-                            if tun.host_id == host_id {
-                                let _ = tun.cancel_tx.send(true);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        let matching: Vec<BlockKey> = streams
-                            .keys()
-                            .filter(|k| k.host_id == host_id)
-                            .cloned()
-                            .collect();
-                        for key in matching {
-                            if let Some(mut st) = streams.remove(&key)
-                                && let Some(tx) = st.cancel_tx.take()
-                            {
-                                let _ = tx.send(());
-                            }
-                        }
-                        if let Some(host) = hosts.remove(&host_id) {
-                            host.attach_state.clear_all();
-                            host.client.shutdown();
-                            host.event_task.abort();
-                        }
-                        emitter.emit(RuntimeEvent::HostDisconnected {
+
+                        // Teardown any lingering streams/tunnels belonging to an earlier host epoch.
+                        teardown_host_streams_and_tunnels(
+                            &mut streams,
+                            &mut tunnels,
+                            &host_id,
+                            Some(epoch),
+                        );
+
+                        let client = *client;
+                        let attach_state = Arc::new(HostAttachState::default());
+                        let event_task = spawn_host_event_task(
+                            client.clone(),
+                            host_id.clone(),
+                            preferred_session_id,
+                            Arc::clone(&keymap_req),
+                            Arc::clone(&attach_state),
+                            emitter.clone(),
+                            notifications,
+                        );
+                        // Insert `HostSlot::Connected` synchronously before returning to `select!`
+                        // so no UI command reacting to `event_task` can ever observe a missing host.
+                        let _prev_dialing = hosts.insert(
                             host_id,
-                            will_reconnect: false,
-                            reason,
-                        });
+                            HostSlot::Connected {
+                                epoch,
+                                client: Box::new(client),
+                                attach_state,
+                                event_task,
+                            },
+                        );
                     }
-                    InternalMsg::DialLocalHost { host_id } => {
-                        if let Some(ep) = local_endpoint.clone() {
-                            spawn_host_dial(
+                    InternalMsg::HostDialFailed {
+                        host_id,
+                        epoch,
+                        message,
+                    } => {
+                        let matches_dial = matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Dialing { epoch: cur, .. }) if *cur == epoch
+                        );
+                        if matches_dial {
+                            hosts.remove(&host_id);
+                            emitter.emit(RuntimeEvent::HostError {
+                                host_id,
+                                context: "connect".into(),
+                                message,
+                            });
+                        }
+                    }
+                    InternalMsg::TeardownHost {
+                        host_id,
+                        epoch,
+                        reason,
+                    } => {
+                        let matches_epoch = hosts
+                            .get(&host_id)
+                            .is_some_and(|slot| match slot.phase() {
+                                HostSlotPhase::Dialing { epoch: e }
+                                | HostSlotPhase::Connected { epoch: e }
+                                | HostSlotPhase::Restarting { epoch: e }
+                                | HostSlotPhase::Stopping { epoch: e } => e == epoch,
+                            });
+                        if matches_epoch {
+                            teardown_host_streams_and_tunnels(
+                                &mut streams,
+                                &mut tunnels,
+                                &host_id,
+                                None,
+                            );
+                            if let Some(slot) = hosts.remove(&host_id) {
+                                slot.teardown();
+                            }
+                            emitter.emit(RuntimeEvent::HostDisconnected {
+                                host_id,
+                                will_reconnect: false,
+                                reason,
+                            });
+                        }
+                    }
+                    InternalMsg::StopLocalServerFailed {
+                        host_id,
+                        epoch,
+                        client,
+                        attach_state,
+                        event_task,
+                    } => {
+                        let still_stopping = matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Stopping { epoch: e }) if *e == epoch
+                        );
+                        if still_stopping {
+                            hosts.insert(
+                                host_id,
+                                HostSlot::Connected {
+                                    epoch,
+                                    client,
+                                    attach_state,
+                                    event_task,
+                                },
+                            );
+                        } else {
+                            attach_state.clear_all();
+                            client.shutdown();
+                            event_task.abort();
+                        }
+                    }
+                    InternalMsg::DialLocalHost {
+                        host_id,
+                        expected_epoch,
+                    } => {
+                        let allowed = match expected_epoch {
+                            Some(exp) => matches!(
+                                hosts.get(&host_id),
+                                Some(HostSlot::Restarting { epoch, .. }) if *epoch == exp
+                            ),
+                            None => !matches!(
+                                hosts.get(&host_id),
+                                Some(HostSlot::Restarting { .. } | HostSlot::Stopping { .. })
+                            ),
+                        };
+                        if allowed && let Some(ep) = local_endpoint.clone() {
+                            // Remove finished Restarting slot before starting the fresh dial so
+                            // `begin_host_dial` does not abort the already-finished restart task.
+                            if expected_epoch.is_some() {
+                                hosts.remove(&host_id);
+                            }
+                            begin_host_dial(
+                                &mut hosts,
+                                &mut streams,
+                                &mut tunnels,
+                                &mut next_host_epoch,
                                 host_id,
                                 ep,
                                 preferred_local_session_id.clone(),
                                 client_label.clone(),
-                                Arc::clone(&keymap_req),
-                                emitter.clone(),
-                                internal_tx.clone(),
+                                &internal_tx,
                             );
                         }
                     }
-                    InternalMsg::StreamEnded { key } => {
-                        streams.remove(&key);
+                    InternalMsg::RestartFinishedFailed { host_id, epoch } => {
+                        if matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Restarting { epoch: e, .. }) if *e == epoch
+                        ) {
+                            hosts.remove(&host_id);
+                        }
+                    }
+                    InternalMsg::StreamEnded { key, stream_gen } => {
+                        let tracked = streams.get(&key).map(|st| st.stream_gen);
+                        if stream_ended_matches(tracked, stream_gen) {
+                            streams.remove(&key);
+                        }
+                    }
+                    InternalMsg::TunnelEnded { tunnel_id } => {
+                        if tunnels
+                            .get(&tunnel_id)
+                            .is_some_and(|t| t.cancel_tx.is_closed())
+                        {
+                            tunnels.remove(&tunnel_id);
+                        }
                     }
                 }
             }
@@ -1297,9 +1692,24 @@ async fn run_host_manager(
                             }
                             let _ = tokio::time::timeout(Duration::from_millis(500), st.task).await;
                         }
-                        for (_, host) in hosts.drain() {
-                            host.client.shutdown();
-                            host.event_task.abort();
+                        for (_, slot) in hosts.drain() {
+                            slot.teardown();
+                        }
+                        while let Ok(msg) = internal_rx.try_recv() {
+                            match msg {
+                                InternalMsg::HostEstablished { client, .. } => client.shutdown(),
+                                InternalMsg::StopLocalServerFailed {
+                                    client,
+                                    attach_state,
+                                    event_task,
+                                    ..
+                                } => {
+                                    attach_state.clear_all();
+                                    client.shutdown();
+                                    event_task.abort();
+                                }
+                                _ => {}
+                            }
                         }
                         return;
                     }
@@ -1310,48 +1720,29 @@ async fn run_host_manager(
                         endpoint,
                         preferred_session_id,
                     } => {
-                        spawn_host_dial(
+                        begin_host_dial(
+                            &mut hosts,
+                            &mut streams,
+                            &mut tunnels,
+                            &mut next_host_epoch,
                             host_id,
                             endpoint,
                             preferred_session_id,
                             client_label.clone(),
-                            Arc::clone(&keymap_req),
-                            emitter.clone(),
-                            internal_tx.clone(),
+                            &internal_tx,
                         );
                     }
 
                     HostCommand::RemoveHost { host_id } => {
-                        tunnels.retain(|_, tun| {
-                            if tun.host_id == host_id {
-                                let _ = tun.cancel_tx.send(true);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        let matching: Vec<BlockKey> = streams
-                            .keys()
-                            .filter(|k| k.host_id == host_id)
-                            .cloned()
-                            .collect();
-                        for key in matching {
-                            if let Some(mut st) = streams.remove(&key)
-                                && let Some(tx) = st.cancel_tx.take()
-                            {
-                                let _ = tx.send(());
-                            }
-                        }
-                        if let Some(host) = hosts.remove(&host_id) {
-                            host.attach_state.clear_all();
-                            host.client.shutdown();
-                            host.event_task.abort();
+                        teardown_host_streams_and_tunnels(&mut streams, &mut tunnels, &host_id, None);
+                        if let Some(slot) = hosts.remove(&host_id) {
+                            slot.teardown();
                         }
                     }
 
                     // Prioritized unordered fast-path `client.reply`!
                     HostCommand::ClientReply { host_id, request } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = client.reply_fast(&request).await {
@@ -1362,9 +1753,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::SelectSession { host_id, session_id } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 match attach_state
@@ -1400,9 +1789,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::FetchView { host_id, session_id } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 match client.session_view(&session_id).await {
@@ -1441,7 +1828,7 @@ async fn run_host_manager(
                         block_ids,
                     } => {
                         if !block_ids.is_empty()
-                            && let Some(client) = hosts.get(&host_id).map(|h| h.client.clone())
+                            && let Some(client) = connected_client(&hosts, &host_id)
                         {
                             let em = emitter.clone();
                             tokio::spawn(async move {
@@ -1460,9 +1847,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::OwnBlock { host_id, session_id, block_ids, mode } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 attach_state.wait_if_attaching(&session_id).await;
@@ -1479,9 +1864,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::DisownBlock { host_id, session_id, block_ids } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 attach_state.wait_if_attaching(&session_id).await;
@@ -1494,7 +1877,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::TerminalWrite { host_id, session_id, block_id, data } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = client.terminal_write(&session_id, &block_id, data).await {
@@ -1505,7 +1888,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::TerminalResize { host_id, session_id, block_id, args } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = client.terminal_resize(&session_id, &block_id, args).await {
@@ -1516,7 +1899,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::SetTheme { host_id, session_id, block_id, args } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = client.terminal_set_theme(&session_id, &block_id, args).await {
@@ -1527,7 +1910,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::BlockEvent { host_id, session_id, block_id, event } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let req = BlockEventRequest { session_id, block_id, event };
@@ -1539,7 +1922,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::ClientAction { host_id, request } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             let action_name = request.action.clone();
                             tokio::spawn(async move {
@@ -1562,7 +1945,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::ClientKey { host_id, request } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = client.client_key(&request).await {
@@ -1573,7 +1956,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::RefreshKeymap { host_id, request } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 match client.client_keymap(&request).await {
@@ -1589,7 +1972,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::ReloadConfig { host_id } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 match client.server_config_reload().await {
@@ -1620,7 +2003,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::SplitPane { host_id, request } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             let session_id = request.session_id.clone();
                             tokio::spawn(async move {
@@ -1674,7 +2057,7 @@ async fn run_host_manager(
                         request,
                         origin_window_id,
                     } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             let session_id = request.session_id.clone();
                             tokio::spawn(async move {
@@ -1708,9 +2091,7 @@ async fn run_host_manager(
                         open_in_new_window,
                         origin_window_id,
                     } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 match client.session_create(&request).await {
@@ -1748,9 +2129,7 @@ async fn run_host_manager(
                         window_id,
                         block_ids: fallback_block_ids,
                     } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let empty_req = SessionCreateRequest {
@@ -1876,9 +2255,7 @@ async fn run_host_manager(
                         request,
                         origin_window_id,
                     } => {
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((_, client, attach_state)) = connected_host(&hosts, &host_id) {
                             let emitter = emitter.clone();
                             tokio::spawn(async move {
                                 match client.session_create(&request).await {
@@ -1999,7 +2376,7 @@ async fn run_host_manager(
                         window_label,
                         before_window_id,
                     } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let new_win_req = SessionNewWindowRequest {
@@ -2124,7 +2501,7 @@ async fn run_host_manager(
                         local_path,
                         batch,
                     } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = upload_file(
@@ -2166,7 +2543,7 @@ async fn run_host_manager(
                         if_none_match,
                         max_bytes,
                     } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let limit = max_bytes.unwrap_or(DEFAULT_MAX_DOWNLOAD_BYTES);
@@ -2211,9 +2588,10 @@ async fn run_host_manager(
                         if streams.contains_key(&key) {
                             continue;
                         }
-                        if let Some(host) = hosts.get(&host_id) {
-                            let client = host.client.clone();
-                            let attach_state = Arc::clone(&host.attach_state);
+                        if let Some((host_epoch, client, attach_state)) =
+                            connected_host(&hosts, &host_id)
+                        {
+                            let stream_gen = alloc_monotonic_id(&mut next_stream_gen);
                             let (cancel_tx, cancel_rx) = oneshot::channel();
                             let em = emitter.clone();
                             let done_tx = internal_tx.clone();
@@ -2228,11 +2606,16 @@ async fn run_host_manager(
                                     em,
                                 )
                                 .await;
-                                let _ = done_tx.send(InternalMsg::StreamEnded { key: task_key });
+                                let _ = done_tx.send(InternalMsg::StreamEnded {
+                                    key: task_key,
+                                    stream_gen,
+                                });
                             });
                             streams.insert(
                                 key,
                                 ActiveStream {
+                                    stream_gen,
+                                    host_epoch,
                                     cancel_tx: Some(cancel_tx),
                                     task,
                                 },
@@ -2279,7 +2662,7 @@ async fn run_host_manager(
                                 let _ = tx.send(());
                             }
                         }
-                        if disown && let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if disown && let Some(client) = connected_client(&hosts, &host_id) {
                             tokio::spawn(async move {
                                 let _ = client
                                     .session_disown_block(&SessionDisownBlockRequest {
@@ -2299,7 +2682,7 @@ async fn run_host_manager(
                         limit,
                         request_id,
                     } => {
-                        let client_opt = hosts.get(&key.host_id).map(|h| h.client.clone());
+                        let client_opt = connected_client(&hosts, &key.host_id);
                         let em = emitter.clone();
                         tokio::spawn(async move {
                             let res = if let Some(client) = client_opt
@@ -2343,7 +2726,7 @@ async fn run_host_manager(
                         clipboard_id,
                         expected_bytes,
                     } => {
-                        if let Some(client) = hosts.get(&key.host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &key.host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = read_clipboard_paginated(
@@ -2364,7 +2747,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::ListPorts { key } => {
-                        if let Some(client) = hosts.get(&key.host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &key.host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = match client
@@ -2394,7 +2777,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::ReadPortsBlob { key, blob_id } => {
-                        if let Some(client) = hosts.get(&key.host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &key.host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = read_ports_blob_paginated(
@@ -2415,16 +2798,21 @@ async fn run_host_manager(
                         remote_host,
                         remote_port,
                     } => {
-                        if let Some(client) = hosts.get(&key.host_id).map(|h| h.client.clone()) {
+                        if let Some((host_epoch, client, _)) = connected_host(&hosts, &key.host_id) {
+                            if let Some(prev) = tunnels.remove(&tunnel_id) {
+                                let _ = prev.cancel_tx.send(true);
+                            }
                             let (cancel_tx, cancel_rx) = watch::channel(false);
                             tunnels.insert(
                                 tunnel_id,
                                 ActiveTunnelTask {
                                     host_id: key.host_id.clone(),
+                                    host_epoch,
                                     cancel_tx,
                                 },
                             );
                             let em = emitter.clone();
+                            let done_tx = internal_tx.clone();
                             tokio::spawn(async move {
                                 run_port_tunnel(
                                     client,
@@ -2436,6 +2824,7 @@ async fn run_host_manager(
                                     em,
                                 )
                                 .await;
+                                let _ = done_tx.send(InternalMsg::TunnelEnded { tunnel_id });
                             });
                         } else {
                             emitter.emit(RuntimeEvent::TunnelFailed {
@@ -2457,7 +2846,7 @@ async fn run_host_manager(
                             let _ = tun.cancel_tx.send(true);
                         }
                         if let Some(block_id) = tunnel_block_id
-                            && let Some(client) = hosts.get(&host_id).map(|h| h.client.clone())
+                            && let Some(client) = connected_client(&hosts, &host_id)
                         {
                             tokio::spawn(async move {
                                 let _ = client
@@ -2482,7 +2871,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::RefreshServerStatus { host_id } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let (status_res, ver_res) =
@@ -2513,7 +2902,7 @@ async fn run_host_manager(
                         host_id,
                         allow_tailnet_members,
                     } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let req = TailscaleEnableRequest {
@@ -2542,7 +2931,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::DisableTailscale { host_id } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = client
@@ -2566,7 +2955,7 @@ async fn run_host_manager(
                     }
 
                     HostCommand::LoginTailscale { host_id } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if let Some(client) = connected_client(&hosts, &host_id) {
                             let em = emitter.clone();
                             tokio::spawn(async move {
                                 let res = client
@@ -2590,7 +2979,33 @@ async fn run_host_manager(
                     }
 
                     HostCommand::StopLocalServer { host_id, if_idle } => {
-                        if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+                        if matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Restarting { .. } | HostSlot::Stopping { .. })
+                        ) {
+                            emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                host_id,
+                                action: "stop".to_owned(),
+                                result: Err(
+                                    "Local Rex server lifecycle action already in progress"
+                                        .to_owned(),
+                                ),
+                            });
+                            continue;
+                        }
+                        if matches!(hosts.get(&host_id), Some(HostSlot::Connected { .. }))
+                            && let Some(HostSlot::Connected {
+                                client,
+                                attach_state,
+                                event_task,
+                                ..
+                            }) = hosts.remove(&host_id)
+                        {
+                            let stop_epoch = alloc_monotonic_id(&mut next_host_epoch);
+                            hosts.insert(
+                                host_id.clone(),
+                                HostSlot::Stopping { epoch: stop_epoch },
+                            );
                             let em = emitter.clone();
                             let itx = internal_tx.clone();
                             tokio::spawn(async move {
@@ -2601,8 +3016,12 @@ async fn run_host_manager(
                                     Ok(_) => {
                                         // Close control + data connections immediately so Rex exits
                                         // cleanly without waiting its 1-second grace timeout.
+                                        attach_state.clear_all();
+                                        client.shutdown();
+                                        event_task.abort();
                                         let _ = itx.send(InternalMsg::TeardownHost {
                                             host_id: host_id.clone(),
+                                            epoch: stop_epoch,
                                             reason: "Rex server stopped".to_owned(),
                                         });
                                         em.emit(RuntimeEvent::ServerLifecycleFinished {
@@ -2612,10 +3031,29 @@ async fn run_host_manager(
                                         });
                                     }
                                     Err(err) => {
+                                        let err_msg = err.to_string();
+                                        if let Err(mpsc::error::SendError(
+                                            InternalMsg::StopLocalServerFailed {
+                                                client,
+                                                attach_state,
+                                                event_task,
+                                                ..
+                                            },
+                                        )) = itx.send(InternalMsg::StopLocalServerFailed {
+                                            host_id: host_id.clone(),
+                                            epoch: stop_epoch,
+                                            client,
+                                            attach_state,
+                                            event_task,
+                                        }) {
+                                            attach_state.clear_all();
+                                            client.shutdown();
+                                            event_task.abort();
+                                        }
                                         em.emit(RuntimeEvent::ServerLifecycleFinished {
                                             host_id,
                                             action: "stop".to_owned(),
-                                            result: Err(err.to_string()),
+                                            result: Err(err_msg),
                                         });
                                     }
                                 }
@@ -2638,21 +3076,69 @@ async fn run_host_manager(
                             });
                             continue;
                         };
+                        match hosts.get(&host_id) {
+                            Some(HostSlot::Restarting { .. } | HostSlot::Stopping { .. }) => {
+                                emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                    host_id,
+                                    action: "start".to_owned(),
+                                    result: Err(
+                                        "Local Rex server lifecycle action already in progress"
+                                            .to_owned(),
+                                    ),
+                                });
+                                continue;
+                            }
+                            Some(HostSlot::Connected { .. }) => {
+                                emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                    host_id,
+                                    action: "start".to_owned(),
+                                    result: Ok("Local Rex server is already running".to_owned()),
+                                });
+                                continue;
+                            }
+                            Some(HostSlot::Dialing { .. }) => {
+                                emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                    host_id,
+                                    action: "start".to_owned(),
+                                    result: Err(
+                                        "Local Rex server connection already in progress"
+                                            .to_owned(),
+                                    ),
+                                });
+                                continue;
+                            }
+                            None => {}
+                        }
+                        let start_epoch = alloc_monotonic_id(&mut next_host_epoch);
                         let em = emitter.clone();
                         let itx = internal_tx.clone();
-                        tokio::spawn(async move {
+                        let hid = host_id.clone();
+                        let task = tokio::spawn(async move {
                             let res = start_local_rex_server(&ep).await;
                             if res.is_ok() {
                                 let _ = itx.send(InternalMsg::DialLocalHost {
-                                    host_id: host_id.clone(),
+                                    host_id: hid.clone(),
+                                    expected_epoch: Some(start_epoch),
+                                });
+                            } else {
+                                let _ = itx.send(InternalMsg::RestartFinishedFailed {
+                                    host_id: hid.clone(),
+                                    epoch: start_epoch,
                                 });
                             }
                             em.emit(RuntimeEvent::ServerLifecycleFinished {
-                                host_id,
+                                host_id: hid,
                                 action: "start".to_owned(),
                                 result: res,
                             });
                         });
+                        hosts.insert(
+                            host_id,
+                            HostSlot::Restarting {
+                                epoch: start_epoch,
+                                task,
+                            },
+                        );
                     }
 
                     HostCommand::RestartLocalServer { host_id } => {
@@ -2664,28 +3150,24 @@ async fn run_host_manager(
                             });
                             continue;
                         };
-                        // Cancel active streams & tunnels on this host before stopping the server.
-                        tunnels.retain(|_, tun| {
-                            if tun.host_id == host_id {
-                                let _ = tun.cancel_tx.send(true);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        let matching: Vec<BlockKey> = streams
-                            .keys()
-                            .filter(|k| k.host_id == host_id)
-                            .cloned()
-                            .collect();
-                        for key in matching {
-                            if let Some(mut st) = streams.remove(&key)
-                                && let Some(tx) = st.cancel_tx.take()
-                            {
-                                let _ = tx.send(());
-                            }
+                        if matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Restarting { .. } | HostSlot::Stopping { .. })
+                        ) {
+                            emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                host_id,
+                                action: "restart".to_owned(),
+                                result: Err(
+                                    "Local Rex server lifecycle action already in progress"
+                                        .to_owned(),
+                                ),
+                            });
+                            continue;
                         }
-                        let old_host = hosts.remove(&host_id);
+                        // Cancel active streams & tunnels on this host before stopping the server.
+                        teardown_host_streams_and_tunnels(&mut streams, &mut tunnels, &host_id, None);
+                        let old_slot = hosts.remove(&host_id);
+                        let restart_epoch = alloc_monotonic_id(&mut next_host_epoch);
                         emitter.emit(RuntimeEvent::HostDisconnected {
                             host_id: host_id.clone(),
                             will_reconnect: true,
@@ -2693,47 +3175,87 @@ async fn run_host_manager(
                         });
                         let em = emitter.clone();
                         let itx = internal_tx.clone();
-                        tokio::spawn(async move {
-                            if let Some(host) = old_host {
-                                let stop_res = host
-                                    .client
-                                    .server_stop(&ServerStopRequest { if_idle: None })
-                                    .await;
-                                host.attach_state.clear_all();
-                                host.client.shutdown();
-                                host.event_task.abort();
-                                if let Err(err) = stop_res {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "server.stop returned error during restart; continuing"
-                                    );
+                        let hid = host_id.clone();
+                        let task = tokio::spawn(async move {
+                            match old_slot {
+                                Some(HostSlot::Connected {
+                                    client,
+                                    attach_state,
+                                    event_task,
+                                    ..
+                                }) => {
+                                    let stop_res = client
+                                        .server_stop(&ServerStopRequest { if_idle: None })
+                                        .await;
+                                    attach_state.clear_all();
+                                    client.shutdown();
+                                    event_task.abort();
+                                    if let Err(err) = stop_res {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "server.stop returned error during restart; continuing"
+                                        );
+                                    }
+                                    wait_for_endpoint_down(&ep, Duration::from_secs(3)).await;
                                 }
-                                wait_for_endpoint_down(&ep, Duration::from_secs(3)).await;
+                                Some(other) => {
+                                    other.teardown();
+                                }
+                                None => {}
                             }
                             let res = start_local_rex_server(&ep).await;
                             if res.is_ok() {
                                 let _ = itx.send(InternalMsg::DialLocalHost {
-                                    host_id: host_id.clone(),
+                                    host_id: hid.clone(),
+                                    expected_epoch: Some(restart_epoch),
+                                });
+                            } else {
+                                let _ = itx.send(InternalMsg::RestartFinishedFailed {
+                                    host_id: hid.clone(),
+                                    epoch: restart_epoch,
                                 });
                             }
                             em.emit(RuntimeEvent::ServerLifecycleFinished {
-                                host_id,
+                                host_id: hid,
                                 action: "restart".to_owned(),
                                 result: res.map(|_| "Restarted local Rex server".to_owned()),
                             });
                         });
+                        hosts.insert(
+                            host_id,
+                            HostSlot::Restarting {
+                                epoch: restart_epoch,
+                                task,
+                            },
+                        );
                     }
 
                     HostCommand::ReconnectLocalServer { host_id } => {
+                        if matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Restarting { .. } | HostSlot::Stopping { .. })
+                        ) {
+                            emitter.emit(RuntimeEvent::ServerLifecycleFinished {
+                                host_id,
+                                action: "reconnect".to_owned(),
+                                result: Err(
+                                    "Local Rex server is currently stopping or restarting"
+                                        .to_owned(),
+                                ),
+                            });
+                            continue;
+                        }
                         if let Some(ep) = local_endpoint.clone() {
-                            spawn_host_dial(
+                            begin_host_dial(
+                                &mut hosts,
+                                &mut streams,
+                                &mut tunnels,
+                                &mut next_host_epoch,
                                 host_id,
                                 ep,
                                 preferred_local_session_id.clone(),
                                 client_label.clone(),
-                                Arc::clone(&keymap_req),
-                                emitter.clone(),
-                                internal_tx.clone(),
+                                &internal_tx,
                             );
                         } else {
                             emitter.emit(RuntimeEvent::ServerLifecycleFinished {
@@ -2834,7 +3356,7 @@ async fn hydrate_blocks_concurrent(
 }
 
 fn dispatch_simple<F, Fut>(
-    hosts: &HashMap<String, ManagedHost>,
+    hosts: &HashMap<String, HostSlot>,
     emitter: &EventEmitter,
     host_id: String,
     context: &'static str,
@@ -2843,7 +3365,7 @@ fn dispatch_simple<F, Fut>(
     F: FnOnce(ControlClient) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), rex_proto::ProtoError>> + Send + 'static,
 {
-    if let Some(client) = hosts.get(&host_id).map(|h| h.client.clone()) {
+    if let Some(client) = connected_client(hosts, &host_id) {
         let em = emitter.clone();
         tokio::spawn(async move {
             if let Err(err) = f(client).await {
@@ -2853,101 +3375,127 @@ fn dispatch_simple<F, Fut>(
     }
 }
 
+fn spawn_host_event_task(
+    ev_client: ControlClient,
+    ev_host_id: String,
+    ev_pref_sess: Option<String>,
+    ev_keymap_req: Arc<ClientKeymapRequest>,
+    ev_attach_state: Arc<HostAttachState>,
+    ev_emitter: EventEmitter,
+    mut notifications: mpsc::UnboundedReceiver<ControlNotification>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut initial_connected_seen = false;
+        while let Some(note) = notifications.recv().await {
+            match note {
+                ControlNotification::Connected {
+                    client_id,
+                    resumed,
+                    api_revision,
+                    ..
+                } => {
+                    ev_emitter.emit(RuntimeEvent::HostConnected {
+                        host_id: ev_host_id.clone(),
+                        client_id,
+                        resumed,
+                        api_revision,
+                    });
+                    if !initial_connected_seen || !resumed {
+                        initial_connected_seen = true;
+                        ev_attach_state.clear_all();
+                        run_host_bootstrap(
+                            ev_client.clone(),
+                            ev_host_id.clone(),
+                            ev_pref_sess.clone(),
+                            Arc::clone(&ev_keymap_req),
+                            Arc::clone(&ev_attach_state),
+                            ev_emitter.clone(),
+                        )
+                        .await;
+                    }
+                }
+                ControlNotification::Disconnected {
+                    will_reconnect,
+                    reason,
+                } => {
+                    ev_emitter.emit(RuntimeEvent::HostDisconnected {
+                        host_id: ev_host_id.clone(),
+                        will_reconnect,
+                        reason,
+                    });
+                }
+                ControlNotification::Event { seq, event } => {
+                    if let ServerEvent::SessionDestroyed { ref session_id } = *event {
+                        ev_attach_state.clear_session(session_id);
+                    }
+                    forward_server_event(&ev_emitter, &ev_host_id, seq, *event);
+                }
+            }
+        }
+    })
+}
+
 fn spawn_host_dial(
     host_id: String,
+    epoch: u64,
     endpoint: RexEndpoint,
     preferred_session_id: Option<String>,
     client_label: Option<String>,
-    keymap_req: Arc<ClientKeymapRequest>,
-    emitter: EventEmitter,
+    mut cancel_rx: watch::Receiver<bool>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *cancel_rx.borrow() {
+            return;
+        }
         let mut cfg = ControlConfig::new(endpoint);
         cfg.client_info.label = client_label;
 
-        match ControlClient::connect(cfg).await {
-            Ok((client, welcome, mut notifications)) => {
-                let attach_state = Arc::new(HostAttachState::default());
-                let ev_client = client.clone();
-                let ev_host_id = host_id.clone();
-                let ev_emitter = emitter.clone();
-                let ev_keymap_req = Arc::clone(&keymap_req);
-                let ev_pref_sess = preferred_session_id.clone();
-                let ev_attach_state = Arc::clone(&attach_state);
+        let connect_res = tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                let _ = changed;
+                return;
+            }
+            res = ControlClient::connect(cfg) => res,
+        };
 
-                let event_task = tokio::spawn(async move {
-                    let mut initial_connected_seen = false;
-                    while let Some(note) = notifications.recv().await {
-                        match note {
-                            ControlNotification::Connected {
-                                client_id,
-                                resumed,
-                                api_revision,
-                                ..
-                            } => {
-                                ev_emitter.emit(RuntimeEvent::HostConnected {
-                                    host_id: ev_host_id.clone(),
-                                    client_id,
-                                    resumed,
-                                    api_revision,
-                                });
-                                if !initial_connected_seen || !resumed {
-                                    initial_connected_seen = true;
-                                    ev_attach_state.clear_all();
-                                    run_host_bootstrap(
-                                        ev_client.clone(),
-                                        ev_host_id.clone(),
-                                        ev_pref_sess.clone(),
-                                        Arc::clone(&ev_keymap_req),
-                                        Arc::clone(&ev_attach_state),
-                                        ev_emitter.clone(),
-                                    )
-                                    .await;
-                                }
-                            }
-                            ControlNotification::Disconnected {
-                                will_reconnect,
-                                reason,
-                            } => {
-                                ev_emitter.emit(RuntimeEvent::HostDisconnected {
-                                    host_id: ev_host_id.clone(),
-                                    will_reconnect,
-                                    reason,
-                                });
-                            }
-                            ControlNotification::Event { seq, event } => {
-                                if let ServerEvent::SessionDestroyed { ref session_id } = *event {
-                                    ev_attach_state.clear_session(session_id);
-                                }
-                                forward_server_event(&ev_emitter, &ev_host_id, seq, *event);
-                            }
-                        }
-                    }
-                });
-
+        match connect_res {
+            Ok((client, welcome, notifications)) => {
+                if *cancel_rx.borrow() {
+                    client.shutdown();
+                    return;
+                }
                 tracing::info!(
                     host_id = %host_id,
+                    epoch,
                     client_id = %welcome.client.id,
                     api_revision = welcome.api_revision,
                     "connected to Rex host"
                 );
-                let _ = internal_tx.send(InternalMsg::HostEstablished {
+                if let Err(mpsc::error::SendError(InternalMsg::HostEstablished {
+                    client, ..
+                })) = internal_tx.send(InternalMsg::HostEstablished {
                     host_id,
+                    epoch,
+                    preferred_session_id,
                     client: Box::new(client),
-                    attach_state,
-                    event_task,
-                });
+                    notifications,
+                }) {
+                    client.shutdown();
+                }
             }
             Err(err) => {
-                emitter.emit(RuntimeEvent::HostError {
-                    host_id,
-                    context: "connect".into(),
-                    message: err.to_string(),
-                });
+                if !*cancel_rx.borrow() {
+                    let _ = internal_tx.send(InternalMsg::HostDialFailed {
+                        host_id,
+                        epoch,
+                        message: err.to_string(),
+                    });
+                }
             }
         }
-    });
+    })
 }
 
 async fn run_host_bootstrap(
@@ -3077,35 +3625,54 @@ async fn run_block_stream_task(
 
     // Ensure the control socket has attached to `key.session_id` before issuing `data.connect`,
     // preventing the Rex `409 conflict` race when switching to a cold session or opening a remote tab.
-    if initial_ticket.is_none()
-        && let Err(err) = attach_state
-            .ensure_attached(&control, &key.session_id, false)
-            .await
-    {
-        if err.is_not_found() {
-            emit_stream(DataStreamEventKind::Closed {
-                action: DataCloseAction::BlockClosed,
-            });
-        } else {
-            emit_stream(DataStreamEventKind::Error {
-                message: err.to_string(),
-            });
+    if initial_ticket.is_none() {
+        let attach_res = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                emit_stream(DataStreamEventKind::Closed {
+                    action: DataCloseAction::StreamEnded,
+                });
+                return;
+            }
+            res = attach_state.ensure_attached(&control, &key.session_id, false) => res,
+        };
+        if let Err(err) = attach_res {
+            if err.is_not_found() {
+                emit_stream(DataStreamEventKind::Closed {
+                    action: DataCloseAction::BlockClosed,
+                });
+            } else {
+                emit_stream(DataStreamEventKind::Error {
+                    message: err.to_string(),
+                });
+            }
+            return;
         }
-        return;
     }
 
-    let connect_res = match initial_ticket {
-        Some(ticket) => {
-            TerminalDataStream::connect_with_ticket(
-                control.endpoint().clone(),
-                key.session_id.clone(),
-                key.block_id.clone(),
-                "terminal",
-                &ticket,
-            )
-            .await
+    let connect_res = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            emit_stream(DataStreamEventKind::Closed {
+                action: DataCloseAction::StreamEnded,
+            });
+            return;
         }
-        None => TerminalDataStream::connect(&control, &key.session_id, &key.block_id).await,
+        res = async {
+            match initial_ticket {
+                Some(ticket) => {
+                    TerminalDataStream::connect_with_ticket(
+                        control.endpoint().clone(),
+                        key.session_id.clone(),
+                        key.block_id.clone(),
+                        "terminal",
+                        &ticket,
+                    )
+                    .await
+                }
+                None => TerminalDataStream::connect(&control, &key.session_id, &key.block_id).await,
+            }
+        } => res,
     };
 
     // Defense-in-depth: if `data.connect` still hits `409 conflict` (e.g. after a transparent
@@ -3118,14 +3685,30 @@ async fn run_block_stream_task(
                 block = %key.block_id,
                 "data.connect hit 409 conflict; attaching session and retrying once"
             );
-            match attach_state
-                .ensure_attached(&control, &key.session_id, true)
-                .await
-            {
-                Ok(_) => {
-                    TerminalDataStream::connect(&control, &key.session_id, &key.block_id).await
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    emit_stream(DataStreamEventKind::Closed {
+                        action: DataCloseAction::StreamEnded,
+                    });
+                    return;
                 }
-                Err(attach_err) => Err(attach_err),
+                res = async {
+                    match attach_state
+                        .ensure_attached(&control, &key.session_id, true)
+                        .await
+                    {
+                        Ok(_) => {
+                            TerminalDataStream::connect(
+                                &control,
+                                &key.session_id,
+                                &key.block_id,
+                            )
+                            .await
+                        }
+                        Err(attach_err) => Err(attach_err),
+                    }
+                } => res,
             }
         }
         other => other,
@@ -3153,6 +3736,17 @@ async fn run_block_stream_task(
             return;
         }
     };
+
+    if !matches!(
+        cancel_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ) {
+        let _ = stream.close_clean().await;
+        emit_stream(DataStreamEventKind::Closed {
+            action: DataCloseAction::StreamEnded,
+        });
+        return;
+    }
 
     emit_stream(DataStreamEventKind::Opened {
         welcome: stream.welcome(),
@@ -3196,6 +3790,12 @@ async fn run_block_stream_task(
                         }
                     }
                     Ok(TerminalStreamChunk::Resumed { bytes_received, welcome }) => {
+                        update_apc_framer_nonce(
+                            &mut apc_framer,
+                            welcome.channel_nonce,
+                            bytes_received,
+                            &emit_stream,
+                        );
                         emit_stream(DataStreamEventKind::Resumed { bytes_received, welcome });
                     }
                     Ok(TerminalStreamChunk::Closed(action)) => {
@@ -3227,8 +3827,26 @@ async fn run_block_stream_task(
                                         _ = tokio::time::sleep(backoff) => {}
                                     }
 
-                                    match stream.recover_or_reopen(&control).await {
+                                    let recover_res = tokio::select! {
+                                        biased;
+                                        _ = &mut cancel_rx => {
+                                            let _ = stream.close_clean().await;
+                                            emit_stream(DataStreamEventKind::Closed {
+                                                action: DataCloseAction::StreamEnded,
+                                            });
+                                            return;
+                                        }
+                                        res = stream.recover_or_reopen(&control) => res,
+                                    };
+
+                                    match recover_res {
                                         Ok(RecoveryOutcome::ResumedInPlace { bytes_received, welcome }) => {
+                                            update_apc_framer_nonce(
+                                                &mut apc_framer,
+                                                welcome.channel_nonce,
+                                                bytes_received,
+                                                &emit_stream,
+                                            );
                                             emit_stream(DataStreamEventKind::Resumed {
                                                 bytes_received,
                                                 welcome,
@@ -3262,9 +3880,17 @@ async fn run_block_stream_task(
                                                 error = %err,
                                                 "data stream recovery hit 409 conflict; re-attaching session"
                                             );
-                                            let _ = attach_state
-                                                .ensure_attached(&control, &key.session_id, true)
-                                                .await;
+                                            tokio::select! {
+                                                biased;
+                                                _ = &mut cancel_rx => {
+                                                    let _ = stream.close_clean().await;
+                                                    emit_stream(DataStreamEventKind::Closed {
+                                                        action: DataCloseAction::StreamEnded,
+                                                    });
+                                                    return;
+                                                }
+                                                _ = attach_state.ensure_attached(&control, &key.session_id, true) => {}
+                                            }
                                             backoff = (backoff * 2).min(Duration::from_secs(2));
                                         }
                                         Err(err) => {
@@ -3293,6 +3919,25 @@ async fn run_block_stream_task(
                 }
             }
         }
+    }
+}
+
+fn update_apc_framer_nonce(
+    framer: &mut RexApcFramer,
+    new_nonce: u64,
+    bytes_received: u64,
+    mut emit: impl FnMut(DataStreamEventKind),
+) {
+    if framer.expected_nonce() != new_nonce {
+        for item in framer.finish() {
+            if let FramedChunk::VtBytes(vt) = item {
+                emit(DataStreamEventKind::LiveVtChunk {
+                    bytes: vt,
+                    bytes_received,
+                });
+            }
+        }
+        *framer = RexApcFramer::new(new_nonce);
     }
 }
 
@@ -3605,17 +4250,23 @@ async fn run_port_tunnel(
     mut cancel_rx: watch::Receiver<bool>,
     emitter: EventEmitter,
 ) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+
     let listener = match TcpListener::bind(("127.0.0.1", remote_port)).await {
         Ok(l) => l,
         Err(_) => match TcpListener::bind(("127.0.0.1", 0)).await {
             Ok(l) => l,
             Err(err) => {
-                emitter.emit(RuntimeEvent::TunnelFailed {
-                    tunnel_id,
-                    key,
-                    remote_port,
-                    error: format!("failed to bind local listener: {err}"),
-                });
+                if !*cancel_rx.borrow() {
+                    emitter.emit(RuntimeEvent::TunnelFailed {
+                        tunnel_id,
+                        key,
+                        remote_port,
+                        error: format!("failed to bind local listener: {err}"),
+                    });
+                }
                 return;
             }
         },
@@ -3623,15 +4274,21 @@ async fn run_port_tunnel(
     let local_port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(err) => {
-            emitter.emit(RuntimeEvent::TunnelFailed {
-                tunnel_id,
-                key,
-                remote_port,
-                error: err.to_string(),
-            });
+            if !*cancel_rx.borrow() {
+                emitter.emit(RuntimeEvent::TunnelFailed {
+                    tunnel_id,
+                    key,
+                    remote_port,
+                    error: err.to_string(),
+                });
+            }
             return;
         }
     };
+
+    if *cancel_rx.borrow() {
+        return;
+    }
 
     let dial_opts = TunnelDialOptions {
         host: remote_host,
@@ -3648,25 +4305,42 @@ async fn run_port_tunnel(
         Ok((resp, _)) => match resp.block_id {
             Some(id) if !id.is_empty() => id,
             _ => {
-                emitter.emit(RuntimeEvent::TunnelFailed {
-                    tunnel_id,
-                    key,
-                    remote_port,
-                    error: "tunnel.dial returned no block_id".to_owned(),
-                });
+                if !*cancel_rx.borrow() {
+                    emitter.emit(RuntimeEvent::TunnelFailed {
+                        tunnel_id,
+                        key,
+                        remote_port,
+                        error: "tunnel.dial returned no block_id".to_owned(),
+                    });
+                }
                 return;
             }
         },
         Err(err) => {
-            emitter.emit(RuntimeEvent::TunnelFailed {
-                tunnel_id,
-                key,
-                remote_port,
-                error: err.to_string(),
-            });
+            if !*cancel_rx.borrow() {
+                emitter.emit(RuntimeEvent::TunnelFailed {
+                    tunnel_id,
+                    key,
+                    remote_port,
+                    error: err.to_string(),
+                });
+            }
             return;
         }
     };
+
+    // If cancelled while `session_new_block` was in flight, immediately close the newly created
+    // server-side tunnel block and exit WITHOUT emitting `TunnelStarted`!
+    if *cancel_rx.borrow() {
+        let _ = client
+            .block_close(&BlockCloseRequest {
+                session_id: key.session_id,
+                block_id: tunnel_block_id,
+                undoable: Some(false),
+            })
+            .await;
+        return;
+    }
 
     emitter.emit(RuntimeEvent::TunnelStarted {
         tunnel_id,
@@ -3720,6 +4394,193 @@ async fn run_port_tunnel(
                 });
             }
         }
+    }
+}
+
+/// Test-only driver exercising the exact production `HostSlotPhase`, `accepts_host_established`,
+/// `stream_ended_matches`, and `HostAttachState` transitions while emitting JSONL traces matching
+/// `formal/app/HostManagerLifecycle.tla` for `everystate conform`.
+#[cfg(test)]
+pub struct HostManagerConformDriver {
+    slot: Option<HostSlotPhase>,
+    next_host_epoch: u64,
+    next_stream_gen: u64,
+    tracked_stream: Option<(u64, u64)>,
+    attach_state: HostAttachState,
+    lines: Vec<String>,
+}
+
+#[cfg(test)]
+impl HostManagerConformDriver {
+    pub fn new() -> Self {
+        let mut driver = Self {
+            slot: None,
+            next_host_epoch: 0,
+            next_stream_gen: 0,
+            tracked_stream: None,
+            attach_state: HostAttachState::default(),
+            lines: Vec::new(),
+        };
+        let init = serde_json::json!({
+            "state": driver.conform_state(),
+        });
+        driver.lines.push(init.to_string());
+        driver
+    }
+
+    pub fn conform_state(&self) -> serde_json::Value {
+        let (host_state, established_epoch) = match self.slot {
+            None => ("Removed", 0),
+            Some(HostSlotPhase::Dialing { .. }) => ("Dialing", 0),
+            Some(HostSlotPhase::Connected { epoch }) => ("Connected", epoch),
+            Some(HostSlotPhase::Restarting { .. } | HostSlotPhase::Stopping { .. }) => {
+                ("Removed", 0)
+            }
+        };
+        serde_json::json!({
+            "hostState": host_state,
+            "hostEpoch": self.next_host_epoch,
+            "establishedEpoch": established_epoch,
+            "trackedStreamGen": self.tracked_stream.map_or(0, |(g, _)| g),
+            "attachEpoch": self.attach_state.current_epoch(),
+            "attached": self.attach_state.is_attached("s1"),
+        })
+    }
+
+    fn push_action(&mut self, action: &str) {
+        let obs = serde_json::json!({
+            "action": action,
+            "state": self.conform_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    /// Records a transition for state-variable-quantified TLA+ actions (`DialComplete`,
+    /// `RecvHostEstablished`, `StreamFinish`, `RecvStreamEnded`, `AttachCompleteOk`) where
+    /// `everystate conform` matches via `state` (omitting `action`; `step` is informational).
+    fn push_quantified_step(&mut self, step: &str, detail: serde_json::Value) {
+        let obs = serde_json::json!({
+            "step": step,
+            "detail": detail,
+            "state": self.conform_state(),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn cmd_add_host(&mut self) -> u64 {
+        let epoch = alloc_monotonic_id(&mut self.next_host_epoch);
+        self.slot = Some(HostSlotPhase::Dialing { epoch });
+        self.push_action("CmdAddHost");
+        epoch
+    }
+
+    pub fn dial_complete(&mut self, epoch: u64) {
+        self.push_quantified_step("DialComplete", serde_json::json!([epoch]));
+    }
+
+    pub fn recv_host_established(&mut self, epoch: u64) -> bool {
+        let accepted = accepts_host_established(self.slot, epoch);
+        if accepted {
+            if self
+                .tracked_stream
+                .is_some_and(|(_, host_epoch)| host_epoch != epoch)
+            {
+                self.tracked_stream = None;
+            }
+            self.slot = Some(HostSlotPhase::Connected { epoch });
+        }
+        self.push_quantified_step("RecvHostEstablished", serde_json::json!([epoch]));
+        accepted
+    }
+
+    pub fn cmd_remove_host(&mut self) {
+        self.slot = None;
+        self.tracked_stream = None;
+        self.push_action("CmdRemoveHost");
+    }
+
+    pub fn cmd_open_stream(&mut self) -> Option<u64> {
+        let Some(HostSlotPhase::Connected { epoch }) = self.slot else {
+            return None;
+        };
+        if self.tracked_stream.is_some() {
+            return None;
+        }
+        let stream_gen = alloc_monotonic_id(&mut self.next_stream_gen);
+        self.tracked_stream = Some((stream_gen, epoch));
+        self.push_action("CmdOpenStream");
+        Some(stream_gen)
+    }
+
+    pub fn cmd_close_stream(&mut self) {
+        self.tracked_stream = None;
+        self.push_action("CmdCloseStream");
+    }
+
+    pub fn stream_finish(&mut self) {
+        self.push_quantified_step("StreamFinish", serde_json::json!([]));
+    }
+
+    pub fn recv_stream_ended(&mut self, stream_gen: u64) -> bool {
+        let removed = stream_ended_matches(self.tracked_stream.map(|(g, _)| g), stream_gen);
+        if removed {
+            self.tracked_stream = None;
+        }
+        self.push_quantified_step("RecvStreamEnded", serde_json::json!([stream_gen]));
+        removed
+    }
+
+    pub fn attach_begin(&mut self) -> u64 {
+        let my_epoch = {
+            let mut g = self
+                .attach_state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur = g.epoch;
+            g.slots.insert(
+                "s1".to_owned(),
+                SessionAttachSlot::Attaching {
+                    epoch: cur,
+                    notify: Arc::new(Notify::new()),
+                },
+            );
+            cur
+        };
+        self.push_action("AttachBegin");
+        my_epoch
+    }
+
+    pub fn attach_reconnect_clear(&mut self) {
+        self.attach_state.clear_all();
+        self.push_action("AttachReconnectClear");
+    }
+
+    pub fn attach_complete_ok(&mut self, my_epoch: u64) -> bool {
+        let notify = self
+            .attach_state
+            .complete_attach_for_epoch("s1", my_epoch, true);
+        let applied = notify.is_some();
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        self.push_quantified_step("AttachCompleteOk", serde_json::json!([my_epoch]));
+        applied
+    }
+
+    pub fn to_jsonl(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+impl Default for HostManagerConformDriver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -4079,7 +4940,14 @@ mod tests {
         // Register an in-flight attach manually and verify `wait_if_attaching` blocks until resolved.
         {
             let mut g = state.inner.lock().unwrap();
-            g.in_flight.insert("s1".into(), Arc::new(Notify::new()));
+            let cur_epoch = g.epoch;
+            g.slots.insert(
+                "s1".into(),
+                SessionAttachSlot::Attaching {
+                    epoch: cur_epoch,
+                    notify: Arc::new(Notify::new()),
+                },
+            );
         }
 
         let waiter_state = Arc::clone(&state);
@@ -4105,6 +4973,158 @@ mod tests {
         state.clear_all();
         assert!(!state.is_attached("s1"));
         assert!(!state.is_attached("s2"));
+    }
+
+    #[tokio::test]
+    async fn host_attach_state_epoch_guards_stale_attach_and_drop_guard_across_reconnect() {
+        let state = Arc::new(HostAttachState::default());
+
+        // Epoch 1 begins attaching `s1` and arms an `AttachInFlightGuard`.
+        let epoch1 = {
+            let mut g = state.inner.lock().unwrap();
+            let ep = g.epoch;
+            g.slots.insert(
+                "s1".into(),
+                SessionAttachSlot::Attaching {
+                    epoch: ep,
+                    notify: Arc::new(Notify::new()),
+                },
+            );
+            ep
+        };
+        let stale_guard = AttachInFlightGuard {
+            state: &state,
+            session_id: "s1".to_owned(),
+            my_epoch: epoch1,
+            armed: true,
+        };
+
+        // Non-resumed reconnect calls `clear_all()`, advancing epoch -> 2.
+        state.clear_all();
+        let epoch2 = state.current_epoch();
+        assert_eq!(epoch2, epoch1 + 1);
+
+        // Epoch 2 begins attaching `s1`.
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.slots.insert(
+                "s1".into(),
+                SessionAttachSlot::Attaching {
+                    epoch: epoch2,
+                    notify: Arc::new(Notify::new()),
+                },
+            );
+        }
+
+        // Stale epoch-1 completion MUST be rejected without corrupting epoch-2 `Attaching`.
+        assert!(
+            state
+                .complete_attach_for_epoch("s1", epoch1, true)
+                .is_none()
+        );
+        assert!(!state.is_attached("s1"));
+
+        // Dropping stale epoch-1 guard MUST NOT delete epoch-2's `Attaching` slot.
+        drop(stale_guard);
+        {
+            let g = state.inner.lock().unwrap();
+            assert!(matches!(
+                g.slots.get("s1"),
+                Some(SessionAttachSlot::Attaching { epoch, .. }) if *epoch == epoch2
+            ));
+        }
+
+        // Epoch-2 completion succeeds cleanly.
+        let notify = state.complete_attach_for_epoch("s1", epoch2, true);
+        assert!(notify.is_some());
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        assert!(state.is_attached("s1"));
+    }
+
+    #[test]
+    fn host_manager_lifecycle_guards_zombie_host_stale_stream_and_attach_races() {
+        let mut drv = HostManagerConformDriver::new();
+
+        // 1. AddHost(e1) -> DialComplete(e1) queues HostEstablished -> RemoveHost ->
+        //    stale RecvHostEstablished(e1) MUST be rejected!
+        let e1 = drv.cmd_add_host();
+        drv.dial_complete(e1);
+        drv.cmd_remove_host();
+        assert!(
+            !drv.recv_host_established(e1),
+            "stale HostEstablished after RemoveHost must be rejected"
+        );
+
+        // 2. AddHost(e2) -> DialComplete(e2) -> RecvHostEstablished(e2) succeeds!
+        let e2 = drv.cmd_add_host();
+        drv.dial_complete(e2);
+        assert!(drv.recv_host_established(e2));
+
+        // 3. OpenStream(g1) -> CloseStream -> OpenStream(g2) -> StreamFinish(g1) -> RecvStreamEnded(g1)
+        //    MUST NOT clobber newer stream g2!
+        let g1 = drv.cmd_open_stream().expect("open g1");
+        drv.cmd_close_stream();
+        let g2 = drv.cmd_open_stream().expect("open g2");
+        assert_ne!(g1, g2);
+        drv.stream_finish();
+        assert!(
+            !drv.recv_stream_ended(g1),
+            "stale StreamEnded(g1) must not remove newer stream g2"
+        );
+        assert_eq!(drv.tracked_stream, Some((g2, e2)));
+
+        // 4. AttachBegin(ae1) -> AttachReconnectClear(ae2) -> stale AttachCompleteOk(ae1) rejected!
+        let ae1 = drv.attach_begin();
+        drv.attach_reconnect_clear();
+        assert!(
+            !drv.attach_complete_ok(ae1),
+            "pre-reconnect attach completion must not mark new epoch attached"
+        );
+        assert!(!drv.attach_state.is_attached("s1"));
+
+        let jsonl = drv.to_jsonl();
+        assert!(jsonl.contains("\"RecvHostEstablished\""));
+        assert!(jsonl.contains("\"RecvStreamEnded\""));
+        assert!(jsonl.contains("\"AttachCompleteOk\""));
+    }
+
+    #[test]
+    fn apc_framer_nonce_updates_cleanly_on_resumed_nonce_rotation() {
+        let mut framer = RexApcFramer::new(111);
+        let mut emitted = Vec::new();
+        // Partial prefix left in framer before nonce rotation must flush cleanly as VT bytes.
+        for item in framer.feed(b"\x1b_") {
+            if let FramedChunk::VtBytes(vt) = item {
+                emitted.push(DataStreamEventKind::LiveVtChunk {
+                    bytes: vt,
+                    bytes_received: 2,
+                });
+            }
+        }
+        update_apc_framer_nonce(&mut framer, 222, 2, |ev| emitted.push(ev));
+        assert_eq!(framer.expected_nonce(), 222);
+        assert_eq!(emitted.len(), 1);
+
+        // New nonce (222) is accepted; old nonce (111) is rejected!
+        let msg_new = "\x1b_rex1;222;{\"type\":\"child_exited\",\"exit_code\":0}\x1b\\";
+        let msg_old = "\x1b_rex1;111;{\"type\":\"child_exited\",\"exit_code\":9}\x1b\\";
+        let mut controls = Vec::new();
+        for item in framer.feed(msg_old.as_bytes()) {
+            if let FramedChunk::Control(c) = item {
+                controls.push(c);
+            }
+        }
+        for item in framer.feed(msg_new.as_bytes()) {
+            if let FramedChunk::Control(c) = item {
+                controls.push(c);
+            }
+        }
+        assert_eq!(
+            controls,
+            vec![RexControlMessage::ChildExited { exit_code: 0 }]
+        );
     }
 
     #[test]

@@ -58,6 +58,14 @@ pub struct ScoredMatch {
     pub subtitle_indices: Vec<u32>,
 }
 
+impl ScoredMatch {
+    /// Safely resolves this match's item against `items` without unchecked indexing.
+    #[must_use]
+    pub fn resolve<'a>(&self, items: &'a [PaletteItem]) -> Option<&'a PaletteItem> {
+        items.get(self.index)
+    }
+}
+
 /// Reusable fuzzy filter engine keeping `nucleo_matcher::Matcher`'s internal slab allocated across keystrokes.
 pub struct PaletteMatcher {
     matcher: Matcher,

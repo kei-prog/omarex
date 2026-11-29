@@ -14,8 +14,11 @@ use crate::{ColorScheme, Terminal, VtError, ffi};
 // ---------------------------------------------------------------------------
 
 /// Keyboard modifier bitmask matching `GhosttyMods` (`key/event.h`).
+///
+/// Inner bits are encapsulated so side-indicator bits (`*_SIDE`) can never be orphaned
+/// without their corresponding primary modifier bit.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Hash)]
-pub struct Modifiers(pub u16);
+pub struct Modifiers(u16);
 
 impl Modifiers {
     pub const NONE: Self = Self(0);
@@ -30,6 +33,42 @@ impl Modifiers {
     pub const ALT_RIGHT: Self = Self(ffi::GHOSTTY_MODS_ALT | ffi::GHOSTTY_MODS_ALT_SIDE);
     pub const SUPER_RIGHT: Self = Self(ffi::GHOSTTY_MODS_SUPER | ffi::GHOSTTY_MODS_SUPER_SIDE);
 
+    const ALL_VALID_MASK: u16 = ffi::GHOSTTY_MODS_SHIFT
+        | ffi::GHOSTTY_MODS_CTRL
+        | ffi::GHOSTTY_MODS_ALT
+        | ffi::GHOSTTY_MODS_SUPER
+        | ffi::GHOSTTY_MODS_CAPS_LOCK
+        | ffi::GHOSTTY_MODS_NUM_LOCK
+        | ffi::GHOSTTY_MODS_SHIFT_SIDE
+        | ffi::GHOSTTY_MODS_CTRL_SIDE
+        | ffi::GHOSTTY_MODS_ALT_SIDE
+        | ffi::GHOSTTY_MODS_SUPER_SIDE;
+
+    /// Constructs sanitized [`Modifiers`], stripping unknown bits and any orphaned side bit
+    /// whose primary modifier bit is unset.
+    #[inline]
+    pub const fn from_bits(raw: u16) -> Self {
+        let mut bits = raw & Self::ALL_VALID_MASK;
+        if (bits & ffi::GHOSTTY_MODS_SHIFT) == 0 {
+            bits &= !ffi::GHOSTTY_MODS_SHIFT_SIDE;
+        }
+        if (bits & ffi::GHOSTTY_MODS_CTRL) == 0 {
+            bits &= !ffi::GHOSTTY_MODS_CTRL_SIDE;
+        }
+        if (bits & ffi::GHOSTTY_MODS_ALT) == 0 {
+            bits &= !ffi::GHOSTTY_MODS_ALT_SIDE;
+        }
+        if (bits & ffi::GHOSTTY_MODS_SUPER) == 0 {
+            bits &= !ffi::GHOSTTY_MODS_SUPER_SIDE;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -37,12 +76,27 @@ impl Modifiers {
 
     #[inline]
     pub const fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self::from_bits(self.0 | other.0)
     }
 
+    /// Clears all modifier bits present in `other`, also clearing any associated `*_SIDE` bit
+    /// when its base modifier bit is removed (e.g. `SHIFT_RIGHT.without(SHIFT) == NONE`).
     #[inline]
     pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
+        let mut mask = other.0;
+        if (mask & ffi::GHOSTTY_MODS_SHIFT) != 0 {
+            mask |= ffi::GHOSTTY_MODS_SHIFT_SIDE;
+        }
+        if (mask & ffi::GHOSTTY_MODS_CTRL) != 0 {
+            mask |= ffi::GHOSTTY_MODS_CTRL_SIDE;
+        }
+        if (mask & ffi::GHOSTTY_MODS_ALT) != 0 {
+            mask |= ffi::GHOSTTY_MODS_ALT_SIDE;
+        }
+        if (mask & ffi::GHOSTTY_MODS_SUPER) != 0 {
+            mask |= ffi::GHOSTTY_MODS_SUPER_SIDE;
+        }
+        Self::from_bits(self.0 & !mask)
     }
 
     #[inline]
@@ -55,14 +109,14 @@ impl std::ops::BitOr for Modifiers {
     type Output = Self;
     #[inline]
     fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
+        Self::from_bits(self.0 | rhs.0)
     }
 }
 
 impl std::ops::BitOrAssign for Modifiers {
     #[inline]
     fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
+        *self = Self::from_bits(self.0 | rhs.0);
     }
 }
 
@@ -337,6 +391,26 @@ pub struct KeyEventInput<'a> {
     pub composing: bool,
 }
 
+/// RAII guard ensuring `GhosttyKeyEvent`'s borrowed UTF-8 slice pointer is always cleared
+/// before returning or unwinding from [`KeyEncoder::encode`].
+struct KeyEventUtf8ClearGuard(ffi::GhosttyKeyEvent);
+
+impl Drop for KeyEventUtf8ClearGuard {
+    fn drop(&mut self) {
+        // SAFETY: Clears borrowed `utf8` pointer so `KeyEncoder::event` never retains a
+        // dangling reference even if `out.extend_from_slice` / `out.resize` panics.
+        unsafe {
+            let _ = ffi::ghostty_key_event_set_utf8(
+                self.0,
+                ffi::GhosttyString {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+            );
+        }
+    }
+}
+
 /// Safe RAII wrapper around `GhosttyKeyEncoder` + reusable `GhosttyKeyEvent`.
 pub struct KeyEncoder {
     encoder: ffi::GhosttyKeyEncoder,
@@ -470,20 +544,34 @@ impl KeyEncoder {
                 len: 0,
             },
         };
+        let sanitized_consumed = Modifiers::from_bits(input.consumed_mods.0 & input.mods.0);
+        let composing = input.composing && input.action != KeyAction::Release;
 
-        // SAFETY: `self.event` and `self.encoder` are valid handles; `utf8` slice lives across `encode`.
+        // RAII guard ensures `utf8` is ALWAYS cleared before return or panic unwind.
+        let _utf8_guard = KeyEventUtf8ClearGuard(self.event);
+
+        // SAFETY: `self.event` and `self.encoder` are valid handles; `utf8` slice lives across
+        // `encode` and `_utf8_guard` clears it before returning or unwinding.
         unsafe {
-            let _ =
-                ffi::ghostty_key_event_set_action(self.event, input.action as ffi::GhosttyKeyAction);
-            let _ = ffi::ghostty_key_event_set_key(self.event, input.key as ffi::GhosttyKey);
-            let _ = ffi::ghostty_key_event_set_mods(self.event, input.mods.0);
-            let _ = ffi::ghostty_key_event_set_consumed_mods(self.event, input.consumed_mods.0);
-            let _ = ffi::ghostty_key_event_set_composing(self.event, input.composing);
-            let _ = ffi::ghostty_key_event_set_unshifted_codepoint(
-                self.event,
-                input.unshifted_codepoint.map_or(0, |c| c as u32),
-            );
-            let _ = ffi::ghostty_key_event_set_utf8(self.event, utf8_str);
+            for rc in [
+                ffi::ghostty_key_event_set_action(
+                    self.event,
+                    input.action as ffi::GhosttyKeyAction,
+                ),
+                ffi::ghostty_key_event_set_key(self.event, input.key as ffi::GhosttyKey),
+                ffi::ghostty_key_event_set_mods(self.event, input.mods.0),
+                ffi::ghostty_key_event_set_consumed_mods(self.event, sanitized_consumed.0),
+                ffi::ghostty_key_event_set_composing(self.event, composing),
+                ffi::ghostty_key_event_set_unshifted_codepoint(
+                    self.event,
+                    input.unshifted_codepoint.map_or(0, |c| c as u32),
+                ),
+                ffi::ghostty_key_event_set_utf8(self.event, utf8_str),
+            ] {
+                if rc != ffi::GHOSTTY_SUCCESS {
+                    return Err(VtError::Ffi(rc));
+                }
+            }
 
             let mut stack_buf = [0u8; 128];
             let mut written: usize = 0;
@@ -494,8 +582,7 @@ impl KeyEncoder {
                 stack_buf.len(),
                 &raw mut written,
             );
-            // Clear borrowed utf8 pointer before returning so event never holds a dangling ref.
-            let res = match rc {
+            match rc {
                 ffi::GHOSTTY_SUCCESS => {
                     out.extend_from_slice(&stack_buf[..written]);
                     Ok(())
@@ -520,15 +607,7 @@ impl KeyEncoder {
                     }
                 }
                 other => Err(VtError::Ffi(other)),
-            };
-            let _ = ffi::ghostty_key_event_set_utf8(
-                self.event,
-                ffi::GhosttyString {
-                    ptr: ptr::null(),
-                    len: 0,
-                },
-            );
-            res
+            }
         }
     }
 }
@@ -599,6 +678,69 @@ pub enum MouseButton {
     Eleven = ffi::GHOSTTY_MOUSE_BUTTON_ELEVEN,
 }
 
+impl MouseButton {
+    /// Returns `true` for scroll-wheel pseudo-buttons (`WheelUp`/`Down`/`Left`/`Right`).
+    #[inline]
+    pub const fn is_wheel(self) -> bool {
+        matches!(
+            self,
+            Self::WheelUp | Self::WheelDown | Self::WheelLeft | Self::WheelRight
+        )
+    }
+}
+
+/// Scroll-wheel direction for [`MouseEventKind::Wheel`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum WheelDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl WheelDir {
+    #[inline]
+    pub const fn to_button(self) -> MouseButton {
+        match self {
+            Self::Up => MouseButton::WheelUp,
+            Self::Down => MouseButton::WheelDown,
+            Self::Left => MouseButton::WheelLeft,
+            Self::Right => MouseButton::WheelRight,
+        }
+    }
+}
+
+/// Validated mouse event kind making illegal `(action, button)` combinations such as
+/// `Press + None` or `Release + WheelUp` unrepresentable at compile time.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Press(MouseButton),
+    Release(MouseButton),
+    Wheel(WheelDir),
+    Motion { held: Option<MouseButton> },
+}
+
+impl MouseEventKind {
+    /// Maps this validated kind into C `(MouseAction, Option<MouseButton>)`.
+    pub const fn to_action_and_button(self) -> (MouseAction, Option<MouseButton>) {
+        match self {
+            Self::Press(btn) => (MouseAction::Press, Some(btn)),
+            Self::Release(btn) => (MouseAction::Release, Some(btn)),
+            Self::Wheel(dir) => (MouseAction::Press, Some(dir.to_button())),
+            Self::Motion { held } => (MouseAction::Motion, held),
+        }
+    }
+}
+
+/// Validated pointer input event for [`MouseEncoder::encode_event`].
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    pub mods: Modifiers,
+    pub x: f32,
+    pub y: f32,
+}
+
 /// Surface/cell pixel geometry required by [`MouseEncoder`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct MouseGeometry {
@@ -622,6 +764,38 @@ pub struct MouseEventInput {
     pub y: f32,
 }
 
+impl MouseEventInput {
+    /// Converts a legacy [`MouseEventInput`] into a validated [`MouseEvent`], rejecting
+    /// invalid combinations like `Press` with `button: None` or `Release`/`Motion` with a
+    /// scroll-wheel button.
+    pub fn into_validated(self) -> Option<MouseEvent> {
+        let kind = match (self.action, self.button) {
+            (MouseAction::Press, Some(MouseButton::WheelUp)) => MouseEventKind::Wheel(WheelDir::Up),
+            (MouseAction::Press, Some(MouseButton::WheelDown)) => {
+                MouseEventKind::Wheel(WheelDir::Down)
+            }
+            (MouseAction::Press, Some(MouseButton::WheelLeft)) => {
+                MouseEventKind::Wheel(WheelDir::Left)
+            }
+            (MouseAction::Press, Some(MouseButton::WheelRight)) => {
+                MouseEventKind::Wheel(WheelDir::Right)
+            }
+            (MouseAction::Press, Some(btn)) => MouseEventKind::Press(btn),
+            (MouseAction::Press, None) => return None,
+            (MouseAction::Release, Some(btn)) if !btn.is_wheel() => MouseEventKind::Release(btn),
+            (MouseAction::Release, _) => return None,
+            (MouseAction::Motion, Some(btn)) if btn.is_wheel() => return None,
+            (MouseAction::Motion, held) => MouseEventKind::Motion { held },
+        };
+        Some(MouseEvent {
+            kind,
+            mods: self.mods,
+            x: self.x,
+            y: self.y,
+        })
+    }
+}
+
 /// Returns `true` if Shift-bypass should override app mouse reporting so the user can
 /// perform native text selection / context menus even inside mouse-tracking TUIs.
 #[inline]
@@ -629,10 +803,25 @@ pub const fn should_bypass_mouse_reporting(mods: Modifiers, mode: MouseTrackingM
     !matches!(mode, MouseTrackingMode::None) && mods.contains(Modifiers::SHIFT)
 }
 
+/// Explicit configuration state of [`MouseEncoder`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MouseEncoderState {
+    /// No tracking mode or geometry has been configured yet.
+    Unconfigured,
+    /// Tracking mode, format, and optional viewport geometry are synchronized with the C encoder.
+    Configured {
+        mode: MouseTrackingMode,
+        format: MouseFormat,
+        geom: Option<MouseGeometry>,
+        any_button_pressed: bool,
+    },
+}
+
 /// Safe RAII wrapper around `GhosttyMouseEncoder` + reusable `GhosttyMouseEvent`.
 pub struct MouseEncoder {
     encoder: ffi::GhosttyMouseEncoder,
     event: ffi::GhosttyMouseEvent,
+    state: MouseEncoderState,
 }
 
 // SAFETY: `MouseEncoder` exclusively owns both opaque C handles.
@@ -656,16 +845,77 @@ impl MouseEncoder {
             return Err(VtError::Ffi(rc));
         }
 
-        Ok(Self { encoder, event })
+        Ok(Self {
+            encoder,
+            event,
+            state: MouseEncoderState::Unconfigured,
+        })
     }
 
-    /// Syncs mouse tracking mode and output format from `terminal`.
-    pub fn sync_from_terminal(&mut self, terminal: &Terminal) {
-        let guard = terminal.inner.lock();
-        // SAFETY: Both handles are valid while `terminal` is locked.
-        unsafe {
-            let _ = ffi::ghostty_mouse_encoder_set_from_terminal(self.encoder, guard.raw);
+    /// Returns the explicit configuration state tracked by this encoder.
+    pub const fn state(&self) -> MouseEncoderState {
+        self.state
+    }
+
+    /// Returns the currently configured [`MouseTrackingMode`] (`None` when unconfigured).
+    pub const fn tracking_mode(&self) -> MouseTrackingMode {
+        match self.state {
+            MouseEncoderState::Unconfigured => MouseTrackingMode::None,
+            MouseEncoderState::Configured { mode, .. } => mode,
         }
+    }
+
+    fn clear_any_button_pressed_if_disabled(
+        &mut self,
+        mode: MouseTrackingMode,
+        prev_pressed: bool,
+    ) -> bool {
+        if matches!(mode, MouseTrackingMode::None) {
+            if prev_pressed {
+                let pressed = false;
+                // SAFETY: `pressed` is a `bool` matching `OPT_ANY_BUTTON_PRESSED`.
+                unsafe {
+                    let _ = ffi::ghostty_mouse_encoder_set(
+                        self.encoder,
+                        ffi::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                        (&raw const pressed).cast::<c_void>(),
+                    );
+                }
+            }
+            false
+        } else {
+            prev_pressed
+        }
+    }
+
+    /// Syncs mouse tracking mode and output format atomically from `terminal`.
+    pub fn sync_from_terminal(&mut self, terminal: &Terminal) {
+        let (mode, format) = {
+            let guard = terminal.inner.lock();
+            // SAFETY: Both handles are valid while `terminal` is locked.
+            unsafe {
+                let _ = ffi::ghostty_mouse_encoder_set_from_terminal(self.encoder, guard.raw);
+            }
+            let mode = crate::query_mouse_tracking_mode_locked(guard.raw)
+                .unwrap_or(MouseTrackingMode::None);
+            let format = crate::query_mouse_format_locked(guard.raw).unwrap_or(MouseFormat::X10);
+            (mode, format)
+        };
+        let (geom, prev_pressed) = match self.state {
+            MouseEncoderState::Unconfigured => (None, false),
+            MouseEncoderState::Configured {
+                geom,
+                any_button_pressed,
+                ..
+            } => (geom, any_button_pressed),
+        };
+        let any_button_pressed = self.clear_any_button_pressed_if_disabled(mode, prev_pressed);
+        self.state = MouseEncoderState::Configured {
+            mode,
+            format,
+            geom,
+            any_button_pressed,
+        };
     }
 
     pub fn set_tracking_mode(&mut self, mode: MouseTrackingMode) {
@@ -678,6 +928,22 @@ impl MouseEncoder {
                 (&raw const raw).cast::<c_void>(),
             );
         }
+        let (format, geom, prev_pressed) = match self.state {
+            MouseEncoderState::Unconfigured => (MouseFormat::X10, None, false),
+            MouseEncoderState::Configured {
+                format,
+                geom,
+                any_button_pressed,
+                ..
+            } => (format, geom, any_button_pressed),
+        };
+        let any_button_pressed = self.clear_any_button_pressed_if_disabled(mode, prev_pressed);
+        self.state = MouseEncoderState::Configured {
+            mode,
+            format,
+            geom,
+            any_button_pressed,
+        };
     }
 
     pub fn set_format(&mut self, format: MouseFormat) {
@@ -690,6 +956,21 @@ impl MouseEncoder {
                 (&raw const raw).cast::<c_void>(),
             );
         }
+        let (mode, geom, any_button_pressed) = match self.state {
+            MouseEncoderState::Unconfigured => (MouseTrackingMode::None, None, false),
+            MouseEncoderState::Configured {
+                mode,
+                geom,
+                any_button_pressed,
+                ..
+            } => (mode, geom, any_button_pressed),
+        };
+        self.state = MouseEncoderState::Configured {
+            mode,
+            format,
+            geom,
+            any_button_pressed,
+        };
     }
 
     pub fn set_geometry(&mut self, geom: MouseGeometry) {
@@ -712,6 +993,21 @@ impl MouseEncoder {
                 (&raw const raw).cast::<c_void>(),
             );
         }
+        let (mode, format, any_button_pressed) = match self.state {
+            MouseEncoderState::Unconfigured => (MouseTrackingMode::None, MouseFormat::X10, false),
+            MouseEncoderState::Configured {
+                mode,
+                format,
+                any_button_pressed,
+                ..
+            } => (mode, format, any_button_pressed),
+        };
+        self.state = MouseEncoderState::Configured {
+            mode,
+            format,
+            geom: Some(geom),
+            any_button_pressed,
+        };
     }
 
     pub fn set_any_button_pressed(&mut self, pressed: bool) {
@@ -722,6 +1018,12 @@ impl MouseEncoder {
                 ffi::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
                 (&raw const pressed).cast::<c_void>(),
             );
+        }
+        if let MouseEncoderState::Configured {
+            any_button_pressed, ..
+        } = &mut self.state
+        {
+            *any_button_pressed = pressed;
         }
     }
 
@@ -741,35 +1043,90 @@ impl MouseEncoder {
         unsafe {
             let _ = ffi::ghostty_mouse_encoder_reset(self.encoder);
         }
+        if let MouseEncoderState::Configured {
+            any_button_pressed, ..
+        } = &mut self.state
+        {
+            *any_button_pressed = false;
+        }
+    }
+
+    /// Encodes a validated [`MouseEvent`] using the encoder's own configured tracking mode and
+    /// Shift-bypass state.
+    ///
+    /// Returns `Ok(false)` when unconfigured, missing geometry, tracking is `None`, or Shift-bypass
+    /// is active (clearing `any_button_pressed` cleanly so motion tracking never wedges).
+    pub fn encode_event(&mut self, event: &MouseEvent, out: &mut Vec<u8>) -> Result<bool, VtError> {
+        let MouseEncoderState::Configured {
+            mode,
+            geom: Some(_),
+            ..
+        } = self.state
+        else {
+            return Ok(false);
+        };
+        if matches!(mode, MouseTrackingMode::None) {
+            return Ok(false);
+        }
+        if should_bypass_mouse_reporting(event.mods, mode) {
+            // Reset button tracking on bypass so a bypassed press/release never wedges C state.
+            self.set_any_button_pressed(false);
+            return Ok(false);
+        }
+
+        match event.kind {
+            MouseEventKind::Press(_) => self.set_any_button_pressed(true),
+            MouseEventKind::Release(_) => self.set_any_button_pressed(false),
+            MouseEventKind::Wheel(_) | MouseEventKind::Motion { .. } => {}
+        }
+
+        let (action, button) = event.kind.to_action_and_button();
+        let before = out.len();
+        self.encode_raw(action, button, event.mods, event.x, event.y, out)?;
+        Ok(out.len() > before)
     }
 
     /// Encodes `input` into terminal mouse escape bytes, appending them to `out`.
     pub fn encode(&mut self, input: &MouseEventInput, out: &mut Vec<u8>) -> Result<(), VtError> {
+        self.encode_raw(
+            input.action,
+            input.button,
+            input.mods,
+            input.x,
+            input.y,
+            out,
+        )
+    }
+
+    fn encode_raw(
+        &mut self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: Modifiers,
+        x: f32,
+        y: f32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VtError> {
         // SAFETY: `self.event` and `self.encoder` are valid exclusive handles.
         unsafe {
-            let _ = ffi::ghostty_mouse_event_set_action(
-                self.event,
-                input.action as ffi::GhosttyMouseAction,
-            );
-            match input.button {
+            let rc_action =
+                ffi::ghostty_mouse_event_set_action(self.event, action as ffi::GhosttyMouseAction);
+            let rc_button = match button {
                 Some(btn) => {
-                    let _ = ffi::ghostty_mouse_event_set_button(
-                        self.event,
-                        btn as ffi::GhosttyMouseButton,
-                    );
+                    ffi::ghostty_mouse_event_set_button(self.event, btn as ffi::GhosttyMouseButton)
                 }
-                None => {
-                    let _ = ffi::ghostty_mouse_event_clear_button(self.event);
+                None => ffi::ghostty_mouse_event_clear_button(self.event),
+            };
+            let rc_mods = ffi::ghostty_mouse_event_set_mods(self.event, mods.0);
+            let rc_pos = ffi::ghostty_mouse_event_set_position(
+                self.event,
+                ffi::GhosttyMousePosition { x, y },
+            );
+            for rc in [rc_action, rc_button, rc_mods, rc_pos] {
+                if rc != ffi::GHOSTTY_SUCCESS {
+                    return Err(VtError::Ffi(rc));
                 }
             }
-            let _ = ffi::ghostty_mouse_event_set_mods(self.event, input.mods.0);
-            let _ = ffi::ghostty_mouse_event_set_position(
-                self.event,
-                ffi::GhosttyMousePosition {
-                    x: input.x,
-                    y: input.y,
-                },
-            );
 
             let mut stack_buf = [0u8; 64];
             let mut written: usize = 0;
@@ -807,21 +1164,6 @@ impl MouseEncoder {
                 other => Err(VtError::Ffi(other)),
             }
         }
-    }
-
-    /// Convenience wrapper that returns `Ok(false)` without encoding if Shift-bypass is active.
-    pub fn encode_with_shift_bypass(
-        &mut self,
-        input: &MouseEventInput,
-        mode: MouseTrackingMode,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, VtError> {
-        if should_bypass_mouse_reporting(input.mods, mode) {
-            return Ok(false);
-        }
-        let before = out.len();
-        self.encode(input, out)?;
-        Ok(out.len() > before)
     }
 }
 
@@ -905,7 +1247,8 @@ pub fn encode_focus(gained: bool) -> Result<Vec<u8>, VtError> {
     let mut buf = [0u8; 8];
     let mut written: usize = 0;
     // SAFETY: 8-byte buffer always fits `CSI I` / `CSI O` (3 bytes).
-    let rc = unsafe { ffi::ghostty_focus_encode(ev, buf.as_mut_ptr(), buf.len(), &raw mut written) };
+    let rc =
+        unsafe { ffi::ghostty_focus_encode(ev, buf.as_mut_ptr(), buf.len(), &raw mut written) };
     if rc != ffi::GHOSTTY_SUCCESS {
         return Err(VtError::Ffi(rc));
     }

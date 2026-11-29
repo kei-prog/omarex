@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use gpu_renderer::{GpuConfig, GpuShared, PresentModePreference, SurfaceRenderer};
+use gpu_renderer::{
+    GpuConfig, GpuShared, PresentModePreference, SurfacePresentOutcome, SurfaceRenderer,
+};
 use rex_proto::RexEndpoint;
 use tokio::sync::mpsc;
 use tr3x_bridge::Modifiers;
@@ -140,17 +142,12 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
         event_rx,
         proxy,
         controller,
-        gpu_shared: None,
-        windows: HashMap::new(),
-        primary_window_id: None,
-        focused_window_id: None,
+        lifecycle: AppLifecycle::Starting,
         app_id,
         pinned_title,
         initial_title,
         modifiers: ModifiersState::empty(),
         started_at: Instant::now(),
-        fatal_error: None,
-        shutting_down: false,
     };
 
     event_loop
@@ -159,10 +156,219 @@ pub fn run_gui(opts: GuiLaunchOptions) -> Result<()> {
 
     app.shutdown_gracefully();
 
-    if let Some(err) = app.fatal_error.take() {
+    if let Some(err) = app.lifecycle.take_fatal_error() {
         return Err(err);
     }
     Ok(())
+}
+
+/// Decision returned by [`AppLifecycle::handle_close_request`].
+#[derive(Debug)]
+pub(crate) enum CloseDecision<W> {
+    /// Ignored because the app is already shutting down / fatal, or `window_id` is no longer open.
+    Ignored,
+    /// Secondary window was removed while at least one window remains open.
+    ClosedSecondary(W),
+    /// The final remaining window requested close; caller must run graceful shutdown & exit.
+    ShutdownApp,
+}
+
+/// Explicit multi-OS-window lifecycle state machine matching `formal/app/MultiWindowApp.tla`.
+///
+/// Structural invariants maintained on every transition:
+/// - `Starting`: no GPU shared state and no open windows yet.
+/// - `Running`: `windows` is non-empty, `primary` is always in `windows`, and `focused` is either
+///   `None` or `Some(id)` with `id` in `windows`.
+/// - `ShuttingDown` / `Fatal`: terminal phases; all subsequent events and spawn requests are ignored.
+pub(crate) enum AppLifecycle<Id: Copy + Eq + std::hash::Hash, W, R = ()> {
+    Starting,
+    Running {
+        shared: R,
+        windows: HashMap<Id, W>,
+        primary: Id,
+        focused: Option<Id>,
+    },
+    ShuttingDown,
+    Fatal(anyhow::Error),
+}
+
+impl<Id: Copy + Eq + std::hash::Hash, W, R> AppLifecycle<Id, W, R> {
+    pub(crate) fn is_starting(&self) -> bool {
+        matches!(self, Self::Starting)
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::ShuttingDown | Self::Fatal(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        matches!(self, Self::ShuttingDown | Self::Fatal(_))
+    }
+
+    pub(crate) fn shared(&self) -> Option<&R> {
+        match self {
+            Self::Running { shared, .. } => Some(shared),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn windows(&self) -> Option<&HashMap<Id, W>> {
+        match self {
+            Self::Running { windows, .. } => Some(windows),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn windows_mut(&mut self) -> Option<&mut HashMap<Id, W>> {
+        match self {
+            Self::Running { windows, .. } => Some(windows),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn primary_window_id(&self) -> Option<Id> {
+        match self {
+            Self::Running { primary, .. } => Some(*primary),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused_window_id(&self) -> Option<Id> {
+        match self {
+            Self::Running { focused, .. } => *focused,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn target_window_id(&self) -> Option<Id> {
+        match self {
+            Self::Running {
+                primary, focused, ..
+            } => Some(focused.unwrap_or(*primary)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn window_ids(&self) -> Vec<Id> {
+        match self {
+            Self::Running { windows, .. } => windows.keys().copied().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn insert_initial_window(&mut self, shared: R, id: Id, win: W) -> bool {
+        if !matches!(self, Self::Starting) {
+            return false;
+        }
+        let mut windows = HashMap::new();
+        windows.insert(id, win);
+        *self = Self::Running {
+            shared,
+            windows,
+            primary: id,
+            focused: Some(id),
+        };
+        true
+    }
+
+    pub(crate) fn insert_secondary_window(&mut self, id: Id, win: W) -> bool {
+        let Self::Running {
+            windows, focused, ..
+        } = self
+        else {
+            return false;
+        };
+        windows.insert(id, win);
+        *focused = Some(id);
+        true
+    }
+
+    /// Updates focus tracking, ignoring events for closed windows or after shutdown.
+    ///
+    /// Returns `true` iff the event targeted a currently open window.
+    pub(crate) fn handle_focus(&mut self, id: Id, gained: bool) -> bool {
+        let Self::Running {
+            windows, focused, ..
+        } = self
+        else {
+            return false;
+        };
+        if !windows.contains_key(&id) {
+            return false;
+        }
+        if gained {
+            *focused = Some(id);
+        } else if *focused == Some(id) {
+            *focused = None;
+        }
+        true
+    }
+
+    /// Processes a close request for `id`, ignoring stale/duplicate close events for already-closed
+    /// windows so a stale event can never terminate a surviving window.
+    pub(crate) fn handle_close_request(&mut self, id: Id) -> CloseDecision<W> {
+        let Self::Running {
+            windows,
+            primary,
+            focused,
+            ..
+        } = self
+        else {
+            return CloseDecision::Ignored;
+        };
+        if !windows.contains_key(&id) {
+            return CloseDecision::Ignored;
+        }
+        if windows.len() > 1 {
+            let Some(closed) = windows.remove(&id) else {
+                return CloseDecision::Ignored;
+            };
+            if *primary == id
+                && let Some(&next_primary) = windows.keys().next()
+            {
+                *primary = next_primary;
+            }
+            if *focused == Some(id) {
+                *focused = Some(*primary);
+            }
+            CloseDecision::ClosedSecondary(closed)
+        } else {
+            CloseDecision::ShutdownApp
+        }
+    }
+
+    /// Transitions into `ShuttingDown` (preserving an existing `Fatal` error) and returns all open
+    /// windows + shared state for deterministic teardown.
+    pub(crate) fn begin_shutdown(&mut self) -> Option<(HashMap<Id, W>, R)> {
+        if self.is_terminal() {
+            return None;
+        }
+        match std::mem::replace(self, Self::ShuttingDown) {
+            Self::Running {
+                shared, windows, ..
+            } => Some((windows, shared)),
+            Self::Starting | Self::ShuttingDown | Self::Fatal(_) => None,
+        }
+    }
+
+    pub(crate) fn fail_fatal(&mut self, err: anyhow::Error) {
+        if !matches!(self, Self::Fatal(_)) {
+            *self = Self::Fatal(err);
+        }
+    }
+
+    pub(crate) fn take_fatal_error(&mut self) -> Option<anyhow::Error> {
+        match std::mem::replace(self, Self::ShuttingDown) {
+            Self::Fatal(err) => Some(err),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 /// Per-OS-window state.
@@ -190,49 +396,36 @@ struct OmarexApp {
     event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     proxy: EventLoopProxy<AppWakeEvent>,
     controller: OmarexController,
-    gpu_shared: Option<Arc<GpuShared>>,
-    windows: HashMap<WindowId, WindowState>,
-    primary_window_id: Option<WindowId>,
-    focused_window_id: Option<WindowId>,
+    lifecycle: AppLifecycle<WindowId, WindowState, Arc<GpuShared>>,
     app_id: String,
     pinned_title: Option<String>,
     initial_title: String,
     modifiers: ModifiersState,
     started_at: Instant,
-    fatal_error: Option<anyhow::Error>,
-    shutting_down: bool,
 }
 
 impl OmarexApp {
     fn sync_pinned_sessions(&mut self) {
         let pinned: HashSet<SessionKey> = self
-            .windows
-            .values()
+            .lifecycle
+            .windows()
+            .into_iter()
+            .flat_map(|windows| windows.values())
             .filter_map(|w| w.context.active_session().cloned())
             .collect();
         self.controller.set_pinned_sessions(pinned);
     }
 
-    fn target_window_id(&self) -> Option<WindowId> {
-        self.focused_window_id
-            .filter(|id| self.windows.contains_key(id))
-            .or_else(|| {
-                self.primary_window_id
-                    .filter(|id| self.windows.contains_key(id))
-            })
-            .or_else(|| self.windows.keys().next().copied())
-    }
-
     fn drain_runtime_events(&mut self, now: Instant) -> bool {
+        if self.lifecycle.is_terminal() {
+            return false;
+        }
         self.sync_pinned_sessions();
-        let target_wid = self.target_window_id();
+        let target_wid = self.lifecycle.target_window_id();
         let mut drained = false;
         while let Ok(ev) = self.event_rx.try_recv() {
-            if self.windows.is_empty() {
-                self.controller.process_runtime_event(ev, now);
-            } else {
-                let pairs: Vec<(WindowId, &mut WindowContext)> = self
-                    .windows
+            if let Some(windows) = self.lifecycle.windows_mut() {
+                let pairs: Vec<(WindowId, &mut WindowContext)> = windows
                     .iter_mut()
                     .map(|(&wid, w)| (wid, &mut w.context))
                     .collect();
@@ -242,6 +435,8 @@ impl OmarexApp {
                     pairs.into_iter().map(|(_, ctx)| ctx).collect();
                 self.controller
                     .process_runtime_event_multi(ev, &mut contexts, preferred_idx, now);
+            } else {
+                self.controller.process_runtime_event(ev, now);
             }
             drained = true;
         }
@@ -249,22 +444,43 @@ impl OmarexApp {
         drained
     }
 
+    fn finish_secondary_window_close(&mut self, closed: WindowState) {
+        let remaining_visible: HashSet<BlockKey> = self
+            .lifecycle
+            .windows()
+            .into_iter()
+            .flat_map(|windows| windows.values())
+            .flat_map(|w| w.context.visible_pane_keys().iter().cloned())
+            .collect();
+        self.controller
+            .on_secondary_window_closed(&closed.context, &remaining_visible);
+        drop(closed);
+        self.sync_pinned_sessions();
+    }
+
     fn process_window_close_requests(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.lifecycle.is_terminal() {
+            return true;
+        }
         let closing_wids: Vec<WindowId> = self
-            .windows
-            .iter()
+            .lifecycle
+            .windows()
+            .into_iter()
+            .flat_map(|windows| windows.iter())
             .filter_map(|(&wid, win)| win.context.is_close_requested().then_some(wid))
             .collect();
         for wid in closing_wids {
-            if self.windows.len() > 1 {
-                if let Some(win) = self.windows.get_mut(&wid) {
-                    let _ = win.context.take_close_requested();
+            match self.lifecycle.handle_close_request(wid) {
+                CloseDecision::Ignored => {}
+                CloseDecision::ClosedSecondary(mut closed) => {
+                    let _ = closed.context.take_close_requested();
+                    self.finish_secondary_window_close(closed);
                 }
-                self.close_secondary_window(wid);
-            } else {
-                self.shutdown_gracefully();
-                event_loop.exit();
-                return true;
+                CloseDecision::ShutdownApp => {
+                    self.shutdown_gracefully();
+                    event_loop.exit();
+                    return true;
+                }
             }
         }
         if self.controller.should_exit() {
@@ -276,7 +492,11 @@ impl OmarexApp {
     }
 
     fn flush_pending_drops_for(&mut self, window_id: WindowId) {
-        let Some(win) = self.windows.get_mut(&window_id) else {
+        let Some(win) = self
+            .lifecycle
+            .windows_mut()
+            .and_then(|windows| windows.get_mut(&window_id))
+        else {
             return;
         };
         if !win.pending_drops.is_empty() {
@@ -290,7 +510,11 @@ impl OmarexApp {
     }
 
     fn sync_cursor_and_title_for(&mut self, window_id: WindowId) {
-        let Some(win) = self.windows.get_mut(&window_id) else {
+        let Some(win) = self
+            .lifecycle
+            .windows_mut()
+            .and_then(|windows| windows.get_mut(&window_id))
+        else {
             return;
         };
         let pinned_title = self.pinned_title.clone();
@@ -321,8 +545,15 @@ impl OmarexApp {
     }
 
     fn spawn_pending_windows(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle.is_terminal() {
+            let _ = self.controller.take_pending_new_windows();
+            return;
+        }
         let pending = self.controller.take_pending_new_windows();
         for req in pending {
+            if self.lifecycle.is_terminal() {
+                break;
+            }
             let (session, focused_block) = match req {
                 PendingNewWindow::Session {
                     session,
@@ -340,6 +571,9 @@ impl OmarexApp {
         initial_session: Option<SessionKey>,
         focused_block: Option<String>,
     ) -> Option<WindowId> {
+        if self.lifecycle.is_terminal() {
+            return None;
+        }
         let transparent = self.controller.has_translucent_material();
         let initial_title = if let Some(pinned) = &self.pinned_title {
             pinned.clone()
@@ -370,8 +604,9 @@ impl OmarexApp {
         let window = match event_loop.create_window(attrs) {
             Ok(win) => Arc::new(win),
             Err(err) => {
-                if self.windows.is_empty() {
-                    self.fatal_error = Some(anyhow::anyhow!("failed to create window: {err}"));
+                if self.lifecycle.is_starting() {
+                    self.lifecycle
+                        .fail_fatal(anyhow::anyhow!("failed to create window: {err}"));
                     event_loop.exit();
                 } else {
                     tracing::error!(error = %err, "failed to create secondary OS window");
@@ -393,7 +628,7 @@ impl OmarexApp {
             ..Default::default()
         };
 
-        let surface = if let Some(shared) = &self.gpu_shared {
+        let (new_shared, surface) = if let Some(shared) = self.lifecycle.shared() {
             match shared.create_surface_renderer(
                 Arc::clone(&window),
                 width,
@@ -401,7 +636,7 @@ impl OmarexApp {
                 scale,
                 &gpu_cfg,
             ) {
-                Ok(sr) => sr,
+                Ok(sr) => (None, sr),
                 Err(err) => {
                     tracing::error!(error = %err, "failed to create secondary SurfaceRenderer");
                     return None;
@@ -417,16 +652,13 @@ impl OmarexApp {
             ) {
                 Ok(res) => res,
                 Err(err) => {
-                    self.fatal_error =
-                        Some(anyhow::anyhow!("failed to initialize GPU renderer: {err}"));
+                    self.lifecycle
+                        .fail_fatal(anyhow::anyhow!("failed to initialize GPU renderer: {err}"));
                     event_loop.exit();
                     return None;
                 }
             };
-            let icon_count = {
-                let mut atlas = shared.atlas();
-                register_all_ui_icons(&mut atlas)
-            };
+            let icon_count = shared.with_atlas(register_all_ui_icons);
             tracing::info!(
                 adapter = %shared.adapter_summary().name,
                 backend = ?shared.adapter_summary().backend,
@@ -437,8 +669,7 @@ impl OmarexApp {
                 icons = icon_count,
                 "omarex shared GPU & initial window surface ready"
             );
-            self.gpu_shared = Some(shared);
-            sr
+            (Some(shared), sr)
         };
 
         let context = self.controller.create_window_context(
@@ -461,96 +692,93 @@ impl OmarexApp {
             })
         };
 
-        self.windows.insert(
-            window_id,
-            WindowState {
-                #[cfg(target_os = "linux")]
-                wayland_dnd,
-                surface,
-                context,
-                window: Arc::clone(&window),
-                last_cursor: CursorHint::Default,
-                last_window_title: initial_title,
-                pending_drops: Vec::new(),
-                pointer_logical: (0.0, 0.0),
-            },
-        );
-        if self.primary_window_id.is_none() {
-            self.primary_window_id = Some(window_id);
+        let win_state = WindowState {
+            #[cfg(target_os = "linux")]
+            wayland_dnd,
+            surface,
+            context,
+            window: Arc::clone(&window),
+            last_cursor: CursorHint::Default,
+            last_window_title: initial_title,
+            pending_drops: Vec::new(),
+            pointer_logical: (0.0, 0.0),
+        };
+
+        let inserted = if let Some(shared) = new_shared {
+            self.lifecycle
+                .insert_initial_window(shared, window_id, win_state)
+        } else {
+            self.lifecycle.insert_secondary_window(window_id, win_state)
+        };
+        if !inserted {
+            return None;
         }
-        self.focused_window_id = Some(window_id);
         self.sync_pinned_sessions();
         window.request_redraw();
         Some(window_id)
     }
 
-    fn close_secondary_window(&mut self, window_id: WindowId) {
-        let Some(closed) = self.windows.remove(&window_id) else {
-            return;
-        };
-        let remaining_visible: HashSet<BlockKey> = self
-            .windows
-            .values()
-            .flat_map(|w| w.context.visible_pane_keys().iter().cloned())
-            .collect();
-        self.controller
-            .on_secondary_window_closed(&closed.context, &remaining_visible);
-        drop(closed);
-        if self.primary_window_id == Some(window_id) {
-            self.primary_window_id = self.windows.keys().next().copied();
-        }
-        if self.focused_window_id == Some(window_id) {
-            self.focused_window_id = self.primary_window_id;
-        }
-        self.sync_pinned_sessions();
-    }
-
     fn shutdown_gracefully(&mut self) {
-        if self.shutting_down {
+        let was_terminal = self.lifecycle.is_terminal();
+        let drained = self.lifecycle.begin_shutdown();
+        if was_terminal {
             return;
         }
-        self.shutting_down = true;
+        let mut closing_windows = drained
+            .map(|(windows, _shared)| windows)
+            .unwrap_or_default();
+
         #[cfg(target_os = "linux")]
-        for win in self.windows.values_mut() {
+        for win in closing_windows.values_mut() {
             // Stop foreign-display Wayland DnD threads before `winit` windows/surfaces drop.
             win.wayland_dnd = None;
         }
-        let ephemeral_sessions: HashSet<SessionKey> = self
-            .windows
+
+        let ephemeral_sessions: HashSet<SessionKey> = closing_windows
             .values()
             .filter_map(|w| w.context.ephemeral_session().cloned())
             .chain(self.controller.ephemeral_session().cloned())
             .collect();
-        if !ephemeral_sessions.is_empty() {
-            for sk in ephemeral_sessions {
-                let _ = self.host_manager.send(HostCommand::DestroySession {
-                    host_id: sk.host_id,
-                    session_id: sk.session_id,
-                });
-            }
-            self.tokio_rt.block_on(async {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            });
-        } else if !self.controller.read_only {
-            let active_sessions: HashSet<SessionKey> = self
-                .windows
+        let non_ephemeral_active_sessions: HashSet<SessionKey> = if self.controller.read_only {
+            HashSet::new()
+        } else {
+            closing_windows
                 .values()
                 .filter_map(|w| w.context.active_session().cloned())
-                .collect();
-            for sk in active_sessions {
-                let _ = self.host_manager.send(HostCommand::DisownBlock {
-                    host_id: sk.host_id,
-                    session_id: sk.session_id,
-                    block_ids: None,
-                });
-            }
-            self.tokio_rt.block_on(async {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                .filter(|sk| !ephemeral_sessions.contains(sk))
+                .collect()
+        };
+
+        for sk in &ephemeral_sessions {
+            let _ = self.host_manager.send(HostCommand::DestroySession {
+                host_id: sk.host_id.clone(),
+                session_id: sk.session_id.clone(),
             });
         }
+        for sk in &non_ephemeral_active_sessions {
+            let _ = self.host_manager.send(HostCommand::DisownBlock {
+                host_id: sk.host_id.clone(),
+                session_id: sk.session_id.clone(),
+                block_ids: None,
+            });
+        }
+
+        let flush_ms = if !ephemeral_sessions.is_empty() {
+            60
+        } else if !non_ephemeral_active_sessions.is_empty() {
+            25
+        } else {
+            0
+        };
+        if flush_ms > 0 {
+            self.tokio_rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(flush_ms)).await;
+            });
+        }
+
         // Drop all WindowStates (`wayland_dnd -> surface -> context -> window`) cleanly before
         // shutting down `HostManager` and `GpuShared`.
-        self.windows.clear();
+        closing_windows.clear();
         self.host_manager.shutdown();
         // Give WS close frames (status 1000) a short window to flush cleanly.
         self.tokio_rt.block_on(async {
@@ -559,7 +787,11 @@ impl OmarexApp {
     }
 
     fn sync_window_dimensions_for(&mut self, window_id: WindowId) {
-        let Some(win) = self.windows.get_mut(&window_id) else {
+        let Some(win) = self
+            .lifecycle
+            .windows_mut()
+            .and_then(|windows| windows.get_mut(&window_id))
+        else {
             return;
         };
         let phys = win.window.inner_size();
@@ -587,15 +819,22 @@ impl OmarexApp {
     }
 
     fn render_now_for(&mut self, window_id: WindowId) {
+        if self.lifecycle.is_terminal() {
+            return;
+        }
         let now = Instant::now();
         self.drain_runtime_events(now);
         self.flush_pending_drops_for(window_id);
         self.sync_window_dimensions_for(window_id);
 
-        let Some(shared) = self.gpu_shared.clone() else {
+        let Some(shared) = self.lifecycle.shared().cloned() else {
             return;
         };
-        let Some(win) = self.windows.get_mut(&window_id) else {
+        let Some(win) = self
+            .lifecycle
+            .windows_mut()
+            .and_then(|windows| windows.get_mut(&window_id))
+        else {
             return;
         };
 
@@ -612,11 +851,20 @@ impl OmarexApp {
         };
 
         win.window.pre_present_notify();
-        match win.surface.render_to_surface(&frame) {
-            Ok(Some(stats)) => {
+        match win.surface.present_frame(&frame) {
+            Ok(SurfacePresentOutcome::Presented(stats)) => {
                 self.controller.record_frame_stats(&stats);
             }
-            Ok(None) => {
+            Ok(SurfacePresentOutcome::PresentedAndReconfigured(stats)) => {
+                self.controller.record_frame_stats(&stats);
+                win.context.mark_needs_redraw();
+                win.window.request_redraw();
+            }
+            Ok(
+                SurfacePresentOutcome::Skipped
+                | SurfacePresentOutcome::ResizedRetry
+                | SurfacePresentOutcome::AtlasResetRetry(_),
+            ) => {
                 win.context.mark_needs_redraw();
                 win.window.request_redraw();
             }
@@ -631,12 +879,18 @@ impl OmarexApp {
 
 impl ApplicationHandler<AppWakeEvent> for OmarexApp {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if self.lifecycle.is_terminal() {
+            return;
+        }
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
             self.drain_runtime_events(now);
-            let wids: Vec<WindowId> = self.windows.keys().copied().collect();
-            for wid in wids {
-                if let Some(win) = self.windows.get_mut(&wid) {
+            for wid in self.lifecycle.window_ids() {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&wid))
+                {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
                             let _ = ctrl.tick(now);
@@ -647,7 +901,7 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.windows.is_empty() {
+        if !self.lifecycle.is_starting() {
             return;
         }
         let initial_session = self.controller.active_session_key().cloned();
@@ -655,6 +909,9 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppWakeEvent) {
+        if self.lifecycle.is_terminal() {
+            return;
+        }
         let now = Instant::now();
         match event {
             AppWakeEvent::RuntimeEventReady => {
@@ -662,9 +919,12 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
                 if self.process_window_close_requests(event_loop) {
                     return;
                 }
-                let wids: Vec<WindowId> = self.windows.keys().copied().collect();
-                for wid in wids {
-                    if let Some(win) = self.windows.get_mut(&wid) {
+                for wid in self.lifecycle.window_ids() {
+                    if let Some(win) = self
+                        .lifecycle
+                        .windows_mut()
+                        .and_then(|windows| windows.get_mut(&wid))
+                    {
                         self.controller
                             .with_window_context(&mut win.context, |ctrl| {
                                 let _ = ctrl.tick(now);
@@ -675,7 +935,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
             #[cfg(target_os = "linux")]
             AppWakeEvent::WaylandDnd { window_id, event } => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     match event {
                         WaylandDndEvent::Hover { x, y, .. } => {
                             win.pointer_logical = (x, y);
@@ -714,21 +978,29 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.lifecycle.is_terminal() {
+            return;
+        }
         let now = Instant::now();
         match event {
-            WindowEvent::CloseRequested => {
-                if self.windows.len() > 1 {
-                    self.close_secondary_window(window_id);
-                } else {
+            WindowEvent::CloseRequested => match self.lifecycle.handle_close_request(window_id) {
+                CloseDecision::Ignored => {}
+                CloseDecision::ClosedSecondary(closed) => {
+                    self.finish_secondary_window_close(closed);
+                }
+                CloseDecision::ShutdownApp => {
                     self.shutdown_gracefully();
                     event_loop.exit();
                 }
-            }
+            },
 
             WindowEvent::Resized(phys) => {
                 if phys.width > 0
                     && phys.height > 0
-                    && let Some(win) = self.windows.get_mut(&window_id)
+                    && let Some(win) = self
+                        .lifecycle
+                        .windows_mut()
+                        .and_then(|windows| windows.get_mut(&window_id))
                 {
                     let scale = (win.window.scale_factor() as f32).max(0.5);
                     win.surface.resize(phys.width, phys.height, scale);
@@ -743,7 +1015,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let scale = (scale_factor as f32).max(0.5);
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     let phys = win.window.inner_size();
                     let w = phys.width.max(1);
                     let h = phys.height.max(1);
@@ -758,10 +1034,14 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::Focused(gained) => {
-                if gained {
-                    self.focused_window_id = Some(window_id);
+                if !self.lifecycle.handle_focus(window_id, gained) {
+                    return;
                 }
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
                             ctrl.handle_window_focus(gained, now);
@@ -782,7 +1062,10 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
                     return;
                 }
                 if let Some(input) = translate_winit_key_event(&key_ev, self.modifiers)
-                    && let Some(win) = self.windows.get_mut(&window_id)
+                    && let Some(win) = self
+                        .lifecycle
+                        .windows_mut()
+                        .and_then(|windows| windows.get_mut(&window_id))
                 {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
@@ -794,7 +1077,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::Ime(ime) => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| match ime {
                             Ime::Enabled => {}
@@ -817,7 +1104,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     let scale = win.context.scale_factor().max(0.5);
                     let px = position.x as f32 / scale;
                     let py = position.y as f32 / scale;
@@ -831,7 +1122,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::CursorLeft { .. } => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
                             ctrl.handle_pointer_leave();
@@ -844,7 +1139,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
                     return;
                 };
                 let mods = winit_mods_to_bridge(self.modifiers);
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     let (px, py) = win.pointer_logical;
                     let time_ns = self.started_at.elapsed().as_nanos() as u64;
                     self.controller
@@ -862,7 +1161,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     let scale = win.context.scale_factor().max(0.5);
                     let (dx_px, dy_px) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x * 54.0, y * 54.0),
@@ -880,7 +1183,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::HoveredFile(_) => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     let (px, py) = win.pointer_logical;
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
@@ -890,7 +1197,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::HoveredFileCancelled => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
                             ctrl.handle_file_hover_cancelled();
@@ -899,7 +1210,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
             }
 
             WindowEvent::DroppedFile(path) => {
-                if let Some(win) = self.windows.get_mut(&window_id) {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
                     win.pending_drops.push(path);
                 }
             }
@@ -913,6 +1228,9 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle.is_terminal() {
+            return;
+        }
         let now = Instant::now();
         self.drain_runtime_events(now);
         if self.process_window_close_requests(event_loop) {
@@ -920,10 +1238,14 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
         }
         self.spawn_pending_windows(event_loop);
 
-        let wids: Vec<WindowId> = self.windows.keys().copied().collect();
+        let wids = self.lifecycle.window_ids();
         for wid in &wids {
             self.flush_pending_drops_for(*wid);
-            if let Some(win) = self.windows.get_mut(wid) {
+            if let Some(win) = self
+                .lifecycle
+                .windows_mut()
+                .and_then(|windows| windows.get_mut(wid))
+            {
                 self.controller
                     .with_window_context(&mut win.context, |ctrl| {
                         let _ = ctrl.tick(now);
@@ -939,7 +1261,11 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
         let mut any_redraw = false;
         let mut earliest_deadline: Option<Instant> = None;
         for wid in &wids {
-            if let Some(win) = self.windows.get_mut(wid) {
+            if let Some(win) = self
+                .lifecycle
+                .windows_mut()
+                .and_then(|windows| windows.get_mut(wid))
+            {
                 let (needs, due) = self
                     .controller
                     .with_window_context(&mut win.context, |ctrl| {

@@ -1,6 +1,8 @@
 //! Context menus (pane/tab/session right-click), file-path/image hover preview cards,
 //! and specialized `tr3x` `/pr` floating drawer chrome styling.
 
+use std::num::NonZeroU32;
+
 use omarchy_theme::{Theme, UiTokens};
 
 use crate::draw::{
@@ -454,6 +456,15 @@ impl ContextMenuState {
     }
 
     #[must_use]
+    pub fn hovered_index_clamped(&self) -> Option<usize> {
+        self.hovered_index.filter(|&i| i < self.items.len())
+    }
+
+    pub fn set_hovered_index(&mut self, index: Option<usize>) {
+        self.hovered_index = index.filter(|&i| i < self.items.len());
+    }
+
+    #[must_use]
     pub fn activate_index(&self, index: usize) -> Option<UiAction> {
         self.items.get(index).map(|item| item.action.clone())
     }
@@ -517,99 +528,116 @@ pub fn render_context_menu(
         }),
     );
 
-    draw_list.push_clip(card);
-    let mut row_y = card.y + PAD;
-    let row_r = cap_radius(6.0, theme.rounding);
+    draw_list.with_clip(card, |draw_list| {
+        let mut row_y = card.y + PAD;
+        let row_r = cap_radius(6.0, theme.rounding);
+        let menu_hover = menu.hovered_index_clamped();
 
-    for (idx, item) in menu.items.iter().enumerate() {
-        if item.separator_before {
-            draw_list.push_rect(
-                RectF::new(card.x + 10.0, row_y + 4.0, (card.w - 20.0).max(0.0), 1.0),
-                tokens.border_hairline,
-                None,
-                0.0,
-                0.0,
-                None,
-            );
-            row_y += SEP_H;
-        }
-        let row_rect = RectF::new(card.x + PAD, row_y, (card.w - PAD * 2.0).max(0.0), ROW_H);
-        let item_target = HitTarget::ContextMenuItem { index: idx };
-        let highlighted = menu.hovered_index == Some(idx) || interaction.is_hovered(&item_target);
-        let pressed = interaction.is_pressed(&item_target);
-        if highlighted || pressed {
-            let fill = if item.danger {
-                tokens
-                    .status_error
-                    .with_alpha_f32(if pressed { 0.24 } else { 0.14 })
-            } else if pressed {
-                tokens.surface_row_active
+        for (idx, item) in menu.items.iter().enumerate() {
+            if item.separator_before {
+                draw_list.push_rect(
+                    RectF::new(card.x + 10.0, row_y + 4.0, (card.w - 20.0).max(0.0), 1.0),
+                    tokens.border_hairline,
+                    None,
+                    0.0,
+                    0.0,
+                    None,
+                );
+                row_y += SEP_H;
+            }
+            let row_rect = RectF::new(card.x + PAD, row_y, (card.w - PAD * 2.0).max(0.0), ROW_H);
+            let item_target = HitTarget::ContextMenuItem { index: idx };
+            let highlighted = menu_hover == Some(idx) || interaction.is_hovered(&item_target);
+            let pressed = interaction.is_pressed(&item_target);
+            if highlighted || pressed {
+                let fill = if item.danger {
+                    tokens
+                        .status_error
+                        .with_alpha_f32(if pressed { 0.24 } else { 0.14 })
+                } else if pressed {
+                    tokens.surface_row_active
+                } else {
+                    tokens.surface_row_selected
+                };
+                draw_list.push_rect(row_rect, fill, None, 0.0, row_r, None);
+            }
+
+            let fg = if item.danger {
+                tokens.status_error
+            } else if highlighted {
+                tokens.fg_primary
             } else {
-                tokens.surface_row_selected
+                tokens.fg_secondary
             };
-            draw_list.push_rect(row_rect, fill, None, 0.0, row_r, None);
-        }
 
-        let fg = if item.danger {
-            tokens.status_error
-        } else if highlighted {
-            tokens.fg_primary
-        } else {
-            tokens.fg_secondary
-        };
+            let mut text_x = row_rect.x + 8.0;
+            if let Some(icon) = item.icon {
+                draw_list.push_icon(RectF::new(text_x, row_rect.y + 8.0, 14.0, 14.0), icon, fg);
+                text_x += 22.0;
+            }
 
-        let mut text_x = row_rect.x + 8.0;
-        if let Some(icon) = item.icon {
-            draw_list.push_icon(RectF::new(text_x, row_rect.y + 8.0, 14.0, 14.0), icon, fg);
-            text_x += 22.0;
-        }
-
-        let shortcut_w = item
-            .shortcut
-            .as_deref()
-            .map_or(0.0, |s| (s.len() as f32 * 6.2 + 8.0).min(86.0));
-        draw_list.push_text(
-            RectF::new(
-                text_x,
-                row_rect.y + 7.0,
-                (row_rect.right() - text_x - shortcut_w - 6.0).max(0.0),
-                16.0,
-            ),
-            &item.label,
-            fg,
-            FontKind::Sans,
-            12.0,
-            FontWeight::Medium,
-            TextAlign::Left,
-            true,
-        );
-
-        if let Some(sc) = &item.shortcut {
+            let shortcut_w = item
+                .shortcut
+                .as_deref()
+                .map_or(0.0, |s| (s.len() as f32 * 6.2 + 8.0).min(86.0));
             draw_list.push_text(
                 RectF::new(
-                    (row_rect.right() - shortcut_w - 4.0).max(text_x),
-                    row_rect.y + 8.0,
-                    shortcut_w,
-                    14.0,
+                    text_x,
+                    row_rect.y + 7.0,
+                    (row_rect.right() - text_x - shortcut_w - 6.0).max(0.0),
+                    16.0,
                 ),
-                sc,
-                tokens.fg_muted,
-                FontKind::Mono,
-                10.0,
-                FontWeight::Regular,
-                TextAlign::Right,
-                false,
+                &item.label,
+                fg,
+                FontKind::Sans,
+                12.0,
+                FontWeight::Medium,
+                TextAlign::Left,
+                true,
             );
-        }
 
-        draw_list.push_hit(
-            row_rect,
-            HitTarget::ContextMenuItem { index: idx },
-            z_layer::CONTEXT_MENU,
-        );
-        row_y += ROW_H;
+            if let Some(sc) = &item.shortcut {
+                draw_list.push_text(
+                    RectF::new(
+                        (row_rect.right() - shortcut_w - 4.0).max(text_x),
+                        row_rect.y + 8.0,
+                        shortcut_w,
+                        14.0,
+                    ),
+                    sc,
+                    tokens.fg_muted,
+                    FontKind::Mono,
+                    10.0,
+                    FontWeight::Regular,
+                    TextAlign::Right,
+                    false,
+                );
+            }
+
+            draw_list.push_hit(
+                row_rect,
+                HitTarget::ContextMenuItem { index: idx },
+                z_layer::CONTEXT_MENU,
+            );
+            row_y += ROW_H;
+        }
+    });
+}
+
+/// Validated 1-based line + optional column location (structurally forbids column without line or zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LineCol {
+    pub line: NonZeroU32,
+    pub column: Option<NonZeroU32>,
+}
+
+impl LineCol {
+    #[must_use]
+    pub fn from_raw(line: Option<u32>, column: Option<u32>) -> Option<Self> {
+        let line = NonZeroU32::new(line?)?;
+        let column = column.and_then(NonZeroU32::new);
+        Some(Self { line, column })
     }
-    draw_list.pop_clip();
 }
 
 /// Hover tooltip / image preview card displayed over hovered terminal file paths or images.
@@ -629,6 +657,16 @@ pub enum HoverPreviewState {
         anchor_x: f32,
         anchor_y: f32,
     },
+}
+
+impl HoverPreviewState {
+    #[must_use]
+    pub fn file_location(&self) -> Option<LineCol> {
+        match self {
+            Self::FilePath { line, column, .. } => LineCol::from_raw(*line, *column),
+            Self::ImageCard { .. } => None,
+        }
+    }
 }
 
 /// Renders a file-path hover tooltip or image preview card frame.
@@ -658,10 +696,16 @@ pub fn render_hover_preview(
             anchor_x,
             anchor_y,
         } => {
-            let loc = match (line, column) {
-                (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
-                (Some(l), None) => format!("{path}:{l}"),
-                _ => path.clone(),
+            let loc = match LineCol::from_raw(*line, *column) {
+                Some(LineCol {
+                    line: l,
+                    column: Some(c),
+                }) => format!("{path}:{l}:{c}"),
+                Some(LineCol {
+                    line: l,
+                    column: None,
+                }) => format!("{path}:{l}"),
+                None => path.clone(),
             };
             let w = ((loc.chars().count() as f32 * 6.8 + 44.0).clamp(160.0, 420.0))
                 .min((viewport.w - 16.0).max(0.0));

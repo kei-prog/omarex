@@ -17,15 +17,19 @@ pub use colors::{
     UiTokens,
 };
 pub use hyprland::{
-    HyprlandWatcherHandle, hyprland_socket_dir, parse_rounding_json,
+    HyprlandWatcherHandle, HyprlandWatcherPhase, hyprland_socket_dir, parse_rounding_json,
     query_current_rounding_or_zero, query_rounding, query_rounding_sync,
     spawn_hyprland_rounding_watcher, spawn_hyprland_rounding_watcher_in,
 };
 pub use notify::{
-    DEFAULT_RATE_LIMIT, DesktopNotifier, MuteFilter, NotificationRequest, NotificationTarget,
-    NotificationUrgency, sanitize_notification_text,
+    DEFAULT_MAX_TRACKED_BLOCKS, DEFAULT_RATE_LIMIT, DesktopNotifier, MuteFilter,
+    NotificationRequest, NotificationTarget, NotificationUrgency, PendingNotificationRegistry,
+    PendingSlot, sanitize_notification_text,
 };
-pub use watcher::{DEFAULT_DEBOUNCE, ThemeWatcherHandle, WatcherConfig, spawn_theme_watcher};
+pub use watcher::{
+    DEFAULT_DEBOUNCE, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE, ThemeWatcherHandle, WatcherConfig,
+    WatcherPhase, spawn_theme_watcher,
+};
 
 /// Errors produced by `omarchy-theme`.
 #[derive(Debug, Error)]
@@ -56,16 +60,24 @@ pub enum ThemeEvent {
 }
 
 /// Combined live theme state consumed by `gpu-renderer`, `ui-chrome`, and `omarex`.
+///
+/// Canonical fields are [`palette`](Self::palette), [`rounding`](Self::rounding), and
+/// [`material`](Self::material); derived properties (`background()`, `foreground()`,
+/// `accent()`, `corner_radius()`, `is_dark()`) are computed from the canonical fields
+/// so they cannot desynchronize.
 #[derive(Debug, Clone)]
 pub struct Theme {
-    pub is_dark: bool,
-    pub background: Rgb,
-    pub foreground: Rgb,
-    pub accent: Rgb,
-    pub corner_radius: u32,
     pub rounding: f32,
     pub material: MaterialStyle,
     pub palette: ThemePalette,
+}
+
+fn sanitize_rounding(rounding: f32) -> f32 {
+    if rounding.is_finite() {
+        rounding.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 impl Default for Theme {
@@ -77,13 +89,8 @@ impl Default for Theme {
 impl Theme {
     /// Builds a [`Theme`] from a parsed [`ThemePalette`], Hyprland rounding, and material style.
     pub fn from_parts(palette: ThemePalette, rounding: f32, material: MaterialStyle) -> Self {
-        let clamped_rounding = rounding.max(0.0);
+        let clamped_rounding = sanitize_rounding(rounding);
         Self {
-            is_dark: palette.mode.is_dark(),
-            background: palette.terminal.background,
-            foreground: palette.terminal.foreground,
-            accent: palette.ui.accent_primary.rgb(),
-            corner_radius: clamped_rounding.round() as u32,
             rounding: clamped_rounding,
             material,
             palette,
@@ -97,6 +104,75 @@ impl Theme {
         Self::from_parts(palette, rounding, MaterialStyle::Classic)
     }
 
+    /// Returns `true` when the active palette is dark.
+    pub const fn is_dark(&self) -> bool {
+        self.palette.mode.is_dark()
+    }
+
+    /// Returns the terminal background color derived from [`ThemePalette`].
+    pub const fn background(&self) -> Rgb {
+        self.palette.terminal.background
+    }
+
+    /// Returns the terminal foreground color derived from [`ThemePalette`].
+    pub const fn foreground(&self) -> Rgb {
+        self.palette.terminal.foreground
+    }
+
+    /// Returns the primary UI accent color derived from [`ThemePalette`].
+    pub const fn accent(&self) -> Rgb {
+        self.palette.ui.accent_primary.rgb()
+    }
+
+    /// Returns the integer pixel corner radius derived from [`Self::rounding`].
+    pub fn corner_radius(&self) -> u32 {
+        sanitize_rounding(self.rounding).round() as u32
+    }
+
+    /// Returns the non-negative Hyprland rounding value.
+    pub fn rounding(&self) -> f32 {
+        sanitize_rounding(self.rounding)
+    }
+
+    /// Returns the active [`MaterialStyle`].
+    pub const fn material(&self) -> MaterialStyle {
+        self.material
+    }
+
+    /// Returns the active [`ThemePalette`].
+    pub const fn palette(&self) -> &ThemePalette {
+        &self.palette
+    }
+
+    /// Returns a clone of this theme with an updated validated rounding value.
+    pub fn with_rounding(&self, rounding: f32) -> Self {
+        Self::from_parts(self.palette.clone(), rounding, self.material)
+    }
+
+    /// Updates the active palette, keeping derived state synchronized. Returns `true` if changed.
+    pub fn set_palette(&mut self, palette: ThemePalette) -> bool {
+        if self.palette == palette {
+            return false;
+        }
+        self.palette = palette;
+        true
+    }
+
+    /// Updates the Hyprland rounding value (clamped to finite `>= 0.0`). Returns `true` if changed.
+    pub fn set_rounding(&mut self, rounding: f32) -> bool {
+        let next = sanitize_rounding(rounding);
+        if (self.rounding - next).abs() <= f32::EPSILON {
+            return false;
+        }
+        self.rounding = next;
+        true
+    }
+
+    /// Updates the active [`MaterialStyle`].
+    pub fn set_material(&mut self, material: MaterialStyle) {
+        self.material = material;
+    }
+
     /// Returns derived UI tokens adjusted for the current [`MaterialStyle`].
     pub fn effective_ui(&self) -> UiTokens {
         self.palette.ui.with_material(self.material)
@@ -105,26 +181,8 @@ impl Theme {
     /// Applies an incoming [`ThemeEvent`] in place, returning `true` if state changed.
     pub fn apply_event(&mut self, event: ThemeEvent) -> bool {
         match event {
-            ThemeEvent::PaletteChanged(palette) => {
-                if self.palette == palette {
-                    return false;
-                }
-                self.is_dark = palette.mode.is_dark();
-                self.background = palette.terminal.background;
-                self.foreground = palette.terminal.foreground;
-                self.accent = palette.ui.accent_primary.rgb();
-                self.palette = palette;
-                true
-            }
-            ThemeEvent::RoundingChanged(rounding) => {
-                let next = rounding.max(0.0);
-                if (self.rounding - next).abs() <= f32::EPSILON {
-                    return false;
-                }
-                self.rounding = next;
-                self.corner_radius = next.round() as u32;
-                true
-            }
+            ThemeEvent::PaletteChanged(palette) => self.set_palette(palette),
+            ThemeEvent::RoundingChanged(rounding) => self.set_rounding(rounding),
         }
     }
 }
@@ -136,14 +194,79 @@ pub const OMARCHY_DEFAULT_DARK_NAME: &str = "omarchy-default-dark";
 /// Built-in light fallback theme name.
 pub const OMARCHY_DEFAULT_LIGHT_NAME: &str = "omarchy-default-light";
 
+/// Explicit provenance of a discovered theme entry, eliminating invalid combinations of
+/// `colors_path` / `is_user_override` / `is_builtin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeOrigin {
+    /// Live `~/.local/state/omarchy/current/theme/` entry.
+    Live { colors_path: Option<PathBuf> },
+    /// Compiled-in fallback theme (`omarchy-default-dark` / `omarchy-default-light`).
+    BuiltinFallback,
+    /// User override under `~/.config/omarchy/themes/<name>/colors.toml`.
+    UserOverride { colors_path: PathBuf },
+    /// System theme under `/usr/share/omarchy/themes/<name>/colors.toml`.
+    System { colors_path: PathBuf },
+}
+
+impl ThemeOrigin {
+    /// Path to `colors.toml` on disk, if backed by a filesystem path.
+    pub fn colors_path(&self) -> Option<&Path> {
+        match self {
+            Self::Live { colors_path } => colors_path.as_deref(),
+            Self::BuiltinFallback => None,
+            Self::UserOverride { colors_path } | Self::System { colors_path } => Some(colors_path),
+        }
+    }
+
+    /// Returns `true` for live and compiled-in fallback themes.
+    pub const fn is_builtin(&self) -> bool {
+        matches!(self, Self::Live { .. } | Self::BuiltinFallback)
+    }
+
+    /// Returns `true` for user-overridden themes in `~/.config/omarchy/themes`.
+    pub const fn is_user_override(&self) -> bool {
+        matches!(self, Self::UserOverride { .. })
+    }
+
+    /// Human-readable origin subtitle suitable for theme-picker UI lists.
+    pub const fn subtitle(&self) -> &'static str {
+        match self {
+            Self::Live { .. } | Self::BuiltinFallback => "Built-in",
+            Self::UserOverride { .. } => "~/.config/omarchy/themes",
+            Self::System { .. } => "/usr/share/omarchy/themes",
+        }
+    }
+}
+
 /// Metadata for a discovered Omarchy or built-in theme entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeDescriptor {
     pub name: String,
-    pub colors_path: Option<PathBuf>,
     pub mode: AppearanceMode,
-    pub is_user_override: bool,
-    pub is_builtin: bool,
+    pub origin: ThemeOrigin,
+}
+
+impl ThemeDescriptor {
+    /// Constructs a [`ThemeDescriptor`] from a validated [`ThemeOrigin`].
+    pub fn new(name: String, mode: AppearanceMode, origin: ThemeOrigin) -> Self {
+        Self { name, mode, origin }
+    }
+
+    pub fn origin(&self) -> &ThemeOrigin {
+        &self.origin
+    }
+
+    pub fn colors_path(&self) -> Option<&Path> {
+        self.origin.colors_path()
+    }
+
+    pub const fn is_builtin(&self) -> bool {
+        self.origin.is_builtin()
+    }
+
+    pub const fn is_user_override(&self) -> bool {
+        self.origin.is_user_override()
+    }
 }
 
 /// Lists all available themes across `~/.config/omarchy/themes/`, `/usr/share/omarchy/themes/`,
@@ -174,13 +297,13 @@ pub fn discover_themes_in(
         .and_then(|d| ThemePalette::load_from_omarchy_dir(d).ok())
         .unwrap_or_else(ThemePalette::default_dark);
 
-    let mut out = vec![ThemeDescriptor {
-        name: OMARCHY_LIVE_THEME_NAME.to_owned(),
-        colors_path: current_dir.map(|d| d.join("theme/colors.toml")),
-        mode: live_palette.mode,
-        is_user_override: false,
-        is_builtin: true,
-    }];
+    let mut out = vec![ThemeDescriptor::new(
+        OMARCHY_LIVE_THEME_NAME.to_owned(),
+        live_palette.mode,
+        ThemeOrigin::Live {
+            colors_path: current_dir.map(|d| d.join("theme/colors.toml")),
+        },
+    )];
 
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(OMARCHY_LIVE_THEME_NAME.to_owned());
@@ -218,13 +341,12 @@ pub fn discover_themes_in(
                 continue;
             };
             seen.insert(name.clone());
-            discovered.push(ThemeDescriptor {
-                name,
-                colors_path: Some(colors_path),
-                mode: pal.mode,
-                is_user_override: is_user,
-                is_builtin: false,
-            });
+            let origin = if is_user {
+                ThemeOrigin::UserOverride { colors_path }
+            } else {
+                ThemeOrigin::System { colors_path }
+            };
+            discovered.push(ThemeDescriptor::new(name, pal.mode, origin));
         }
     }
 
@@ -237,22 +359,18 @@ pub fn discover_themes_in(
     out.extend(discovered);
 
     if !seen.contains(OMARCHY_DEFAULT_DARK_NAME) {
-        out.push(ThemeDescriptor {
-            name: OMARCHY_DEFAULT_DARK_NAME.to_owned(),
-            colors_path: None,
-            mode: AppearanceMode::Dark,
-            is_user_override: false,
-            is_builtin: true,
-        });
+        out.push(ThemeDescriptor::new(
+            OMARCHY_DEFAULT_DARK_NAME.to_owned(),
+            AppearanceMode::Dark,
+            ThemeOrigin::BuiltinFallback,
+        ));
     }
     if !seen.contains(OMARCHY_DEFAULT_LIGHT_NAME) {
-        out.push(ThemeDescriptor {
-            name: OMARCHY_DEFAULT_LIGHT_NAME.to_owned(),
-            colors_path: None,
-            mode: AppearanceMode::Light,
-            is_user_override: false,
-            is_builtin: true,
-        });
+        out.push(ThemeDescriptor::new(
+            OMARCHY_DEFAULT_LIGHT_NAME.to_owned(),
+            AppearanceMode::Light,
+            ThemeOrigin::BuiltinFallback,
+        ));
     }
     out
 }
@@ -763,8 +881,22 @@ bright_magenta = "#e680f3"
         assert!(!names.contains(&"osaka-jade"));
 
         let cat = list.iter().find(|t| t.name == "catppuccin").unwrap();
-        assert!(cat.is_user_override);
+        assert!(cat.is_user_override());
+        assert!(matches!(cat.origin(), ThemeOrigin::UserOverride { .. }));
         assert_eq!(cat.mode, AppearanceMode::Light);
+        let live = list
+            .iter()
+            .find(|t| t.name == OMARCHY_LIVE_THEME_NAME)
+            .unwrap();
+        assert!(matches!(live.origin(), ThemeOrigin::Live { .. }));
+        assert!(live.is_builtin());
+        let alpine = list.iter().find(|t| t.name == "alpine-light").unwrap();
+        assert!(matches!(alpine.origin(), ThemeOrigin::System { .. }));
+        let fallback = list
+            .iter()
+            .find(|t| t.name == OMARCHY_DEFAULT_DARK_NAME)
+            .unwrap();
+        assert_eq!(fallback.origin(), &ThemeOrigin::BuiltinFallback);
 
         let loaded = load_theme_by_name_in(
             "catppuccin",
@@ -824,5 +956,792 @@ bright_magenta = "#e680f3"
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_encapsulation_keeps_derived_accessors_in_sync() {
+        let mut theme = Theme::default();
+        assert!(theme.is_dark());
+        assert_eq!(theme.background(), theme.palette().terminal.background);
+        assert_eq!(theme.foreground(), theme.palette().terminal.foreground);
+        assert_eq!(theme.accent(), theme.palette().ui.accent_primary.rgb());
+        assert_eq!(theme.corner_radius(), 0);
+
+        assert!(theme.set_rounding(11.6));
+        assert_eq!(theme.rounding(), 11.6);
+        assert_eq!(theme.corner_radius(), 12);
+        // Non-finite and negative rounding sanitize cleanly to 0.0.
+        assert!(theme.set_rounding(f32::NAN));
+        assert_eq!(theme.rounding(), 0.0);
+        assert_eq!(theme.corner_radius(), 0);
+        assert!(!theme.set_rounding(-5.0));
+
+        let rounded = theme.with_rounding(8.0);
+        assert_eq!(rounded.corner_radius(), 8);
+
+        let light = ThemePalette::default_light();
+        assert!(theme.apply_event(ThemeEvent::PaletteChanged(light.clone())));
+        assert!(!theme.is_dark());
+        assert_eq!(theme.background(), light.terminal.background);
+        assert_eq!(theme.foreground(), light.terminal.foreground);
+        assert_eq!(theme.accent(), light.ui.accent_primary.rgb());
+        // Duplicate palette event is a no-op.
+        assert!(!theme.apply_event(ThemeEvent::PaletteChanged(light)));
+    }
+
+    #[test]
+    fn mute_filter_bounded_lru_evicts_at_capacity() {
+        let mut filter = MuteFilter::with_capacity(Duration::from_secs(60), 3);
+        let t0 = Instant::now();
+        let mk = |id: &str| NotificationTarget {
+            host: "local".to_owned(),
+            session_id: "s".to_owned(),
+            block_id: id.to_owned(),
+        };
+
+        assert!(filter.allow_and_record(&mk("b1"), t0));
+        assert!(filter.allow_and_record(&mk("b2"), t0 + Duration::from_secs(1)));
+        assert!(filter.allow_and_record(&mk("b3"), t0 + Duration::from_secs(2)));
+        assert_eq!(filter.tracked_blocks_len(), 3);
+
+        // b4 evicts oldest LRU entry (b1), keeping size strictly bounded at 3.
+        assert!(filter.allow_and_record(&mk("b4"), t0 + Duration::from_secs(3)));
+        assert_eq!(filter.tracked_blocks_len(), 3);
+        // b2 and b3 are still within cooldown, whereas evicted b1 is allowed again.
+        assert!(!filter.allow_and_record(&mk("b2"), t0 + Duration::from_secs(4)));
+        assert!(!filter.allow_and_record(&mk("b3"), t0 + Duration::from_secs(4)));
+        assert!(filter.allow_and_record(&mk("b1"), t0 + Duration::from_secs(4)));
+        assert_eq!(filter.tracked_blocks_len(), 3);
+    }
+
+    #[test]
+    fn pending_notification_registry_handles_early_action_and_early_closed() {
+        let mut reg = PendingNotificationRegistry::new();
+        let target = |id: &str| NotificationTarget {
+            host: "local".to_owned(),
+            session_id: "s1".to_owned(),
+            block_id: id.to_owned(),
+        };
+
+        // Unrelated app signals while idle do not grow the registry.
+        assert!(reg.on_action_invoked(99).is_none());
+        reg.on_notification_closed(100);
+        assert!(reg.is_empty());
+
+        // Fast click + immediate close before Notify returns: click is delivered, 0 zombies.
+        reg.begin_send();
+        assert!(reg.on_action_invoked(1).is_none());
+        assert_eq!(reg.slot(1), Some(&PendingSlot::EarlyAction));
+        reg.on_notification_closed(1);
+        assert_eq!(reg.slot(1), Some(&PendingSlot::EarlyAction));
+        let delivered = reg.register_sent(1, target("b1"));
+        assert_eq!(delivered, Some(target("b1")));
+        assert!(reg.is_empty());
+
+        // Fast close before Notify returns: no click, 0 zombies.
+        reg.begin_send();
+        reg.on_notification_closed(2);
+        assert_eq!(reg.slot(2), Some(&PendingSlot::EarlyClosed));
+        assert!(reg.register_sent(2, target("b2")).is_none());
+        assert!(reg.is_empty());
+
+        // Aborted send sweeps any buffered early tombstones when no sends remain in flight.
+        reg.begin_send();
+        reg.on_notification_closed(77);
+        assert_eq!(reg.len(), 1);
+        reg.abort_send();
+        assert!(reg.is_empty());
+    }
+
+    #[tokio::test]
+    async fn watcher_recovers_from_dangling_symlink_target_via_bounded_retry() {
+        let root = make_temp_dir("dangling-retry");
+        // Separate trees mirror real Omarchy (~/.config/omarchy/themes vs ~/.local/state/omarchy/current).
+        let themes_root = root.join("config/omarchy/themes");
+        let theme_a = themes_root.join("theme-a");
+        let theme_b = themes_root.join("theme-b");
+        let current = root.join("state/omarchy/current");
+        std::fs::create_dir_all(&theme_a).expect("mkdir theme-a");
+        std::fs::create_dir_all(&current).expect("mkdir current");
+
+        std::fs::write(
+            theme_a.join("colors.toml"),
+            "mode = \"dark\"\nbackground = \"#111111\"\nforeground = \"#eeeeee\"\n",
+        )
+        .expect("write theme-a");
+
+        let theme_link = current.join("theme");
+        symlink(&theme_a, &theme_link).expect("initial symlink");
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut cfg = WatcherConfig::new(current.clone());
+        cfg.debounce = Duration::from_millis(20);
+        cfg.retry_base = Duration::from_millis(30);
+        cfg.max_retries = 12;
+
+        let (initial, _handle) = spawn_theme_watcher(cfg, tx).expect("spawn watcher");
+        assert_eq!(initial.terminal.background, Rgb::new(0x11, 0x11, 0x11));
+
+        // Atomically swap symlink to NOT-YET-EXISTING `theme-b` outside `current/`.
+        let tmp_link = current.join("theme.next");
+        symlink(&theme_b, &tmp_link).expect("dangling symlink");
+        std::fs::rename(&tmp_link, &theme_link).expect("swap to dangling target");
+
+        // Wait past debounce so the first reload sees the transient error and enters RetryWait.
+        tokio::time::sleep(Duration::from_millis(55)).await;
+
+        // Materialize `theme-b/colors.toml` outside `current/` (no inotify event on `current/`).
+        std::fs::create_dir_all(&theme_b).expect("mkdir theme-b");
+        std::fs::write(
+            theme_b.join("colors.toml"),
+            "mode = \"light\"\nbackground = \"#fafafa\"\nforeground = \"#111111\"\n",
+        )
+        .expect("write theme-b");
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("bounded retry should recover materialized dangling target")
+            .expect("channel open");
+        match ev {
+            ThemeEvent::PaletteChanged(pal) => {
+                assert_eq!(pal.terminal.background, Rgb::new(0xfa, 0xfa, 0xfa));
+                assert_eq!(pal.mode, AppearanceMode::Light);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hyprland_reconnect_requeries_rounding_without_configreloaded() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let dir = make_temp_dir("hypr-reconnect");
+        let cmd_sock = dir.join(".socket.sock");
+        let ev_sock = dir.join(".socket2.sock");
+
+        let cmd_listener = UnixListener::bind(&cmd_sock).expect("bind .socket.sock");
+        let ev_listener = UnixListener::bind(&ev_sock).expect("bind .socket2.sock");
+        let current_rounding = std::sync::Arc::new(AtomicI64::new(4));
+        let rounding_srv = std::sync::Arc::clone(&current_rounding);
+
+        let cmd_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut s, _)) = cmd_listener.accept().await {
+                    let mut req = [0u8; 64];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req).await;
+                    let val = rounding_srv.load(Ordering::SeqCst);
+                    let resp = format!(
+                        r#"{{"option": "decoration:rounding", "int": {val}, "set": true}}"#
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let _handle = crate::hyprland::spawn_hyprland_rounding_watcher_traced(
+            dir.clone(),
+            4.0,
+            tx,
+            Duration::from_millis(30),
+            std::sync::Arc::new(|_| {}),
+        );
+
+        // First connection sees rounding=4 (unchanged). Drop it immediately to simulate disconnect.
+        let (ev_stream1, _) = tokio::time::timeout(Duration::from_secs(2), ev_listener.accept())
+            .await
+            .expect("first connect")
+            .expect("accept first");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(ev_stream1);
+
+        // Config reloads while disconnected (rounding 4 -> 12).
+        current_rounding.store(12, Ordering::SeqCst);
+
+        // Accept reconnect and do NOT send `configreloaded>>` — reconnect itself must requery!
+        let (_ev_stream2, _) = tokio::time::timeout(Duration::from_secs(2), ev_listener.accept())
+            .await
+            .expect("reconnect")
+            .expect("accept reconnect");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("reconnect must re-query rounding")
+            .expect("channel open");
+        assert_eq!(ev, ThemeEvent::RoundingChanged(12.0));
+
+        cmd_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn invoke_everystate_conform(
+        spec_rel: &str,
+        lines: &[serde_json::Value],
+    ) -> (std::process::Output, String) {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let spec_path = workspace_root.join(spec_rel);
+        assert!(
+            spec_path.is_file(),
+            "missing TLA+ spec at {}",
+            spec_path.display()
+        );
+
+        let dir = make_temp_dir("conform");
+        let trace_path = dir.join("trace.jsonl");
+        let mut body = String::new();
+        for line in lines {
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        std::fs::write(&trace_path, &body).expect("write jsonl trace");
+
+        let output = std::process::Command::new("npx")
+            .args(["-y", "everystate", "conform", "-trace"])
+            .arg(&trace_path)
+            .arg(&spec_path)
+            .output()
+            .expect("invoke npx -y everystate conform");
+        let _ = std::fs::remove_dir_all(&dir);
+        (output, body)
+    }
+
+    fn run_everystate_conform(spec_rel: &str, lines: &[serde_json::Value]) {
+        let (output, body) = invoke_everystate_conform(spec_rel, lines);
+        assert!(
+            output.status.success(),
+            "everystate conform failed (exit {:?}) for {spec_rel}\nstdout:\n{}\nstderr:\n{}\ntrace:\n{body}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn assert_everystate_conform_rejected(spec_rel: &str, lines: &[serde_json::Value]) {
+        let (output, body) = invoke_everystate_conform(spec_rel, lines);
+        assert!(
+            !output.status.success(),
+            "everystate conform unexpectedly ACCEPTED invalid trace for {spec_rel}\nstdout:\n{}\ntrace:\n{body}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+    }
+
+    #[tokio::test]
+    async fn everystate_conform_theme_watcher_and_hyprland() {
+        use crate::hyprland::{HyprlandTraceEvent, spawn_hyprland_rounding_watcher_traced};
+        use crate::watcher::{WatcherTraceEvent, spawn_theme_watcher_traced};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let root = make_temp_dir("conform-tw");
+        // Separate trees mirror real Omarchy (~/.config/omarchy/themes vs ~/.local/state/omarchy/current)
+        // so materializing `theme-v2` produces zero inotify events on `current` or its parent.
+        let themes_root = root.join("config/omarchy/themes");
+        let theme_v1 = themes_root.join("theme-v1");
+        let theme_v2 = themes_root.join("theme-v2");
+        let current = root.join("state/omarchy/current");
+        std::fs::create_dir_all(&theme_v1).expect("mkdir v1");
+        std::fs::create_dir_all(&current).expect("mkdir current");
+
+        let v2_bg = Rgb::new(0x22, 0x22, 0x22);
+        std::fs::write(
+            theme_v1.join("colors.toml"),
+            "mode = \"dark\"\nbackground = \"#111111\"\nforeground = \"#eeeeee\"\n",
+        )
+        .expect("write v1");
+        symlink(&theme_v1, current.join("theme")).expect("link v1");
+
+        let palette_ver = move |pal: &ThemePalette| -> u64 {
+            if pal.terminal.background == v2_bg {
+                2
+            } else {
+                1
+            }
+        };
+
+        let trace: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(vec![serde_json::json!({
+                "state": {
+                    "diskState": "Valid",
+                    "diskVer": 1,
+                    "pendingVer": 0,
+                    "watchesArmed": false,
+                    "rawNotified": false,
+                    "watcherPhase": "Init",
+                    "lastPalette": 0,
+                    "emittedPalette": 0,
+                    "hyprRounding": 1,
+                    "hyprConnected": false,
+                    "hyprReloadQueued": false,
+                    "emittedRounding": 1
+                }
+            })]));
+
+        let retry_entered = Arc::new(tokio::sync::Notify::new());
+        let trace_w = Arc::clone(&trace);
+        let retry_notify = Arc::clone(&retry_entered);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut cfg = WatcherConfig::new(current.clone());
+        cfg.debounce = Duration::from_millis(25);
+        cfg.retry_base = Duration::from_millis(120);
+        cfg.max_retries = 10;
+
+        let (_initial, mut w_handle) = spawn_theme_watcher_traced(
+            cfg,
+            tx.clone(),
+            Arc::new(move |ev| {
+                let mut log = trace_w.lock().expect("trace lock");
+                match ev {
+                    WatcherTraceEvent::StartupArmFirst => {
+                        log.push(serde_json::json!({
+                            "action": "StartupArmFirst",
+                            "state": {
+                                "watchesArmed": true,
+                                "watcherPhase": "ArmedInit"
+                            }
+                        }));
+                    }
+                    WatcherTraceEvent::StartupLoadAfterArm {
+                        ok, phase, palette, ..
+                    } => {
+                        let ver = palette_ver(&palette);
+                        assert!(ok);
+                        log.push(serde_json::json!({
+                            "action": "StartupLoadAfterArm",
+                            "state": {
+                                "watcherPhase": phase,
+                                "lastPalette": ver,
+                                "emittedPalette": ver
+                            }
+                        }));
+                    }
+                    WatcherTraceEvent::DebounceStart => {
+                        log.push(serde_json::json!({
+                            "action": "DebounceStart",
+                            "state": {
+                                "rawNotified": false,
+                                "watcherPhase": "Debouncing"
+                            }
+                        }));
+                    }
+                    WatcherTraceEvent::DebounceExpire => {
+                        log.push(serde_json::json!({
+                            "action": "DebounceExpire",
+                            "state": {
+                                "watcherPhase": "Reloading"
+                            }
+                        }));
+                    }
+                    WatcherTraceEvent::ReloadAndEmit {
+                        ok, phase, palette, ..
+                    } => {
+                        let ver = palette_ver(&palette);
+                        log.push(serde_json::json!({
+                            "action": "ReloadAndEmit",
+                            "state": {
+                                "watcherPhase": phase,
+                                "lastPalette": ver,
+                                "emittedPalette": ver
+                            }
+                        }));
+                        if !ok {
+                            retry_notify.notify_one();
+                        }
+                    }
+                    WatcherTraceEvent::RetryReload => {
+                        log.push(serde_json::json!({
+                            "action": "RetryReload",
+                            "state": {
+                                "watcherPhase": "Reloading"
+                            }
+                        }));
+                    }
+                }
+            }),
+        )
+        .expect("spawn traced watcher");
+
+        // Swap symlink to dangling target `theme-v2` and log external filesystem step.
+        {
+            let mut log = trace.lock().expect("trace lock");
+            log.push(serde_json::json!({
+                "action": "FsSwapToDanglingTarget",
+                "state": {
+                    "diskState": "DanglingTarget",
+                    "pendingVer": 2,
+                    "rawNotified": true
+                }
+            }));
+        }
+        let tmp_link = current.join("theme.next");
+        symlink(&theme_v2, &tmp_link).expect("link dangling v2");
+        std::fs::rename(&tmp_link, current.join("theme")).expect("swap to dangling v2");
+
+        // Wait for the real watcher to hit transient reload error and enter RetryWait.
+        tokio::time::timeout(Duration::from_secs(2), retry_entered.notified())
+            .await
+            .expect("watcher should enter RetryWait");
+
+        // Materialize v2 outside `current/` and record FsMaterializeTarget before next retry.
+        std::fs::create_dir_all(&theme_v2).expect("mkdir v2");
+        std::fs::write(
+            theme_v2.join("colors.toml"),
+            "mode = \"dark\"\nbackground = \"#222222\"\nforeground = \"#eeeeee\"\n",
+        )
+        .expect("write v2");
+        {
+            let mut log = trace.lock().expect("trace lock");
+            log.push(serde_json::json!({
+                "action": "FsMaterializeTarget",
+                "state": {
+                    "diskState": "Valid",
+                    "diskVer": 2,
+                    "pendingVer": 0
+                }
+            }));
+        }
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher recovers v2")
+            .expect("channel open");
+        assert!(matches!(ev, ThemeEvent::PaletteChanged(p) if p.terminal.background == v2_bg));
+        w_handle.shutdown();
+
+        // Exercise real Hyprland IPC connect -> disconnect -> reload while disconnected -> reconnect.
+        let hypr_dir = make_temp_dir("conform-hypr");
+        let cmd_listener = UnixListener::bind(hypr_dir.join(".socket.sock")).expect("bind cmd");
+        let ev_listener = UnixListener::bind(hypr_dir.join(".socket2.sock")).expect("bind ev");
+        let hypr_val = Arc::new(AtomicI64::new(1));
+        let hypr_val_srv = Arc::clone(&hypr_val);
+        let cmd_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut s, _)) = cmd_listener.accept().await {
+                    let mut req = [0u8; 64];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req).await;
+                    let v = hypr_val_srv.load(Ordering::SeqCst);
+                    let resp =
+                        format!(r#"{{"option": "decoration:rounding", "int": {v}, "set": true}}"#);
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let connected_n = Arc::new(tokio::sync::Notify::new());
+        let disconnected_n = Arc::new(tokio::sync::Notify::new());
+        let trace_h = Arc::clone(&trace);
+        let conn_n = Arc::clone(&connected_n);
+        let disc_n = Arc::clone(&disconnected_n);
+
+        let mut h_handle = spawn_hyprland_rounding_watcher_traced(
+            hypr_dir.clone(),
+            1.0,
+            tx,
+            Duration::from_millis(100),
+            Arc::new(move |ev| {
+                let mut log = trace_h.lock().expect("trace lock");
+                match ev {
+                    HyprlandTraceEvent::Connect { emitted_rounding } => {
+                        log.push(serde_json::json!({
+                            "action": "HyprConnect",
+                            "state": {
+                                "hyprConnected": true,
+                                "emittedRounding": emitted_rounding.round() as i64
+                            }
+                        }));
+                        conn_n.notify_one();
+                    }
+                    HyprlandTraceEvent::Disconnect => {
+                        log.push(serde_json::json!({
+                            "action": "HyprDisconnect",
+                            "state": {
+                                "hyprConnected": false,
+                                "hyprReloadQueued": false
+                            }
+                        }));
+                        disc_n.notify_one();
+                    }
+                    HyprlandTraceEvent::HandleReloadEvent { emitted_rounding } => {
+                        log.push(serde_json::json!({
+                            "action": "HyprHandleReloadEvent",
+                            "state": {
+                                "hyprConnected": true,
+                                "hyprReloadQueued": false,
+                                "emittedRounding": emitted_rounding.round() as i64
+                            }
+                        }));
+                    }
+                }
+            }),
+        );
+
+        let (ev_stream1, _) = tokio::time::timeout(Duration::from_secs(2), ev_listener.accept())
+            .await
+            .expect("first hypr connect")
+            .expect("accept1");
+        tokio::time::timeout(Duration::from_secs(2), connected_n.notified())
+            .await
+            .expect("HyprConnect logged");
+
+        // Disconnect and wait until HyprDisconnect is recorded before mutating rounding.
+        drop(ev_stream1);
+        tokio::time::timeout(Duration::from_secs(2), disconnected_n.notified())
+            .await
+            .expect("HyprDisconnect logged");
+
+        hypr_val.store(2, Ordering::SeqCst);
+        {
+            let mut log = trace.lock().expect("trace lock");
+            log.push(serde_json::json!({
+                "action": "HyprConfigReload",
+                "state": {
+                    "hyprRounding": 2,
+                    "hyprReloadQueued": false
+                }
+            }));
+        }
+
+        let (_ev_stream2, _) = tokio::time::timeout(Duration::from_secs(2), ev_listener.accept())
+            .await
+            .expect("second hypr connect")
+            .expect("accept2");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("reconnect rounding event")
+            .expect("channel open");
+        assert_eq!(ev2, ThemeEvent::RoundingChanged(2.0));
+        tokio::time::timeout(Duration::from_secs(2), connected_n.notified())
+            .await
+            .expect("second HyprConnect logged");
+
+        h_handle.shutdown();
+        cmd_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&hypr_dir);
+
+        let recorded = trace.lock().expect("trace lock").clone();
+        run_everystate_conform("formal/app/ThemeWatcher.tla", &recorded);
+
+        // Negative conformance checks: verify TLA+ rejects the old buggy transitions!
+        let bad_load_before_arm = vec![
+            serde_json::json!({ "state": { "watcherPhase": "Init", "watchesArmed": false } }),
+            serde_json::json!({
+                "action": "StartupLoadFirst",
+                "state": { "watcherPhase": "LoadedInit", "watchesArmed": false }
+            }),
+        ];
+        assert_everystate_conform_rejected("formal/app/ThemeWatcher.tla", &bad_load_before_arm);
+
+        let bad_stale_reconnect = vec![
+            serde_json::json!({
+                "state": { "hyprConnected": false, "hyprRounding": 1, "emittedRounding": 1 }
+            }),
+            serde_json::json!({
+                "action": "HyprConfigReload",
+                "state": { "hyprConnected": false, "hyprRounding": 2, "emittedRounding": 1 }
+            }),
+            serde_json::json!({
+                "action": "HyprConnect",
+                "state": { "hyprConnected": true, "hyprRounding": 2, "emittedRounding": 1 }
+            }),
+        ];
+        assert_everystate_conform_rejected("formal/app/ThemeWatcher.tla", &bad_stale_reconnect);
+    }
+
+    #[test]
+    fn everystate_conform_desktop_notifier() {
+        let target = |id: u32| NotificationTarget {
+            host: "local".to_owned(),
+            session_id: "s1".to_owned(),
+            block_id: format!("b{id}"),
+        };
+
+        let early_str = |reg: &PendingNotificationRegistry, id: u32| -> &'static str {
+            match reg.slot(id) {
+                Some(PendingSlot::EarlyAction) => "EarlyAction",
+                Some(PendingSlot::EarlyClosed) => "EarlyClosed",
+                _ => "None",
+            }
+        };
+
+        // Trace 1: both early-signal races (early ActionInvoked on id=1, early NotificationClosed on id=2).
+        let mut reg = PendingNotificationRegistry::new();
+        let mut delivered: Vec<u32> = Vec::new();
+        let snapshot = |reg: &PendingNotificationRegistry, delivered: &[u32]| {
+            serde_json::json!({
+                "pendingMap": reg.open_ids(),
+                "earlySignals": {
+                    "1": early_str(reg, 1),
+                    "2": early_str(reg, 2)
+                },
+                "clickDelivered": delivered,
+                "clickDropped": false,
+                "zombieLeaked": false
+            })
+        };
+
+        let mut trace1 = vec![serde_json::json!({
+            "state": {
+                "nextId": 1,
+                "pendingMap": [],
+                "earlySignals": { "1": "None", "2": "None" },
+                "clickDelivered": [],
+                "clickDropped": false,
+                "zombieLeaked": false
+            }
+        })];
+
+        reg.begin_send();
+        trace1.push(serde_json::json!({
+            "action": "SendCallDbus",
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        if reg.on_action_invoked(1).is_some() {
+            delivered.push(1);
+        }
+        trace1.push(serde_json::json!({
+            "action": "ListenerAction",
+            "params": [1],
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        if reg.register_sent(1, target(1)).is_some() {
+            delivered.push(1);
+        }
+        trace1.push(serde_json::json!({
+            "action": "SendInsertPending",
+            "params": [1],
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        reg.begin_send();
+        trace1.push(serde_json::json!({
+            "action": "SendCallDbus",
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        reg.on_notification_closed(2);
+        trace1.push(serde_json::json!({
+            "action": "ListenerClosed",
+            "params": [2],
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        if reg.register_sent(2, target(2)).is_some() {
+            delivered.push(2);
+        }
+        trace1.push(serde_json::json!({
+            "action": "SendInsertPending",
+            "params": [2],
+            "state": snapshot(&reg, &delivered)
+        }));
+
+        assert_eq!(delivered, vec![1]);
+        assert!(reg.is_empty());
+        run_everystate_conform("formal/app/DesktopNotifier.tla", &trace1);
+
+        // Trace 2: concurrent in-flight sends with mixed normal + early completion.
+        let mut reg2 = PendingNotificationRegistry::new();
+        let mut delivered2: Vec<u32> = Vec::new();
+        let mut trace2 = vec![serde_json::json!({
+            "state": {
+                "nextId": 1,
+                "pendingMap": [],
+                "earlySignals": { "1": "None", "2": "None" },
+                "clickDelivered": [],
+                "clickDropped": false,
+                "zombieLeaked": false
+            }
+        })];
+
+        reg2.begin_send();
+        trace2.push(
+            serde_json::json!({ "action": "SendCallDbus", "state": snapshot(&reg2, &delivered2) }),
+        );
+        reg2.begin_send();
+        trace2.push(
+            serde_json::json!({ "action": "SendCallDbus", "state": snapshot(&reg2, &delivered2) }),
+        );
+
+        if reg2.register_sent(1, target(1)).is_some() {
+            delivered2.push(1);
+        }
+        trace2.push(serde_json::json!({ "action": "SendInsertPending", "params": [1], "state": snapshot(&reg2, &delivered2) }));
+
+        if reg2.on_action_invoked(2).is_some() {
+            delivered2.push(2);
+        }
+        trace2.push(serde_json::json!({ "action": "ListenerAction", "params": [2], "state": snapshot(&reg2, &delivered2) }));
+
+        reg2.on_notification_closed(1);
+        trace2.push(serde_json::json!({ "action": "ListenerClosed", "params": [1], "state": snapshot(&reg2, &delivered2) }));
+
+        if reg2.register_sent(2, target(2)).is_some() {
+            delivered2.push(2);
+        }
+        trace2.push(serde_json::json!({ "action": "SendInsertPending", "params": [2], "state": snapshot(&reg2, &delivered2) }));
+
+        assert_eq!(delivered2, vec![2]);
+        assert!(reg2.is_empty());
+        run_everystate_conform("formal/app/DesktopNotifier.tla", &trace2);
+
+        // Negative conformance checks: verify TLA+ rejects dropped clicks and zombie leaks!
+        let bad_dropped_click = vec![
+            serde_json::json!({
+                "state": {
+                    "nextId": 1,
+                    "pendingMap": [],
+                    "earlySignals": { "1": "None", "2": "None" },
+                    "clickDelivered": [],
+                    "clickDropped": false,
+                    "zombieLeaked": false
+                }
+            }),
+            serde_json::json!({ "action": "SendCallDbus", "state": { "nextId": 2 } }),
+            serde_json::json!({
+                "action": "ListenerAction",
+                "params": [1],
+                "state": {
+                    "earlySignals": { "1": "None", "2": "None" },
+                    "clickDropped": true
+                }
+            }),
+        ];
+        assert_everystate_conform_rejected("formal/app/DesktopNotifier.tla", &bad_dropped_click);
+
+        let bad_zombie_leak = vec![
+            serde_json::json!({
+                "state": {
+                    "nextId": 1,
+                    "pendingMap": [],
+                    "earlySignals": { "1": "None", "2": "None" },
+                    "clickDelivered": [],
+                    "clickDropped": false,
+                    "zombieLeaked": false
+                }
+            }),
+            serde_json::json!({ "action": "SendCallDbus", "state": { "nextId": 2 } }),
+            serde_json::json!({
+                "action": "ListenerClosed",
+                "params": [1],
+                "state": { "earlySignals": { "1": "EarlyClosed", "2": "None" } }
+            }),
+            serde_json::json!({
+                "action": "SendInsertPending",
+                "params": [1],
+                "state": { "pendingMap": [1], "zombieLeaked": true }
+            }),
+        ];
+        assert_everystate_conform_rejected("formal/app/DesktopNotifier.tla", &bad_zombie_leak);
     }
 }

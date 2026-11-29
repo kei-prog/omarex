@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Sample rate used for synthesized PipeWire raw s16le mono PCM chimes.
@@ -133,9 +134,24 @@ pub(crate) fn play_pcm_with_bin(bin: &str, args: &[&str], vol: &str, pcm: &[u8])
     }
 }
 
+fn desktop_audio_available() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("XDG_RUNTIME_DIR").is_some()
+}
+
+/// Explicit lifecycle state for [`ChimeDispatcher`].
+enum ChimeDispatcherState {
+    /// Headless, explicitly disabled, or thread spawn failed; `play()` is a zero-cost no-op.
+    Disabled,
+    /// Dedicated bounded worker thread is running and ready to play synthesized chimes.
+    Active {
+        tx: SyncSender<ChimeKind>,
+        _handle: Option<JoinHandle<()>>,
+    },
+}
+
 /// Non-blocking bounded PipeWire chime dispatcher for the UI controller.
 pub struct ChimeDispatcher {
-    tx: Option<SyncSender<ChimeKind>>,
+    state: ChimeDispatcherState,
 }
 
 impl Default for ChimeDispatcher {
@@ -147,6 +163,14 @@ impl Default for ChimeDispatcher {
 impl ChimeDispatcher {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_availability(desktop_audio_available())
+    }
+
+    #[must_use]
+    fn new_with_availability(available: bool) -> Self {
+        if !available {
+            return Self::disabled();
+        }
         let (tx, rx) = mpsc::sync_channel::<ChimeKind>(2);
         let spawn_res = std::thread::Builder::new()
             .name("omarex-chime".to_owned())
@@ -157,26 +181,51 @@ impl ChimeDispatcher {
                 }
             });
         match spawn_res {
-            Ok(_) => Self { tx: Some(tx) },
-            Err(_) => Self { tx: None },
+            Ok(handle) => Self {
+                state: ChimeDispatcherState::Active {
+                    tx,
+                    _handle: Some(handle),
+                },
+            },
+            Err(_) => Self::disabled(),
         }
     }
 
     /// Creates a no-op dispatcher for headless / test environments.
     #[must_use]
     pub fn disabled() -> Self {
-        Self { tx: None }
+        Self {
+            state: ChimeDispatcherState::Disabled,
+        }
     }
 
-    /// Enqueues a chime without blocking the UI thread if PipeWire session env vars are present.
+    /// Returns `true` when the dispatcher has an active background playback thread.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, ChimeDispatcherState::Active { .. })
+    }
+
+    /// Enqueues a chime without blocking the UI thread if the dispatcher is active.
     pub fn play(&self, kind: ChimeKind) {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none()
-            && std::env::var_os("XDG_RUNTIME_DIR").is_none()
-        {
-            return;
-        }
-        if let Some(tx) = &self.tx {
+        if let ChimeDispatcherState::Active { tx, .. } = &self.state {
             let _ = tx.try_send(kind);
+        }
+    }
+}
+
+impl Drop for ChimeDispatcher {
+    fn drop(&mut self) {
+        let prev = std::mem::replace(&mut self.state, ChimeDispatcherState::Disabled);
+        if let ChimeDispatcherState::Active {
+            tx,
+            _handle: handle,
+        } = prev
+        {
+            // Close the channel first so the worker thread wakes from `recv()` and exits promptly.
+            drop(tx);
+            if let Some(join_handle) = handle {
+                let _ = join_handle.join();
+            }
         }
     }
 }
@@ -201,5 +250,21 @@ mod tests {
                 "unexpected clipping sample {sample}"
             );
         }
+    }
+
+    #[test]
+    fn chime_dispatcher_explicit_states_disable_and_shutdown_cleanly() {
+        let disabled = ChimeDispatcher::disabled();
+        assert!(!disabled.is_active());
+        disabled.play(ChimeKind::Done);
+
+        let unavailable = ChimeDispatcher::new_with_availability(false);
+        assert!(!unavailable.is_active());
+        unavailable.play(ChimeKind::Attention);
+
+        let active = ChimeDispatcher::new_with_availability(true);
+        assert!(active.is_active());
+        // Dropping closes the sender and joins the worker thread cleanly.
+        drop(active);
     }
 }

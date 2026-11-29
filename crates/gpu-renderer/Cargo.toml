@@ -17,3 +17,7 @@ tiny-skia.workspace = true
 tracing.workspace = true
 vt-engine.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true

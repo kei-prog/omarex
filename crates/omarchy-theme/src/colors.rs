@@ -940,4 +940,245 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_rgb() -> impl Strategy<Value = Rgb> {
+            (any::<u8>(), any::<u8>(), any::<u8>()).prop_map(|(r, g, b)| Rgb::new(r, g, b))
+        }
+
+        fn arb_mode() -> impl Strategy<Value = AppearanceMode> {
+            prop_oneof![Just(AppearanceMode::Dark), Just(AppearanceMode::Light)]
+        }
+
+        fn arb_raw_colors() -> impl Strategy<Value = RawOmarchyColors> {
+            (
+                arb_mode(),
+                (
+                    arb_rgb(),
+                    arb_rgb(),
+                    proptest::option::of(arb_rgb()),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                ),
+                (
+                    proptest::option::of(arb_rgb()),
+                    arb_rgb(),
+                    arb_rgb(),
+                    proptest::option::of(arb_rgb()),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                    arb_rgb(),
+                ),
+                (
+                    arb_rgb(),
+                    arb_rgb(),
+                    proptest::array::uniform16(proptest::option::of(arb_rgb())),
+                ),
+            )
+                .prop_map(
+                    |(
+                        mode,
+                        (
+                            accent,
+                            selection,
+                            selection_foreground,
+                            muted,
+                            background,
+                            dark_background,
+                            darker_background,
+                            lighter_background,
+                            foreground,
+                            dark_foreground,
+                            light_foreground,
+                            bright_foreground,
+                        ),
+                        (
+                            cursor,
+                            red,
+                            yellow,
+                            orange,
+                            green,
+                            cyan,
+                            blue,
+                            magenta,
+                            bright_red,
+                            bright_yellow,
+                            bright_green,
+                            bright_cyan,
+                        ),
+                        (bright_blue, bright_magenta, ansi_overrides),
+                    )| RawOmarchyColors {
+                        mode,
+                        accent,
+                        selection,
+                        selection_foreground,
+                        muted,
+                        background,
+                        dark_background,
+                        darker_background,
+                        lighter_background,
+                        foreground,
+                        dark_foreground,
+                        light_foreground,
+                        bright_foreground,
+                        cursor,
+                        red,
+                        yellow,
+                        orange,
+                        green,
+                        cyan,
+                        blue,
+                        magenta,
+                        bright_red,
+                        bright_yellow,
+                        bright_green,
+                        bright_cyan,
+                        bright_blue,
+                        bright_magenta,
+                        ansi_overrides,
+                    },
+                )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// Bug class #1: arbitrary multibyte UTF-8 strings never panic in `Rgb::from_hex`.
+            #[test]
+            fn from_hex_arbitrary_utf8_never_panics(s in ".*") {
+                let res = Rgb::from_hex(&s);
+                if let Ok(rgb) = res {
+                    let roundtrip = Rgb::from_hex(&rgb.to_hex()).expect("valid hex round-trips");
+                    prop_assert_eq!(roundtrip, rgb);
+                }
+            }
+
+            /// Bug class #1: arbitrary UTF-8 strings and injected colors.toml fields never panic.
+            #[test]
+            fn from_toml_arbitrary_utf8_never_panics(
+                raw_doc in ".*",
+                bg_val in ".*",
+                fg_val in ".*",
+                accent_val in ".*",
+                mode_val in ".*",
+            ) {
+                let _ = ThemePalette::from_toml_str(&raw_doc);
+                let escaped_doc = format!(
+                    "mode = {:?}\nbackground = {:?}\nforeground = {:?}\naccent = {:?}\n",
+                    mode_val, bg_val, fg_val, accent_val
+                );
+                let _ = ThemePalette::from_toml_str(&escaped_doc);
+            }
+
+            /// Bug class #1: notification sanitizer handles arbitrary UTF-8 and strips all controls/BiDi.
+            #[test]
+            fn sanitize_notification_text_arbitrary_utf8(s in ".*") {
+                let clean = crate::sanitize_notification_text(&s);
+                for ch in clean.chars() {
+                    let code = ch as u32;
+                    prop_assert!(!ch.is_control(), "control char survived: U+{code:04X}");
+                    prop_assert!(!(0x202A..=0x202E).contains(&code));
+                    prop_assert!(!(0x2066..=0x2069).contains(&code));
+                }
+            }
+
+            /// Bug class #3: `ensure_readable_on` achieves target contrast across all RGB pairs.
+            #[test]
+            fn ensure_readable_on_meets_wcag_targets(
+                fg in arb_rgb(),
+                bg in arb_rgb(),
+                min_contrast in prop_oneof![Just(3.0_f64), Just(3.5_f64), Just(3.8_f64), Just(4.5_f64)],
+            ) {
+                let lifted = fg.ensure_readable_on(bg, min_contrast, min_contrast);
+                prop_assert!(
+                    lifted.wcag_contrast(bg) >= min_contrast - 1e-6,
+                    "lifted={lifted:?} bg={bg:?} contrast={} < {min_contrast}",
+                    lifted.wcag_contrast(bg)
+                );
+            }
+
+            /// Bug class #3: arbitrary `RawOmarchyColors` always satisfy WCAG readability bounds.
+            #[test]
+            fn raw_omarchy_colors_satisfy_wcag_bounds(raw in arb_raw_colors()) {
+                let pre_ansi = [
+                    raw.ansi_overrides[0].unwrap_or(raw.background),
+                    raw.ansi_overrides[1].unwrap_or(raw.red),
+                    raw.ansi_overrides[2].unwrap_or(raw.green),
+                    raw.ansi_overrides[3].unwrap_or(raw.yellow),
+                    raw.ansi_overrides[4].unwrap_or(raw.blue),
+                    raw.ansi_overrides[5].unwrap_or(raw.magenta),
+                    raw.ansi_overrides[6].unwrap_or(raw.cyan),
+                    raw.ansi_overrides[7].unwrap_or(raw.foreground),
+                    raw.ansi_overrides[8].unwrap_or(raw.muted),
+                    raw.ansi_overrides[9].unwrap_or(raw.bright_red),
+                    raw.ansi_overrides[10].unwrap_or(raw.bright_green),
+                    raw.ansi_overrides[11].unwrap_or(raw.bright_yellow),
+                    raw.ansi_overrides[12].unwrap_or(raw.bright_blue),
+                    raw.ansi_overrides[13].unwrap_or(raw.bright_magenta),
+                    raw.ansi_overrides[14].unwrap_or(raw.bright_cyan),
+                    raw.ansi_overrides[15].unwrap_or(raw.bright_foreground),
+                ];
+                let bg = raw.background;
+                let sidebar_bg = raw.dark_background;
+                let pre_blocked = raw.orange.unwrap_or(raw.yellow);
+
+                let pal = ThemePalette::from_raw(raw, None);
+
+                // Selection foreground vs selection background ALWAYS >= 3.0.
+                prop_assert!(
+                    pal.terminal.selection_fg.wcag_contrast(pal.terminal.selection_bg) >= 3.0,
+                    "selection contrast < 3.0"
+                );
+                // Accent foreground vs accent primary ALWAYS >= 4.5.
+                prop_assert!(
+                    pal.ui.accent_foreground.rgb().wcag_contrast(pal.ui.accent_primary.rgb()) >= 4.5,
+                    "accent contrast < 4.5"
+                );
+                // ANSI 1..=6: always >= 2.2, and if pre-lift < 2.2 then lifted to >= 3.8.
+                for idx in 1..=6 {
+                    let c = pal.terminal.ansi[idx].wcag_contrast(bg);
+                    prop_assert!(c >= 2.2 - 1e-6, "ansi[{idx}] contrast={c}");
+                    if pre_ansi[idx].wcag_contrast(bg) < 2.2 {
+                        prop_assert!(c >= 3.8 - 1e-6, "lifted ansi[{idx}] contrast={c}");
+                    }
+                }
+                // ANSI 9..=14: always >= 2.2, and if pre-lift < 2.2 then lifted to >= 4.5.
+                for idx in 9..=14 {
+                    let c = pal.terminal.ansi[idx].wcag_contrast(bg);
+                    prop_assert!(c >= 2.2 - 1e-6, "ansi[{idx}] contrast={c}");
+                    if pre_ansi[idx].wcag_contrast(bg) < 2.2 {
+                        prop_assert!(c >= 4.5 - 1e-6, "lifted ansi[{idx}] contrast={c}");
+                    }
+                }
+                // Status tokens against sidebar surface: always >= 2.2, lifted to >= 3.5 / 3.8.
+                for (name, pre, actual, target) in [
+                    ("blocked", pre_blocked, pal.ui.status_blocked.rgb(), 3.5_f64),
+                    ("working", pal.terminal.ansi[12], pal.ui.status_working.rgb(), 3.8_f64),
+                    ("error", pal.terminal.ansi[1], pal.ui.status_error.rgb(), 3.5_f64),
+                    ("done", pal.terminal.ansi[2], pal.ui.status_done.rgb(), 3.5_f64),
+                ] {
+                    let c = actual.wcag_contrast(sidebar_bg);
+                    prop_assert!(c >= 2.2 - 1e-6, "status {name} contrast={c}");
+                    if pre.wcag_contrast(sidebar_bg) < 2.2 {
+                        prop_assert!(c >= target - 1e-6, "lifted status {name} contrast={c}");
+                    }
+                }
+            }
+        }
+    }
 }

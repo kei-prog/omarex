@@ -9,20 +9,20 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::ProtoError;
-use crate::endpoint::RexEndpoint;
-use crate::transport::{RexWsStream, dial_websocket};
+use crate::endpoint::{ApiPath, RexEndpoint};
+use crate::transport::{RexWsStream, dial_websocket_path};
 use crate::types::{
     BlockCloseRequest, BlockEventRequest, BlockMethodPayload, BlockOwnershipResponse,
     CONTROL_SUBPROTOCOL, ClientActionRequest, ClientActionResponse, ClientInfo, ClientKeyRequest,
     ClientKeyResponse, ClientKeymapRequest, ClientKeymapResponse, ClientListResponse,
     ClientPerformRequest, ClientPerformResponse, ClientReplyRequest, ControlRequest,
-    CreatedWindowInfo, DataConnectRequest, DataConnectResponse, HelloMessage, HostsListResponse,
-    HostsPutRequest, HostsPutResponse, HostsRemoveRequest, HostsRemoveResponse,
+    ControlResponseBody, CreatedWindowInfo, DataConnectRequest, DataConnectResponse, HelloMessage,
+    HostsListResponse, HostsPutRequest, HostsPutResponse, HostsRemoveRequest, HostsRemoveResponse,
     IncomingControlFrame, MIN_COMPRESS_BYTES, ReconnectToken, RevisionResponse, ServerEvent,
     ServerStatus, ServerStopRequest, ServerVersionResponse, SessionAttachResponse,
     SessionBootstrapRequest, SessionBootstrapResponse, SessionCreateRequest, SessionCreateResponse,
@@ -46,6 +46,7 @@ use crate::types::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_RECONNECT_GRACE: Duration = Duration::from_secs(60);
+const PENDING_PRUNE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Configuration for [`ControlClient`].
 #[derive(Debug, Clone)]
@@ -88,6 +89,29 @@ pub enum ControlNotification {
     Event { seq: u64, event: Box<ServerEvent> },
 }
 
+/// Atomic observable connection state published by [`ControlClient`].
+///
+/// Replaces split `client_id`/`api_revision`/`last_event_seq` atomics so concurrent readers
+/// never observe torn state across a reconnect boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connected {
+        epoch: u64,
+        client_id: String,
+        api_revision: u32,
+        last_event_seq: u64,
+    },
+    Reconnecting {
+        epoch: u64,
+        attempt: u32,
+        has_resume_token: bool,
+        last_event_seq: u64,
+    },
+    Closed {
+        last_event_seq: u64,
+    },
+}
+
 /// Raw RPC success result carrying both the decoded JSON payload and server `seq` watermark.
 #[derive(Debug, Clone)]
 pub struct RpcOutcome {
@@ -97,27 +121,35 @@ pub struct RpcOutcome {
 
 struct OutboundRpc {
     id: String,
+    enqueued_epoch: u64,
     method: String,
     payload: Option<Value>,
     respond_to: oneshot::Sender<Result<RpcOutcome, ProtoError>>,
 }
 
 struct SharedState {
-    client_id: Mutex<Option<String>>,
-    api_revision: AtomicU64,
-    last_event_seq: AtomicU64,
+    status_tx: watch::Sender<ConnectionStatus>,
     session_revisions: Mutex<HashMap<String, u64>>,
     next_req_id: AtomicU64,
 }
 
 impl SharedState {
-    fn new() -> Self {
+    fn new(initial_status: ConnectionStatus) -> Self {
+        let (status_tx, _) = watch::channel(initial_status);
         Self {
-            client_id: Mutex::new(None),
-            api_revision: AtomicU64::new(0),
-            last_event_seq: AtomicU64::new(0),
+            status_tx,
             session_revisions: Mutex::new(HashMap::new()),
             next_req_id: AtomicU64::new(1),
+        }
+    }
+
+    fn status(&self) -> ConnectionStatus {
+        self.status_tx.borrow().clone()
+    }
+
+    fn clear_session_revisions(&self) {
+        if let Ok(mut map) = self.session_revisions.lock() {
+            map.clear();
         }
     }
 }
@@ -142,9 +174,7 @@ impl std::fmt::Debug for ControlClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ControlClient")
             .field("endpoint", &self.config.endpoint)
-            .field("client_id", &self.client_id())
-            .field("api_revision", &self.api_revision())
-            .field("last_event_seq", &self.last_event_seq())
+            .field("status", &self.status())
             .finish()
     }
 }
@@ -162,7 +192,8 @@ impl ControlClient {
         ),
         ProtoError,
     > {
-        let mut ws = dial_websocket(&config.endpoint, "/api/control", CONTROL_SUBPROTOCOL).await?;
+        let mut ws =
+            dial_websocket_path(&config.endpoint, ApiPath::Control, CONTROL_SUBPROTOCOL).await?;
         let welcome = perform_control_handshake(&mut ws, &config.client_info, None).await?;
         Ok(Self::spawn_with_stream(config, ws, welcome))
     }
@@ -197,13 +228,13 @@ impl ControlClient {
         let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
 
-        let state = Arc::new(SharedState::new());
-        if let Ok(mut guard) = state.client_id.lock() {
-            *guard = Some(welcome.client.id.clone());
-        }
-        state
-            .api_revision
-            .store(u64::from(welcome.api_revision), Ordering::Relaxed);
+        let initial_status = ConnectionStatus::Connected {
+            epoch: 1,
+            client_id: welcome.client.id.clone(),
+            api_revision: welcome.api_revision,
+            last_event_seq: 0,
+        };
+        let state = Arc::new(SharedState::new(initial_status));
 
         let _ = notify_tx.send(ControlNotification::Connected {
             client_id: welcome.client.id.clone(),
@@ -212,14 +243,22 @@ impl ControlClient {
             max_message_bytes: welcome.limits.max_message_bytes,
         });
 
+        let initial_session = ConnectedSession {
+            ws,
+            epoch: 1,
+            client_id: welcome.client.id.clone(),
+            api_revision: welcome.api_revision,
+            last_event_seq: 0,
+            reconnect_token: welcome.client.reconnect_token.clone(),
+            pending: HashMap::new(),
+        };
+
         let actor_config = config.clone();
         let actor_state = Arc::clone(&state);
-        let initial_token = welcome.client.reconnect_token.clone();
         tokio::spawn(async move {
             run_control_actor(
                 actor_config,
-                ws,
-                initial_token,
+                ControlActorState::Connected(initial_session),
                 priority_rx,
                 normal_rx,
                 shutdown_rx,
@@ -239,19 +278,39 @@ impl ControlClient {
         (client, welcome, notify_rx)
     }
 
-    /// Returns the server-assigned `client:<uuid>` identifier.
+    /// Returns an atomic snapshot of the current [`ConnectionStatus`].
+    pub fn status(&self) -> ConnectionStatus {
+        self.state.status()
+    }
+
+    /// Subscribes to atomic [`ConnectionStatus`] transitions.
+    pub fn subscribe_status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.state.status_tx.subscribe()
+    }
+
+    /// Returns the server-assigned `client:<uuid>` identifier while connected.
     pub fn client_id(&self) -> Option<String> {
-        self.state.client_id.lock().ok().and_then(|g| g.clone())
+        match self.state.status() {
+            ConnectionStatus::Connected { client_id, .. } => Some(client_id),
+            ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Closed { .. } => None,
+        }
     }
 
-    /// Returns the negotiated Rex API revision (target: 24).
+    /// Returns the negotiated Rex API revision (target: 24) while connected.
     pub fn api_revision(&self) -> u32 {
-        self.state.api_revision.load(Ordering::Relaxed) as u32
+        match self.state.status() {
+            ConnectionStatus::Connected { api_revision, .. } => api_revision,
+            ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Closed { .. } => 0,
+        }
     }
 
-    /// Returns the highest control `seq` observed on the active connection.
+    /// Returns the highest control `seq` observed on the active (or last closed) connection.
     pub fn last_event_seq(&self) -> u64 {
-        self.state.last_event_seq.load(Ordering::Relaxed)
+        match self.state.status() {
+            ConnectionStatus::Connected { last_event_seq, .. }
+            | ConnectionStatus::Reconnecting { last_event_seq, .. }
+            | ConnectionStatus::Closed { last_event_seq } => last_event_seq,
+        }
     }
 
     /// Returns the configured endpoint.
@@ -308,11 +367,25 @@ impl ControlClient {
         payload: Option<Value>,
         priority: bool,
     ) -> Result<RpcOutcome, ProtoError> {
+        // Fail fast while reconnecting or closed so stale RPCs never queue across sessions.
+        let enqueued_epoch = match self.state.status() {
+            ConnectionStatus::Connected { epoch, .. } => epoch,
+            ConnectionStatus::Reconnecting { .. } => {
+                return Err(ProtoError::Closed(format!(
+                    "RPC `{method}` rejected: control connection is reconnecting"
+                )));
+            }
+            ConnectionStatus::Closed { .. } => {
+                return Err(ProtoError::Closed("control connection closed".into()));
+            }
+        };
+
         let seq_id = self.state.next_req_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("omx-{seq_id}");
         let (tx, rx) = oneshot::channel();
         let req = OutboundRpc {
             id,
+            enqueued_epoch,
             method: method.to_string(),
             payload,
             respond_to: tx,
@@ -1049,6 +1122,14 @@ async fn perform_control_handshake(
                 }
                 Some(Ok(Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(cf))) => {
+                    let is_transient = cf.as_ref().is_none_or(|frame| {
+                        matches!(u16::from(frame.code), 1001 | 1006 | 1012 | 1013)
+                    });
+                    if is_transient {
+                        return Err(ProtoError::Transport(format!(
+                            "transient control WS close during handshake: {cf:?}"
+                        )));
+                    }
                     return Err(ProtoError::Closed(format!(
                         "server closed control WS during handshake: {cf:?}"
                     )));
@@ -1060,8 +1141,8 @@ async fn perform_control_handshake(
                 }
                 Some(Err(err)) => return Err(ProtoError::Transport(err.to_string())),
                 None => {
-                    return Err(ProtoError::Closed(
-                        "control WS closed before welcome".into(),
+                    return Err(ProtoError::Transport(
+                        "control WS dropped before welcome".into(),
                     ));
                 }
             }
@@ -1087,178 +1168,365 @@ async fn perform_control_handshake(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ConnectedSession {
+    ws: RexWsStream,
+    epoch: u64,
+    client_id: String,
+    api_revision: u32,
+    last_event_seq: u64,
+    reconnect_token: Option<ReconnectToken>,
+    pending: HashMap<String, oneshot::Sender<Result<RpcOutcome, ProtoError>>>,
+}
+
+/// Explicit state machine for the control WebSocket background actor (`ControlReconnect.tla`).
+enum ControlActorState {
+    Connected(ConnectedSession),
+    Reconnecting {
+        epoch: u64,
+        lost_at: Instant,
+        backoff: Duration,
+        resume_token: Option<ReconnectToken>,
+        attempt: u32,
+        last_event_seq: u64,
+    },
+    Closed {
+        reason: String,
+        last_event_seq: u64,
+    },
+}
+
+enum ConnectedExit {
+    Shutdown,
+    Disconnected { reason: String },
+}
+
+/// Returns `true` when a handshake failure is transient (timeout/transport) so a still-within-grace
+/// `reconnect_token` should be preserved rather than discarded.
+fn is_transient_handshake_error(err: &ProtoError) -> bool {
+    matches!(err, ProtoError::Timeout(_) | ProtoError::Transport(_))
+}
+
 async fn run_control_actor(
     config: ControlConfig,
-    mut ws: RexWsStream,
-    mut reconnect_token: Option<ReconnectToken>,
+    mut actor_state: ControlActorState,
     mut priority_rx: mpsc::UnboundedReceiver<OutboundRpc>,
     mut normal_rx: mpsc::UnboundedReceiver<OutboundRpc>,
     mut shutdown_rx: mpsc::UnboundedReceiver<()>,
     notify_tx: mpsc::UnboundedSender<ControlNotification>,
     state: Arc<SharedState>,
 ) {
-    let mut pending: HashMap<String, oneshot::Sender<Result<RpcOutcome, ProtoError>>> =
-        HashMap::new();
-
     loop {
-        let disconnect_reason: Option<String> = loop {
-            tokio::select! {
-                biased;
+        match actor_state {
+            ControlActorState::Connected(mut sess) => {
+                let mut prune_tick = tokio::time::interval(PENDING_PRUNE_INTERVAL);
+                prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-                // 1. Shutdown always wins immediately.
-                _ = shutdown_rx.recv() => {
-                    let _ = ws.close(Some(CloseFrame {
-                        code: CloseCode::Normal,
-                        reason: "client shutdown".into(),
-                    })).await;
-                    fail_all_pending(&mut pending, "client shutdown");
-                    let _ = notify_tx.send(ControlNotification::Disconnected {
-                        will_reconnect: false,
-                        reason: "client shutdown".into(),
-                    });
-                    return;
-                }
+                let exit = loop {
+                    tokio::select! {
+                        biased;
 
-                // 2. Unordered fast-path priority lane (`client.reply`) is ALWAYS drained before normal RPCs.
-                Some(rpc) = priority_rx.recv() => {
-                    if let Err(err) = send_rpc(&mut ws, rpc, &mut pending).await {
-                        break Some(err.to_string());
-                    }
-                }
-
-                // 3. Incoming WebSocket frames (responses, events, keepalive pings).
-                msg = ws.next_message() => {
-                    match msg {
-                        Some(Ok(Message::Text(text))) => {
-                            handle_incoming_text(
-                                text.as_str(),
-                                &mut pending,
-                                &notify_tx,
-                                &state,
-                            );
+                        // 1. Shutdown always wins immediately.
+                        _ = shutdown_rx.recv() => {
+                            let _ = sess.ws.close(Some(CloseFrame {
+                                code: CloseCode::Normal,
+                                reason: "client shutdown".into(),
+                            })).await;
+                            break ConnectedExit::Shutdown;
                         }
-                        Some(Ok(Message::Ping(data))) => {
-                            if let Err(err) = ws.send_message(Message::Pong(data)).await {
-                                break Some(format!("failed to send pong: {err}"));
+
+                        // 2. Unordered fast-path priority lane (`client.reply`) is ALWAYS drained before normal RPCs.
+                        Some(rpc) = priority_rx.recv() => {
+                            if let Err(err) = send_rpc(&mut sess, rpc).await {
+                                break ConnectedExit::Disconnected { reason: err.to_string() };
                             }
                         }
-                        Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(cf))) => {
-                            let reason = cf
-                                .as_ref()
-                                .map(|c| format!("{} {}", u16::from(c.code), c.reason))
-                                .unwrap_or_else(|| "server close".into());
-                            break Some(reason);
-                        }
-                        Some(Ok(Message::Binary(_))) => {
-                            tracing::warn!("ignoring unexpected binary frame on /api/control");
-                        }
-                        Some(Ok(Message::Frame(_))) => {}
-                        Some(Err(err)) => {
-                            break Some(err.to_string());
-                        }
-                        None => {
-                            break Some("control socket EOF".into());
-                        }
-                    }
-                }
 
-                // 4. Normal RPC lane (ordered and regular methods).
-                Some(rpc) = normal_rx.recv() => {
-                    if let Err(err) = send_rpc(&mut ws, rpc, &mut pending).await {
-                        break Some(err.to_string());
-                    }
-                }
-            }
-        };
-
-        let reason = disconnect_reason.unwrap_or_else(|| "disconnected".into());
-        fail_all_pending(&mut pending, &reason);
-
-        if !config.auto_reconnect {
-            let _ = notify_tx.send(ControlNotification::Disconnected {
-                will_reconnect: false,
-                reason,
-            });
-            return;
-        }
-
-        let _ = notify_tx.send(ControlNotification::Disconnected {
-            will_reconnect: true,
-            reason,
-        });
-
-        // Attempt automatic reconnect using `reconnect_token` within 60s grace window,
-        // falling back cleanly to a fresh session handshake if grace expires or token fails.
-        let lost_at = Instant::now();
-        let mut backoff = Duration::from_millis(200);
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx.recv() => {
-                    let _ = notify_tx.send(ControlNotification::Disconnected {
-                        will_reconnect: false,
-                        reason: "client shutdown".into(),
-                    });
-                    return;
-                }
-                _ = tokio::time::sleep(backoff) => {}
-            }
-
-            if lost_at.elapsed() >= config.reconnect_grace {
-                reconnect_token = None;
-            }
-
-            match dial_websocket(&config.endpoint, "/api/control", CONTROL_SUBPROTOCOL).await {
-                Ok(mut new_ws) => {
-                    let token_attempt = reconnect_token.clone();
-                    match perform_control_handshake(&mut new_ws, &config.client_info, token_attempt)
-                        .await
-                    {
-                        Ok(welcome) => {
-                            ws = new_ws;
-                            reconnect_token = welcome.client.reconnect_token.clone();
-                            state.last_event_seq.store(0, Ordering::Relaxed);
-                            state
-                                .api_revision
-                                .store(u64::from(welcome.api_revision), Ordering::Relaxed);
-                            if let Ok(mut guard) = state.client_id.lock() {
-                                *guard = Some(welcome.client.id.clone());
+                        // 3. Incoming WebSocket frames (responses, events, keepalive pings).
+                        msg = sess.ws.next_message() => {
+                            match msg {
+                                Some(Ok(Message::Text(text))) => {
+                                    handle_incoming_text(
+                                        text.as_str(),
+                                        &mut sess,
+                                        &notify_tx,
+                                        &state,
+                                    );
+                                }
+                                Some(Ok(Message::Ping(data))) => {
+                                    if let Err(err) = sess.ws.send_message(Message::Pong(data)).await {
+                                        break ConnectedExit::Disconnected {
+                                            reason: format!("failed to send pong: {err}"),
+                                        };
+                                    }
+                                }
+                                Some(Ok(Message::Pong(_))) => {}
+                                Some(Ok(Message::Close(cf))) => {
+                                    let reason = cf
+                                        .as_ref()
+                                        .map(|c| format!("{} {}", u16::from(c.code), c.reason))
+                                        .unwrap_or_else(|| "server close".into());
+                                    break ConnectedExit::Disconnected { reason };
+                                }
+                                Some(Ok(Message::Binary(_))) => {
+                                    tracing::warn!("ignoring unexpected binary frame on /api/control");
+                                }
+                                Some(Ok(Message::Frame(_))) => {}
+                                Some(Err(err)) => {
+                                    break ConnectedExit::Disconnected { reason: err.to_string() };
+                                }
+                                None => {
+                                    break ConnectedExit::Disconnected {
+                                        reason: "control socket EOF".into(),
+                                    };
+                                }
                             }
-                            let _ = notify_tx.send(ControlNotification::Connected {
-                                client_id: welcome.client.id,
-                                resumed: welcome.client.resumed,
-                                api_revision: welcome.api_revision,
-                                max_message_bytes: welcome.limits.max_message_bytes,
+                        }
+
+                        // 4. Normal RPC lane (ordered and regular methods).
+                        Some(rpc) = normal_rx.recv() => {
+                            if let Err(err) = send_rpc(&mut sess, rpc).await {
+                                break ConnectedExit::Disconnected { reason: err.to_string() };
+                            }
+                        }
+
+                        // 5. Periodic sweep drops timed-out/cancelled callers from `pending`.
+                        _ = prune_tick.tick() => {
+                            sess.pending.retain(|_, tx| !tx.is_closed());
+                        }
+                    }
+                };
+
+                match exit {
+                    ConnectedExit::Shutdown => {
+                        fail_all_pending(&mut sess.pending, "client shutdown");
+                        drain_outbound_with_error(
+                            &mut priority_rx,
+                            &mut normal_rx,
+                            "client shutdown",
+                        );
+                        actor_state = ControlActorState::Closed {
+                            reason: "client shutdown".into(),
+                            last_event_seq: sess.last_event_seq,
+                        };
+                    }
+                    ConnectedExit::Disconnected { reason } => {
+                        fail_all_pending(&mut sess.pending, &reason);
+                        drain_outbound_with_error(&mut priority_rx, &mut normal_rx, &reason);
+                        if !config.auto_reconnect {
+                            actor_state = ControlActorState::Closed {
+                                reason,
+                                last_event_seq: sess.last_event_seq,
+                            };
+                        } else {
+                            let has_resume_token = sess.reconnect_token.is_some();
+                            let _ = state
+                                .status_tx
+                                .send_replace(ConnectionStatus::Reconnecting {
+                                    epoch: sess.epoch,
+                                    attempt: 0,
+                                    has_resume_token,
+                                    last_event_seq: sess.last_event_seq,
+                                });
+                            let _ = notify_tx.send(ControlNotification::Disconnected {
+                                will_reconnect: true,
+                                reason,
                             });
+                            actor_state = ControlActorState::Reconnecting {
+                                epoch: sess.epoch,
+                                lost_at: Instant::now(),
+                                backoff: Duration::from_millis(200),
+                                resume_token: sess.reconnect_token,
+                                attempt: 0,
+                                last_event_seq: sess.last_event_seq,
+                            };
+                        }
+                    }
+                }
+            }
+
+            ControlActorState::Reconnecting {
+                epoch,
+                lost_at,
+                mut backoff,
+                mut resume_token,
+                mut attempt,
+                last_event_seq,
+            } => {
+                // Wait out backoff while immediately rejecting any late queued RPCs and honoring shutdown.
+                let sleep = tokio::time::sleep(backoff);
+                tokio::pin!(sleep);
+                let mut cancelled = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.recv() => {
+                            cancelled = true;
                             break;
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "control reconnect handshake failed; clearing reconnect_token for fresh retry"
-                            );
-                            reconnect_token = None;
+                        Some(rpc) = priority_rx.recv() => {
+                            let _ = rpc.respond_to.send(Err(ProtoError::Closed(
+                                "control connection reconnecting".into(),
+                            )));
                         }
+                        Some(rpc) = normal_rx.recv() => {
+                            let _ = rpc.respond_to.send(Err(ProtoError::Closed(
+                                "control connection reconnecting".into(),
+                            )));
+                        }
+                        _ = &mut sleep => break,
                     }
                 }
-                Err(err) => {
-                    tracing::debug!(error = %err, "control reconnect dial failed");
+                if cancelled {
+                    drain_outbound_with_error(&mut priority_rx, &mut normal_rx, "client shutdown");
+                    actor_state = ControlActorState::Closed {
+                        reason: "client shutdown".into(),
+                        last_event_seq,
+                    };
+                    continue;
+                }
+
+                if lost_at.elapsed() >= config.reconnect_grace {
+                    resume_token = None;
+                }
+                attempt = attempt.saturating_add(1);
+                let _ = state
+                    .status_tx
+                    .send_replace(ConnectionStatus::Reconnecting {
+                        epoch,
+                        attempt,
+                        has_resume_token: resume_token.is_some(),
+                        last_event_seq,
+                    });
+
+                // Race shutdown directly against dial + handshake so shutdown() never stalls.
+                let dial_and_handshake = async {
+                    let mut new_ws = dial_websocket_path(
+                        &config.endpoint,
+                        ApiPath::Control,
+                        CONTROL_SUBPROTOCOL,
+                    )
+                    .await?;
+                    let welcome = perform_control_handshake(
+                        &mut new_ws,
+                        &config.client_info,
+                        resume_token.clone(),
+                    )
+                    .await?;
+                    Ok::<(RexWsStream, WelcomeMessage), ProtoError>((new_ws, welcome))
+                };
+
+                let attempt_outcome = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.recv() => None,
+                    res = dial_and_handshake => Some(res),
+                };
+
+                match attempt_outcome {
+                    None => {
+                        drain_outbound_with_error(
+                            &mut priority_rx,
+                            &mut normal_rx,
+                            "client shutdown",
+                        );
+                        actor_state = ControlActorState::Closed {
+                            reason: "client shutdown".into(),
+                            last_event_seq,
+                        };
+                    }
+                    Some(Ok((new_ws, welcome))) => {
+                        // Reject any RPCs that slipped in during dial before epoch flips.
+                        drain_outbound_with_error(
+                            &mut priority_rx,
+                            &mut normal_rx,
+                            "control connection reconnected on new epoch",
+                        );
+                        if !welcome.client.resumed {
+                            // Server issued a fresh session (e.g. restart or expired grace);
+                            // clear cached view revisions so fresh rev=1 updates are never dropped.
+                            state.clear_session_revisions();
+                        }
+                        let next_epoch = epoch.saturating_add(1);
+                        let _ = state.status_tx.send_replace(ConnectionStatus::Connected {
+                            epoch: next_epoch,
+                            client_id: welcome.client.id.clone(),
+                            api_revision: welcome.api_revision,
+                            last_event_seq: 0,
+                        });
+                        let _ = notify_tx.send(ControlNotification::Connected {
+                            client_id: welcome.client.id.clone(),
+                            resumed: welcome.client.resumed,
+                            api_revision: welcome.api_revision,
+                            max_message_bytes: welcome.limits.max_message_bytes,
+                        });
+                        actor_state = ControlActorState::Connected(ConnectedSession {
+                            ws: new_ws,
+                            epoch: next_epoch,
+                            client_id: welcome.client.id,
+                            api_revision: welcome.api_revision,
+                            last_event_seq: 0,
+                            reconnect_token: welcome.client.reconnect_token,
+                            pending: HashMap::new(),
+                        });
+                    }
+                    Some(Err(err)) => {
+                        if !is_transient_handshake_error(&err) {
+                            tracing::warn!(
+                                error = %err,
+                                "control reconnect rejected; clearing reconnect_token for fresh retry"
+                            );
+                            resume_token = None;
+                        } else {
+                            tracing::debug!(
+                                error = %err,
+                                "transient control reconnect error; preserving reconnect_token within grace"
+                            );
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        actor_state = ControlActorState::Reconnecting {
+                            epoch,
+                            lost_at,
+                            backoff,
+                            resume_token,
+                            attempt,
+                            last_event_seq,
+                        };
+                    }
                 }
             }
 
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+            ControlActorState::Closed {
+                reason,
+                last_event_seq,
+            } => {
+                let _ = state
+                    .status_tx
+                    .send_replace(ConnectionStatus::Closed { last_event_seq });
+                let _ = notify_tx.send(ControlNotification::Disconnected {
+                    will_reconnect: false,
+                    reason,
+                });
+                return;
+            }
         }
     }
 }
 
-async fn send_rpc(
-    ws: &mut RexWsStream,
-    rpc: OutboundRpc,
-    pending: &mut HashMap<String, oneshot::Sender<Result<RpcOutcome, ProtoError>>>,
-) -> Result<(), ProtoError> {
+async fn send_rpc(sess: &mut ConnectedSession, rpc: OutboundRpc) -> Result<(), ProtoError> {
+    // Drop already-timed-out/cancelled callers or stale-epoch RPCs before touching the wire.
+    if rpc.respond_to.is_closed() {
+        tracing::debug!(id = %rpc.id, method = %rpc.method, "dropping canceled/timed-out RPC before send");
+        return Ok(());
+    }
+    if rpc.enqueued_epoch != sess.epoch {
+        let _ = rpc.respond_to.send(Err(ProtoError::Closed(
+            "RPC enqueued on stale control connection epoch".into(),
+        )));
+        return Ok(());
+    }
+
+    // Opportunistically prune any previously timed-out entries from `pending`.
+    sess.pending.retain(|_, tx| !tx.is_closed());
+
     let frame = ControlRequest {
         msg_type: "request",
         id: &rpc.id,
@@ -1273,9 +1541,9 @@ async fn send_rpc(
         }
     };
 
-    pending.insert(rpc.id.clone(), rpc.respond_to);
-    if let Err(err) = ws.send_message(Message::Text(text.into())).await {
-        if let Some(tx) = pending.remove(&rpc.id) {
+    sess.pending.insert(rpc.id.clone(), rpc.respond_to);
+    if let Err(err) = sess.ws.send_message(Message::Text(text.into())).await {
+        if let Some(tx) = sess.pending.remove(&rpc.id) {
             let _ = tx.send(Err(ProtoError::Transport(err.to_string())));
         }
         return Err(err);
@@ -1285,32 +1553,42 @@ async fn send_rpc(
 
 fn handle_incoming_text(
     text: &str,
-    pending: &mut HashMap<String, oneshot::Sender<Result<RpcOutcome, ProtoError>>>,
+    sess: &mut ConnectedSession,
     notify_tx: &mpsc::UnboundedSender<ControlNotification>,
     state: &Arc<SharedState>,
 ) {
     match serde_json::from_str::<IncomingControlFrame>(text) {
         Ok(IncomingControlFrame::Response(resp)) => {
-            if resp.seq > 0 {
-                state.last_event_seq.fetch_max(resp.seq, Ordering::Relaxed);
+            let resp_id = resp.id.clone();
+            let resp_seq = resp.seq;
+            if resp_seq > sess.last_event_seq {
+                sess.last_event_seq = resp_seq;
+                publish_connected_status(state, sess);
             }
-            if let Some(tx) = pending.remove(&resp.id) {
-                if let Some(err) = resp.error {
-                    let _ = tx.send(Err(ProtoError::Rpc(err)));
-                } else {
-                    let _ = tx.send(Ok(RpcOutcome {
-                        seq: resp.seq,
-                        payload: resp.payload.unwrap_or(Value::Object(Default::default())),
-                    }));
+            if let Some(tx) = sess.pending.remove(&resp_id) {
+                match resp.into_body() {
+                    Ok(ControlResponseBody::Err(err)) => {
+                        let _ = tx.send(Err(ProtoError::Rpc(err)));
+                    }
+                    Ok(ControlResponseBody::Ok(payload)) => {
+                        let _ = tx.send(Ok(RpcOutcome {
+                            seq: resp_seq,
+                            payload,
+                        }));
+                    }
+                    Err(msg) => {
+                        let _ = tx.send(Err(ProtoError::Protocol(msg.to_string())));
+                    }
                 }
             } else {
-                tracing::debug!(id = %resp.id, "received response for unknown/timed-out request");
+                tracing::debug!(id = %resp_id, "received response for unknown/timed-out request");
             }
         }
         Ok(IncomingControlFrame::Event(ev_frame)) => {
-            state
-                .last_event_seq
-                .fetch_max(ev_frame.seq, Ordering::Relaxed);
+            if ev_frame.seq > sess.last_event_seq {
+                sess.last_event_seq = ev_frame.seq;
+                publish_connected_status(state, sess);
+            }
             match ServerEvent::from_raw(ev_frame.payload) {
                 Ok(event) => {
                     let _ = notify_tx.send(ControlNotification::Event {
@@ -1332,12 +1610,38 @@ fn handle_incoming_text(
     }
 }
 
+fn publish_connected_status(state: &SharedState, sess: &ConnectedSession) {
+    let _ = state.status_tx.send_replace(ConnectionStatus::Connected {
+        epoch: sess.epoch,
+        client_id: sess.client_id.clone(),
+        api_revision: sess.api_revision,
+        last_event_seq: sess.last_event_seq,
+    });
+}
+
 fn fail_all_pending(
     pending: &mut HashMap<String, oneshot::Sender<Result<RpcOutcome, ProtoError>>>,
     reason: &str,
 ) {
     for (_, tx) in pending.drain() {
         let _ = tx.send(Err(ProtoError::Closed(reason.to_string())));
+    }
+}
+
+fn drain_outbound_with_error(
+    priority_rx: &mut mpsc::UnboundedReceiver<OutboundRpc>,
+    normal_rx: &mut mpsc::UnboundedReceiver<OutboundRpc>,
+    reason: &str,
+) {
+    while let Ok(rpc) = priority_rx.try_recv() {
+        let _ = rpc
+            .respond_to
+            .send(Err(ProtoError::Closed(reason.to_string())));
+    }
+    while let Ok(rpc) = normal_rx.try_recv() {
+        let _ = rpc
+            .respond_to
+            .send(Err(ProtoError::Closed(reason.to_string())));
     }
 }
 

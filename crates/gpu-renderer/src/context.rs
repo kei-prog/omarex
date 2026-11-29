@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
@@ -32,6 +32,16 @@ pub enum RenderError {
     DevicePoll(String),
     #[error("invalid dimensions: {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },
+    #[error("image {id} size ({bytes} bytes) exceeds VRAM cache budget ({budget} bytes)")]
+    ImageBudgetExceeded {
+        id: u64,
+        bytes: usize,
+        budget: usize,
+    },
+    #[error(
+        "glyph atlas reset mid-frame (mono_gen={mono_gen}, color_gen={color_gen}); rebuild frame and retry"
+    )]
+    AtlasResetRequired { mono_gen: u64, color_gen: u64 },
     #[error("image decode/encode error: {0}")]
     Image(String),
     #[error("SVG parse/render error: {0}")]
@@ -218,6 +228,27 @@ impl SurfaceState {
     }
 }
 
+/// Explicit mapped/unmapped lifecycle state for [`OffscreenTarget::staging_buffer`].
+///
+/// Mirrors `bufferState` in `formal/gpu/OffscreenReadback.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StagingBufferState {
+    Unmapped = 0,
+    PendingMap = 1,
+    Mapped = 2,
+}
+
+impl StagingBufferState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::PendingMap,
+            2 => Self::Mapped,
+            _ => Self::Unmapped,
+        }
+    }
+}
+
 /// Reusable offscreen RGBA8 render target + aligned readback staging buffer for PNG export & tests.
 pub struct OffscreenTarget {
     pub width: u32,
@@ -227,6 +258,7 @@ pub struct OffscreenTarget {
     pub view: wgpu::TextureView,
     pub staging_buffer: wgpu::Buffer,
     pub padded_bytes_per_row: u32,
+    staging_state: AtomicU8,
 }
 
 impl OffscreenTarget {
@@ -272,11 +304,106 @@ impl OffscreenTarget {
             view,
             staging_buffer,
             padded_bytes_per_row,
+            staging_state: AtomicU8::new(StagingBufferState::Unmapped as u8),
         })
     }
 
-    /// Encodes a GPU texture-to-buffer copy from this offscreen texture to its staging buffer.
-    pub fn encode_copy_to_staging(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// Returns the current mapped/unmapped lifecycle state of `staging_buffer`.
+    pub fn staging_state(&self) -> StagingBufferState {
+        StagingBufferState::from_u8(self.staging_state.load(Ordering::Acquire))
+    }
+
+    fn compare_exchange_state(
+        &self,
+        expected: StagingBufferState,
+        next: StagingBufferState,
+    ) -> Result<(), StagingBufferState> {
+        self.staging_state
+            .compare_exchange(
+                expected as u8,
+                next as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(StagingBufferState::from_u8)
+    }
+
+    fn set_staging_state(&self, next: StagingBufferState) {
+        self.staging_state.store(next as u8, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_staging_state(&self, next: StagingBufferState) {
+        self.set_staging_state(next);
+    }
+
+    /// Test helper exercising the real `MappedBufferGuard` RAII unmap path on early error or panic
+    /// after a genuine `wgpu::BufferSlice::map_async` + `device.poll(Wait)`.
+    #[cfg(test)]
+    pub(crate) fn test_map_and_abort_with_guard(
+        &self,
+        device: &wgpu::Device,
+        panic_while_mapped: bool,
+    ) -> Result<(), RenderError> {
+        self.compare_exchange_state(StagingBufferState::Unmapped, StagingBufferState::PendingMap)
+            .map_err(|actual| {
+                RenderError::BufferMap(format!(
+                    "offscreen staging buffer must be Unmapped (was {actual:?})"
+                ))
+            })?;
+
+        let slice = self.staging_buffer.slice(..);
+        let map_state = Arc::new(parking_lot::Mutex::new(MapCallbackState::Pending));
+        let map_state_cb = Arc::clone(&map_state);
+        let _guard = MappedBufferGuard::arm(self);
+
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            *map_state_cb.lock() = MapCallbackState::Completed(res);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|e| RenderError::DevicePoll(e.to_string()))?;
+
+        let outcome = std::mem::replace(&mut *map_state.lock(), MapCallbackState::Pending);
+        match outcome {
+            MapCallbackState::Completed(Ok(())) => {
+                self.set_staging_state(StagingBufferState::Mapped);
+            }
+            MapCallbackState::Completed(Err(e)) => {
+                _guard.disarm_after_map_error();
+                return Err(RenderError::BufferMap(e.to_string()));
+            }
+            MapCallbackState::Pending => {
+                return Err(RenderError::BufferMap(
+                    "buffer map callback did not complete".to_owned(),
+                ));
+            }
+        }
+
+        if panic_while_mapped {
+            panic!("simulated panic while staging buffer is mapped");
+        }
+        Err(RenderError::BufferMap(
+            "simulated get_mapped_range failure after map".to_owned(),
+        ))
+    }
+
+    /// Encodes a GPU texture-to-buffer copy from this offscreen texture to its staging buffer,
+    /// rejecting copies while `staging_buffer` is not `Unmapped`.
+    pub fn try_encode_copy_to_staging(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), RenderError> {
+        let state = self.staging_state();
+        if state != StagingBufferState::Unmapped {
+            return Err(RenderError::BufferMap(format!(
+                "cannot copy to offscreen staging buffer while in state {state:?}"
+            )));
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -298,10 +425,59 @@ impl OffscreenTarget {
                 depth_or_array_layers: 1,
             },
         );
+        Ok(())
+    }
+
+    /// Encodes a GPU texture-to-buffer copy from this offscreen texture to its staging buffer.
+    pub fn encode_copy_to_staging(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Err(err) = self.try_encode_copy_to_staging(encoder) {
+            warn!(error = %err, "skipped offscreen staging copy due to non-Unmapped staging buffer");
+        }
     }
 }
 
-/// Core `wgpu` context owning the instance, adapter, logical device, queue, and optional surface.
+/// Explicit callback state for `BufferSlice::map_async` (replaces split `AtomicBool` + `Mutex<Option<_>>`).
+enum MapCallbackState {
+    Pending,
+    Completed(Result<(), wgpu::BufferAsyncError>),
+}
+
+/// RAII guard armed immediately upon `slice.map_async(...)` that guarantees
+/// `staging_buffer.unmap()` and state reset to `Unmapped` on every exit path
+/// (including `device.poll` error, missing callback, `get_mapped_range` error, or panic).
+struct MappedBufferGuard<'a> {
+    target: &'a OffscreenTarget,
+    needs_unmap: bool,
+}
+
+impl<'a> MappedBufferGuard<'a> {
+    fn arm(target: &'a OffscreenTarget) -> Self {
+        Self {
+            target,
+            needs_unmap: true,
+        }
+    }
+
+    /// Disarms the `unmap()` call when `map_async` itself failed (buffer was never mapped).
+    fn disarm_after_map_error(mut self) {
+        self.needs_unmap = false;
+        self.target.set_staging_state(StagingBufferState::Unmapped);
+    }
+}
+
+impl Drop for MappedBufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.needs_unmap {
+            self.target.staging_buffer.unmap();
+            self.target.set_staging_state(StagingBufferState::Unmapped);
+        }
+    }
+}
+
+/// Device-wide `wgpu` context owning the instance, adapter, logical device, and queue.
+///
+/// Window swapchains (`SurfaceState`) are owned exclusively by [`crate::SurfaceRenderer`] or
+/// [`crate::GpuRenderer`], eliminating split-brain `Option<SurfaceState>` ownership.
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -309,7 +485,6 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub adapter_summary: AdapterSummary,
     pub target_format: wgpu::TextureFormat,
-    pub surface: Option<SurfaceState>,
 }
 
 impl GpuContext {
@@ -327,26 +502,12 @@ impl GpuContext {
             queue,
             adapter_summary,
             target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            surface: None,
         })
     }
 
-    /// Initializes a `wgpu` context bound to a window surface (Wayland / X11 via `winit`).
-    pub fn new_with_surface(
-        surface_target: impl Into<wgpu::SurfaceTarget<'static>>,
-        width: u32,
-        height: u32,
-        scale_factor: f32,
-        config: &GpuConfig,
-    ) -> Result<Self, RenderError> {
-        let (mut ctx, surface_state) =
-            Self::new_for_initial_surface(surface_target, width, height, scale_factor, config)?;
-        ctx.surface = Some(surface_state);
-        Ok(ctx)
-    }
-
-    /// Initializes a device-wide `GpuContext` alongside the first configured `SurfaceState`
-    /// without storing the `SurfaceState` inside `GpuContext`.
+    /// Initializes a device-wide `GpuContext` alongside the first configured `SurfaceState`.
+    ///
+    /// Enables Vulkan primary with GLES fallback on the unified `wgpu::Instance`.
     pub(crate) fn new_for_initial_surface(
         surface_target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
@@ -354,21 +515,20 @@ impl GpuContext {
         scale_factor: f32,
         config: &GpuConfig,
     ) -> Result<(Self, SurfaceState), RenderError> {
-        // Prefer Vulkan first; GLES fallback requires a separate instance creation if Vulkan fails.
         let target = surface_target.into();
-        let instance_vk = create_instance(wgpu::Backends::VULKAN);
-        let surface_vk = instance_vk
+        let instance = create_instance(wgpu::Backends::VULKAN | wgpu::Backends::GL);
+        let surface = instance
             .create_surface(target)
             .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
 
-        let adapter = request_adapter_for_instance(&instance_vk, Some(&surface_vk), config)
+        let adapter = request_adapter_for_instance(&instance, Some(&surface), config)
             .ok_or(RenderError::NoAdapter)?;
 
         let (device, queue, adapter_summary) = request_device(&adapter)?;
         let surface_state = SurfaceState::configure_new(
             &adapter,
             &device,
-            surface_vk,
+            surface,
             width,
             height,
             scale_factor,
@@ -378,13 +538,12 @@ impl GpuContext {
 
         Ok((
             Self {
-                instance: instance_vk,
+                instance,
                 adapter,
                 device,
                 queue,
                 adapter_summary,
                 target_format: format,
-                surface: None,
             },
             surface_state,
         ))
@@ -415,58 +574,30 @@ impl GpuContext {
         )
     }
 
-    /// Returns the active surface physical dimensions `(width, height)`, if a surface is attached.
-    pub fn surface_size(&self) -> Option<(u32, u32)> {
-        self.surface.as_ref().map(SurfaceState::size)
-    }
-
-    /// Returns the current DPI scale factor (`1.0` when headless).
-    pub fn scale_factor(&self) -> f32 {
-        self.surface.as_ref().map_or(1.0, |s| s.scale_factor)
-    }
-
-    /// Reconfigures the swapchain after window resize or HiDPI scale factor change.
-    pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
-        if let Some(surf) = self.surface.as_mut() {
-            surf.resize(&self.device, width, height, scale_factor);
-        }
-    }
-
-    /// Switches swapchain presentation mode (`Fifo` VSync vs `Mailbox` low-latency) live.
-    pub fn set_present_mode(&mut self, pref: PresentModePreference) {
-        if let Some(surf) = self.surface.as_mut() {
-            surf.set_present_mode(&self.device, pref);
-        }
-    }
-
-    /// Acquires the next swapchain texture, automatically reconfiguring on `Outdated`/`Lost`.
-    pub fn acquire_surface_frame(&mut self) -> Result<AcquiredFrame, RenderError> {
-        let Some(surf) = self.surface.as_mut() else {
-            return Err(RenderError::NoSurface);
-        };
-        surf.acquire_frame(&self.device)
-    }
-
-    /// Reconfigures the active surface using its existing settings (e.g. after a suboptimal frame).
-    pub fn reconfigure_surface(&mut self) {
-        if let Some(surf) = self.surface.as_mut() {
-            surf.reconfigure(&self.device);
-        }
-    }
-
     /// Reads tightly packed RGBA8 pixels (`width * height * 4` bytes) from an [`OffscreenTarget`]
     /// after its copy command has been submitted to `self.queue`.
+    ///
+    /// Uses an RAII [`MappedBufferGuard`] armed immediately at `map_async` so `staging_buffer`
+    /// is guaranteed to return to [`StagingBufferState::Unmapped`] on every success or error path.
     pub fn readback_offscreen(&self, target: &OffscreenTarget) -> Result<Vec<u8>, RenderError> {
-        let slice = target.staging_buffer.slice(..);
-        let ready = Arc::new(AtomicBool::new(false));
-        let map_result: Arc<parking_lot::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
-            Arc::new(parking_lot::Mutex::new(None));
+        target
+            .compare_exchange_state(StagingBufferState::Unmapped, StagingBufferState::PendingMap)
+            .map_err(|actual| {
+                RenderError::BufferMap(format!(
+                    "offscreen staging buffer must be Unmapped before readback (was {actual:?})"
+                ))
+            })?;
 
-        let ready_cb = Arc::clone(&ready);
-        let result_cb = Arc::clone(&map_result);
+        let slice = target.staging_buffer.slice(..);
+        let map_state = Arc::new(parking_lot::Mutex::new(MapCallbackState::Pending));
+        let map_state_cb = Arc::clone(&map_state);
+
+        // Arm RAII unmap guard BEFORE issuing `map_async` so `device.poll` error, incomplete
+        // callback, `get_mapped_range` error, or panic all unmap cleanly.
+        let guard = MappedBufferGuard::arm(target);
+
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            *result_cb.lock() = Some(res);
-            ready_cb.store(true, Ordering::Release);
+            *map_state_cb.lock() = MapCallbackState::Completed(res);
         });
 
         self.device
@@ -476,18 +607,18 @@ impl GpuContext {
             })
             .map_err(|e| RenderError::DevicePoll(e.to_string()))?;
 
-        if !ready.load(Ordering::Acquire) {
-            return Err(RenderError::BufferMap(
-                "buffer map callback did not complete after device poll".to_owned(),
-            ));
-        }
-
-        match map_result.lock().take() {
-            Some(Ok(())) => {}
-            Some(Err(e)) => return Err(RenderError::BufferMap(e.to_string())),
-            None => {
+        let outcome = std::mem::replace(&mut *map_state.lock(), MapCallbackState::Pending);
+        match outcome {
+            MapCallbackState::Completed(Ok(())) => {
+                target.set_staging_state(StagingBufferState::Mapped);
+            }
+            MapCallbackState::Completed(Err(e)) => {
+                guard.disarm_after_map_error();
+                return Err(RenderError::BufferMap(e.to_string()));
+            }
+            MapCallbackState::Pending => {
                 return Err(RenderError::BufferMap(
-                    "missing buffer map callback status".to_owned(),
+                    "buffer map callback did not complete after device poll".to_owned(),
                 ));
             }
         }
@@ -506,7 +637,7 @@ impl GpuContext {
         }
 
         drop(mapped);
-        target.staging_buffer.unmap();
+        drop(guard);
         Ok(rgba)
     }
 }

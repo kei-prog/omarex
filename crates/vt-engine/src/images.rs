@@ -1,13 +1,14 @@
 //! Safe Kitty Graphics Protocol placement iterator and pixel reader.
 //!
 //! Reads placements from `GhosttyRenderState` (`GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR`)
-//! and decodes/reads raw image pixels from `GhosttyKittyGraphics` so `gpu-renderer::image_pass`
-//! can cache GPU textures by `(image_id, generation)`.
+//! and decodes/reads raw image pixels from `GhosttyKittyGraphics` with verified
+//! `(screen, generation)` matching and checked `width * height * 4` pixel-buffer validation
+//! so `gpu-renderer::image_pass` can cache GPU textures safely without cross-lock TOCTOU.
 
 use std::ffi::c_void;
 use std::ptr;
 
-use crate::{Terminal, VtError, ffi};
+use crate::{ActiveScreen, RenderState, Terminal, VtError, ffi};
 
 /// Z-layer for drawing a Kitty graphics placement relative to terminal backgrounds and text.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -82,6 +83,15 @@ pub struct KittyPlacement {
     pub src_rect: PixelRect,
 }
 
+/// Verified `(screen, image_id, generation)` handle captured from a completed [`RenderState`],
+/// preventing cross-lock TOCTOU mismatches across primary/alt screen switches or image replacement.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct KittyImageRef {
+    pub screen: ActiveScreen,
+    pub image_id: u32,
+    pub generation: u64,
+}
+
 /// Pixel format stored inside `libghostty-vt` Kitty graphics storage.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum KittyPixelFormat {
@@ -92,6 +102,8 @@ pub enum KittyPixelFormat {
 }
 
 /// Owned RGBA8 pixel data for a Kitty graphics image, ready for `wgpu::Queue::write_texture`.
+///
+/// Guaranteed to satisfy `rgba8.len() == (width as usize) * (height as usize) * 4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyImagePixels {
     pub image_id: u32,
@@ -248,15 +260,45 @@ pub(crate) unsafe fn collect_render_state_placements(
     Ok(())
 }
 
-/// Reads decoded RGBA8 pixel data for `image_id` from the terminal's active screen storage.
-///
-/// Returns `Ok(None)` if the image does not exist, Kitty graphics are disabled, or
-/// its pixel payload is still pending (e.g., streaming snapshot before image payload arrived).
-pub fn read_kitty_image(
+/// Convenience helper pairing a completed [`RenderState`] with a [`KittyPlacement`] to perform
+/// a `(screen, generation)`-verified pixel read.
+pub fn read_kitty_image_for_placement(
     terminal: &Terminal,
-    image_id: u32,
+    render_state: &RenderState,
+    placement: &KittyPlacement,
+) -> Result<Option<KittyImagePixels>, VtError> {
+    let img_ref = render_state.kitty_image_ref(placement)?;
+    read_kitty_image_verified(terminal, img_ref)
+}
+
+/// Reads decoded RGBA8 pixel data for `img_ref` ONLY if the terminal's active screen AND
+/// the stored image's generation still match `img_ref`.
+///
+/// Eliminates the cross-lock TOCTOU race (`VtSnapshotRenderLifecycle.tla`) where a primary/alt
+/// screen switch or image replacement between `RenderState::start_update` and pixel upload would
+/// otherwise read pixels from the wrong screen or generation.
+pub fn read_kitty_image_verified(
+    terminal: &Terminal,
+    img_ref: KittyImageRef,
 ) -> Result<Option<KittyImagePixels>, VtError> {
     let guard = terminal.inner.lock();
+
+    let mut raw_screen: ffi::GhosttyTerminalScreen = ffi::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+    // SAFETY: `guard.raw` is locked; `raw_screen` matches `GhosttyTerminalScreen *`.
+    let rc_screen = unsafe {
+        ffi::ghostty_terminal_get(
+            guard.raw,
+            ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+            (&raw mut raw_screen).cast(),
+        )
+    };
+    if rc_screen != ffi::GHOSTTY_SUCCESS {
+        return Err(VtError::Ffi(rc_screen));
+    }
+    let current_screen = ActiveScreen::from_ffi(raw_screen);
+    if current_screen != img_ref.screen {
+        return Ok(None);
+    }
 
     let mut graphics: ffi::GhosttyKittyGraphics = ptr::null_mut();
     // SAFETY: `guard.raw` is a live `GhosttyTerminal`; `graphics` borrows from it under the lock.
@@ -275,7 +317,7 @@ pub fn read_kitty_image(
     }
 
     // SAFETY: `graphics` is borrowed from `guard.raw`, which is locked and unmutated here.
-    let image = unsafe { ffi::ghostty_kitty_graphics_image(graphics, image_id) };
+    let image = unsafe { ffi::ghostty_kitty_graphics_image(graphics, img_ref.image_id) };
     if image.is_null() {
         return Ok(None);
     }
@@ -291,6 +333,18 @@ pub fn read_kitty_image(
 
     // SAFETY: Output pointers match `kitty_graphics.h` types while `guard` holds the lock.
     unsafe {
+        let rc_gen = ffi::ghostty_kitty_graphics_image_get(
+            image,
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+            (&raw mut generation).cast(),
+        );
+        if rc_gen != ffi::GHOSTTY_SUCCESS {
+            return Err(VtError::Ffi(rc_gen));
+        }
+        if generation != img_ref.generation {
+            return Ok(None);
+        }
+
         let rc = ffi::ghostty_kitty_graphics_image_get(
             image,
             ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
@@ -317,10 +371,6 @@ pub fn read_kitty_image(
                 ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
                 (&raw mut format).cast::<c_void>(),
             ),
-            (
-                ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
-                (&raw mut generation).cast::<c_void>(),
-            ),
         ] {
             let r = ffi::ghostty_kitty_graphics_image_get(image, key, out);
             if r != ffi::GHOSTTY_SUCCESS {
@@ -333,27 +383,57 @@ pub fn read_kitty_image(
         return Ok(None);
     }
 
+    let Some(pixel_count) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+    else {
+        return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+    };
+    let Some(expected_rgba_len) = pixel_count.checked_mul(4) else {
+        return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+    };
+
     // SAFETY: `pixels.ptr` is valid for `pixels.len` bytes while `guard` holds the terminal lock.
     let raw = unsafe { std::slice::from_raw_parts(pixels.ptr, pixels.len) };
 
     let (source_format, rgba8) = match format {
-        ffi::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => (KittyPixelFormat::Rgba, raw.to_vec()),
+        ffi::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => {
+            if raw.len() != expected_rgba_len {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            }
+            (KittyPixelFormat::Rgba, raw.to_vec())
+        }
         ffi::GHOSTTY_KITTY_IMAGE_FORMAT_RGB => {
-            let mut buf = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let Some(expected_src) = pixel_count.checked_mul(3) else {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            };
+            if raw.len() != expected_src {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            }
+            let mut buf = Vec::with_capacity(expected_rgba_len);
             for &[r, g, b] in raw.as_chunks::<3>().0 {
                 buf.extend_from_slice(&[r, g, b, 255]);
             }
             (KittyPixelFormat::Rgb, buf)
         }
         ffi::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => {
-            let mut buf = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let Some(expected_src) = pixel_count.checked_mul(2) else {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            };
+            if raw.len() != expected_src {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            }
+            let mut buf = Vec::with_capacity(expected_rgba_len);
             for &[g, a] in raw.as_chunks::<2>().0 {
                 buf.extend_from_slice(&[g, g, g, a]);
             }
             (KittyPixelFormat::GrayAlpha, buf)
         }
         ffi::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => {
-            let mut buf = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            if raw.len() != pixel_count {
+                return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+            }
+            let mut buf = Vec::with_capacity(expected_rgba_len);
             for &g in raw {
                 buf.extend_from_slice(&[g, g, g, 255]);
             }
@@ -362,8 +442,13 @@ pub fn read_kitty_image(
         _ => return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE)),
     };
 
+    debug_assert_eq!(rgba8.len(), expected_rgba_len);
+    if rgba8.len() != expected_rgba_len {
+        return Err(VtError::Ffi(ffi::GHOSTTY_INVALID_VALUE));
+    }
+
     Ok(Some(KittyImagePixels {
-        image_id,
+        image_id: img_ref.image_id,
         generation,
         width,
         height,

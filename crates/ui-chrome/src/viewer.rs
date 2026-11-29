@@ -4,6 +4,7 @@
 //! backend-agnostic [`UiDrawList`] primitives and exact [`ViewerImagePlacement`] GPU quads.
 
 use std::collections::{HashMap, HashSet};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 
 use omarchy_theme::{Rgba, Theme, UiTokens};
@@ -142,6 +143,21 @@ pub enum DiffGutterKind {
     StagedModified,
 }
 
+/// Explicit git diff line kind carrying validated 1-based line numbers for each variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffLineKind {
+    Context {
+        old: NonZeroUsize,
+        new: NonZeroUsize,
+    },
+    Added {
+        new: NonZeroUsize,
+    },
+    Removed {
+        old: NonZeroUsize,
+    },
+}
+
 /// Single line inside a parsed unified git diff hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitDiffLine {
@@ -149,6 +165,42 @@ pub struct GitDiffLine {
     pub new_line: Option<usize>,
     pub kind: DiffLineKind,
     pub text: String,
+}
+
+impl GitDiffLine {
+    /// Returns the validated [`GitDiffLineKind`] if line numbers satisfy variant invariants.
+    #[must_use]
+    pub fn typed_kind(&self) -> Option<GitDiffLineKind> {
+        match self.kind {
+            DiffLineKind::Context => Some(GitDiffLineKind::Context {
+                old: NonZeroUsize::new(self.old_line?)?,
+                new: NonZeroUsize::new(self.new_line?)?,
+            }),
+            DiffLineKind::Added => Some(GitDiffLineKind::Added {
+                new: NonZeroUsize::new(self.new_line?)?,
+            }),
+            DiffLineKind::Removed => Some(GitDiffLineKind::Removed {
+                old: NonZeroUsize::new(self.old_line?)?,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn from_typed(kind: GitDiffLineKind, text: impl Into<String>) -> Self {
+        let (old_line, new_line, raw_kind) = match kind {
+            GitDiffLineKind::Context { old, new } => {
+                (Some(old.get()), Some(new.get()), DiffLineKind::Context)
+            }
+            GitDiffLineKind::Added { new } => (None, Some(new.get()), DiffLineKind::Added),
+            GitDiffLineKind::Removed { old } => (Some(old.get()), None, DiffLineKind::Removed),
+        };
+        Self {
+            old_line,
+            new_line,
+            kind: raw_kind,
+            text: text.into(),
+        }
+    }
 }
 
 /// Parsed unified diff hunk (`@@ -old_start,old_count +new_start,new_count @@`).
@@ -160,6 +212,27 @@ pub struct GitDiffHunk {
     pub new_start: usize,
     pub new_count: usize,
     pub lines: Vec<GitDiffLine>,
+}
+
+/// Scope of tracked modifications in a git working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitChangeScope {
+    StagedOnly,
+    UnstagedOnly,
+    Both,
+}
+
+/// Explicit git file status FSM (structurally prevents `Untracked` + `Staged/Unstaged` or
+/// empty `Some(GitFileDiff)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitFileStatus {
+    Clean,
+    Untracked,
+    Modified {
+        scope: GitChangeScope,
+        added_count: usize,
+        removed_count: usize,
+    },
 }
 
 /// Parsed git diff & status metadata for a tracked or untracked file.
@@ -175,6 +248,42 @@ pub struct GitFileDiff {
     /// 1-based line numbers after which lines were deleted (`0` = deleted before line 1).
     pub deleted_after_lines: HashSet<usize>,
     pub hunks: Vec<GitDiffHunk>,
+}
+
+impl GitFileDiff {
+    /// Returns the explicit [`GitFileStatus`] classification.
+    #[must_use]
+    pub const fn status(&self) -> GitFileStatus {
+        match (self.has_staged, self.has_unstaged) {
+            (true, true) => GitFileStatus::Modified {
+                scope: GitChangeScope::Both,
+                added_count: self.added_count,
+                removed_count: self.removed_count,
+            },
+            (true, false) => GitFileStatus::Modified {
+                scope: GitChangeScope::StagedOnly,
+                added_count: self.added_count,
+                removed_count: self.removed_count,
+            },
+            (false, true) => GitFileStatus::Modified {
+                scope: GitChangeScope::UnstagedOnly,
+                added_count: self.added_count,
+                removed_count: self.removed_count,
+            },
+            (false, false) => {
+                if self.is_untracked {
+                    GitFileStatus::Untracked
+                } else {
+                    GitFileStatus::Clean
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_modified(&self) -> bool {
+        matches!(self.status(), GitFileStatus::Modified { .. })
+    }
 }
 
 /// Cursor/selection endpoint in rendered viewer row & character column coordinates.
@@ -221,6 +330,34 @@ pub struct ViewerSearchMatch {
     pub source_line: Option<usize>,
 }
 
+/// Explicit search match result state (structurally enforces `active < matches.len()`
+/// and binds results to a specific `(tab_id, layout_epoch)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchResults {
+    EmptyQuery,
+    NoMatches,
+    Matched {
+        matches: Vec<ViewerSearchMatch>,
+        active: usize,
+        bound_tab_id: u64,
+        bound_layout_epoch: u64,
+    },
+}
+
+/// Explicit outer FSM for in-viewer `Ctrl+F` search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerSearchPhase {
+    Closed {
+        last_query: String,
+        case_sensitive: bool,
+    },
+    Open {
+        input: TextInput,
+        case_sensitive: bool,
+        results: SearchResults,
+    },
+}
+
 /// In-viewer `Ctrl+F` incremental search bar state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerSearchState {
@@ -229,6 +366,10 @@ pub struct ViewerSearchState {
     pub case_sensitive: bool,
     pub matches: Vec<ViewerSearchMatch>,
     pub active_match: Option<usize>,
+    /// Tab ID whose `row_map` the current `matches` were computed against (`None` when closed/unbound).
+    bound_tab_id: Option<u64>,
+    /// Layout epoch of the bound tab when `matches` were computed.
+    bound_layout_epoch: u64,
 }
 
 impl Default for ViewerSearchState {
@@ -239,8 +380,135 @@ impl Default for ViewerSearchState {
             case_sensitive: false,
             matches: Vec::new(),
             active_match: None,
+            bound_tab_id: None,
+            bound_layout_epoch: 0,
         }
     }
+}
+
+impl ViewerSearchState {
+    /// Returns the explicit [`ViewerSearchPhase`] FSM snapshot.
+    #[must_use]
+    pub fn phase(&self) -> ViewerSearchPhase {
+        if !self.open {
+            return ViewerSearchPhase::Closed {
+                last_query: self.input.text().to_owned(),
+                case_sensitive: self.case_sensitive,
+            };
+        }
+        let results = if self.input.text().is_empty() {
+            SearchResults::EmptyQuery
+        } else if self.matches.is_empty() {
+            SearchResults::NoMatches
+        } else if let Some(bound_tab_id) = self.bound_tab_id {
+            let active = self
+                .active_match
+                .map_or(0, |i| i.min(self.matches.len().saturating_sub(1)));
+            SearchResults::Matched {
+                matches: self.matches.clone(),
+                active,
+                bound_tab_id,
+                bound_layout_epoch: self.bound_layout_epoch,
+            }
+        } else {
+            SearchResults::NoMatches
+        };
+        ViewerSearchPhase::Open {
+            input: self.input.clone(),
+            case_sensitive: self.case_sensitive,
+            results,
+        }
+    }
+
+    /// Tab ID currently bound to open search results (or `None` when closed/unbound).
+    #[must_use]
+    pub const fn bound_tab_id(&self) -> Option<u64> {
+        if self.open { self.bound_tab_id } else { None }
+    }
+
+    /// Returns `true` iff search is open and its match spans were computed against `tab_id`.
+    #[must_use]
+    pub const fn is_bound_to(&self, tab_id: u64) -> bool {
+        self.open && matches!(self.bound_tab_id, Some(id) if id == tab_id)
+    }
+
+    /// Closes search and clears all stale match spans and tab binding atomically.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.matches.clear();
+        self.active_match = None;
+        self.bound_tab_id = None;
+        self.bound_layout_epoch = 0;
+    }
+
+    /// Clears stale match spans without closing the search bar (e.g. before recompute).
+    pub fn invalidate_matches(&mut self) {
+        self.matches.clear();
+        self.active_match = None;
+        self.bound_tab_id = None;
+    }
+}
+
+/// Explicit document classification for [`TextViewerState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDocKind {
+    PlainOrCode { lang: SyntaxLanguage },
+    Markdown { inline_image_count: usize },
+}
+
+/// Explicit line-wrapping and horizontal scroll mode (`Wrapped` never carries horizontal scroll).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WrapMode {
+    Wrapped,
+    Unwrapped { scroll_x: f32 },
+}
+
+/// Explicit text viewer display mode (structurally prevents `MarkdownPreview` on non-markdown
+/// and `UnifiedDiff` without a modified git diff).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextViewMode {
+    Source { wrap: WrapMode },
+    MarkdownPreview { wrap: WrapMode },
+    UnifiedDiff { wrap: WrapMode },
+}
+
+/// Explicit text selection FSM bound to a layout epoch (prevents half-populated anchor/focus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSelection {
+    None,
+    Caret {
+        pos: TextDocPos,
+        epoch: u64,
+    },
+    Range {
+        anchor: TextDocPos,
+        focus: TextDocPos,
+        epoch: u64,
+    },
+}
+
+/// Validated 1-based jump target location (forbids column without line or zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextTargetLocation {
+    pub line: NonZeroUsize,
+    pub col: Option<NonZeroUsize>,
+}
+
+/// Explicit frame-feedback layout cache separating pre-first-render estimates from measured geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextLayoutCache {
+    Estimated {
+        content_h: f32,
+        mono_cell_w: f32,
+    },
+    Measured {
+        epoch: u64,
+        body_rect: RectF,
+        viewport_h: f32,
+        content_h: f32,
+        mono_cell_w: f32,
+        row_count: usize,
+    },
 }
 
 /// Interactive state for the Text / Code / Markdown reader.
@@ -284,6 +552,8 @@ pub struct TextViewerState {
     pub cached_row_map: Vec<RenderedRowMap>,
     /// Last rendered scrollable body rect in window coordinates.
     pub last_body_rect: Option<RectF>,
+    /// Monotonic layout epoch bumped on text, mode, wrap, or measured row_map changes.
+    layout_epoch: u64,
 }
 
 impl TextViewerState {
@@ -325,6 +595,103 @@ impl TextViewerState {
             selection_focus: None,
             cached_row_map: default_row_map,
             last_body_rect: None,
+            layout_epoch: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    pub(crate) fn bump_layout_epoch(&mut self) {
+        self.layout_epoch = self.layout_epoch.saturating_add(1);
+    }
+
+    /// Returns the explicit [`TextDocKind`] classification.
+    #[must_use]
+    pub fn doc_kind(&self) -> TextDocKind {
+        if self.is_markdown {
+            TextDocKind::Markdown {
+                inline_image_count: self.inline_images.len(),
+            }
+        } else {
+            let lang = self
+                .language
+                .as_deref()
+                .map(SyntaxLanguage::from_hint)
+                .unwrap_or(SyntaxLanguage::Plain);
+            TextDocKind::PlainOrCode { lang }
+        }
+    }
+
+    /// Returns the canonical [`TextViewMode`] resolving precedence (`UnifiedDiff > MarkdownPreview > Source`).
+    #[must_use]
+    pub fn view_mode(&self) -> TextViewMode {
+        let wrap = if self.word_wrap {
+            WrapMode::Wrapped
+        } else {
+            WrapMode::Unwrapped {
+                scroll_x: if self.scroll_x.is_finite() {
+                    self.scroll_x.max(0.0)
+                } else {
+                    0.0
+                },
+            }
+        };
+        if self.diff_mode && self.git_diff.as_ref().is_some_and(GitFileDiff::is_modified) {
+            TextViewMode::UnifiedDiff { wrap }
+        } else if self.is_markdown && !self.raw_markdown {
+            TextViewMode::MarkdownPreview { wrap }
+        } else {
+            TextViewMode::Source { wrap }
+        }
+    }
+
+    /// Returns the explicit [`TextSelection`] FSM snapshot.
+    #[must_use]
+    pub fn selection(&self) -> TextSelection {
+        match (self.selection_anchor, self.selection_focus) {
+            (Some(anchor), Some(focus)) if anchor != focus => TextSelection::Range {
+                anchor,
+                focus,
+                epoch: self.layout_epoch,
+            },
+            (Some(pos), Some(_)) => TextSelection::Caret {
+                pos,
+                epoch: self.layout_epoch,
+            },
+            _ => TextSelection::None,
+        }
+    }
+
+    /// Returns the validated 1-based [`TextTargetLocation`] jump target (if any).
+    #[must_use]
+    pub fn target_location(&self) -> Option<TextTargetLocation> {
+        let line = NonZeroUsize::new(self.highlight_line?)?;
+        let col = self.highlight_col.and_then(NonZeroUsize::new);
+        Some(TextTargetLocation { line, col })
+    }
+
+    /// Returns the explicit [`TextLayoutCache`] state.
+    #[must_use]
+    pub fn layout_cache(&self) -> TextLayoutCache {
+        if let Some(body_rect) = self.last_body_rect
+            && !self.cached_row_map.is_empty()
+        {
+            TextLayoutCache::Measured {
+                epoch: self.layout_epoch,
+                body_rect,
+                viewport_h: self.last_viewport_h,
+                content_h: self.last_content_h,
+                mono_cell_w: self.mono_cell_w,
+                row_count: self.cached_row_map.len(),
+            }
+        } else {
+            TextLayoutCache::Estimated {
+                content_h: self.last_content_h,
+                mono_cell_w: self.mono_cell_w,
+            }
         }
     }
 
@@ -333,12 +700,23 @@ impl TextViewerState {
         self.file_size_bytes = Some(self.text.len() as u64);
         self.lines = split_lines_owned(&self.text);
         self.recompute_syntax_tokens();
+        if let Some(hl) = self.highlight_line {
+            let max_line = self.lines.len().max(1);
+            if hl == 0 || hl > max_line {
+                self.highlight_line = Some(hl.clamp(1, max_line));
+                self.highlight_col = None;
+            }
+        }
         if !self.is_markdown && !self.diff_mode {
             self.last_content_h = estimate_text_content_height(self.lines.len());
             self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+            self.cached_row_map = build_default_row_map(&self.lines, self.mono_cell_w);
+        } else if !self.diff_mode {
+            // Markdown formatted heights are resolved on next render; provide baseline row_map for search.
+            self.cached_row_map = build_default_row_map(&self.lines, self.mono_cell_w);
         }
-        self.cached_row_map = build_default_row_map(&self.lines, self.mono_cell_w);
         self.clear_selection();
+        self.bump_layout_epoch();
     }
 
     pub fn set_language(&mut self, language: Option<String>) {
@@ -360,28 +738,23 @@ impl TextViewerState {
     }
 
     pub fn set_git_diff(&mut self, diff: Option<GitFileDiff>) {
-        if diff
-            .as_ref()
-            .is_none_or(|d| !d.has_staged && !d.has_unstaged)
-        {
+        if diff.as_ref().is_none_or(|d| !d.is_modified()) {
             self.diff_mode = false;
         }
         self.git_diff = diff;
+        self.bump_layout_epoch();
     }
 
     pub fn toggle_diff_mode(&mut self) -> bool {
-        if self
-            .git_diff
-            .as_ref()
-            .is_some_and(|d| d.has_staged || d.has_unstaged)
-        {
+        if self.git_diff.as_ref().is_some_and(GitFileDiff::is_modified) {
             self.diff_mode = !self.diff_mode;
             self.clear_selection();
+            self.bump_layout_epoch();
             if self.diff_mode {
-                let max_chars = ((self.last_body_rect.map_or(600.0, |r| r.w) - 100.0)
-                    / self.mono_cell_w.max(4.0))
-                .floor()
-                .max(16.0) as usize;
+                let cell_w = self.mono_cell_w.max(4.0);
+                let max_chars = ((self.last_body_rect.map_or(600.0, |r| r.w) - 100.0) / cell_w)
+                    .floor()
+                    .max(16.0) as usize;
                 let diff_rows = self
                     .git_diff
                     .as_ref()
@@ -390,25 +763,40 @@ impl TextViewerState {
                 let mut y_cursor = 10.0f32;
                 let mut target_y: Option<f32> = None;
                 let mut nearest_y: Option<(usize, f32)> = None;
+                let mut diff_row_map = Vec::with_capacity(diff_rows.len());
                 for row in &diff_rows {
-                    let row_h = match row {
-                        TextRenderRow::DiffHunkHeader { .. } => TEXT_LINE_HEIGHT + 2.0,
-                        _ => TEXT_LINE_HEIGHT,
+                    let (row_h, plain_text, src_line) = match row {
+                        TextRenderRow::DiffHunkHeader { text } => {
+                            (TEXT_LINE_HEIGHT + 2.0, text.clone(), None)
+                        }
+                        TextRenderRow::DiffCodeLine { new_line, text, .. } => {
+                            if let Some(target) = self.highlight_line
+                                && let Some(nl) = new_line
+                            {
+                                if *nl == target && target_y.is_none() {
+                                    target_y = Some(y_cursor);
+                                }
+                                let dist = nl.abs_diff(target);
+                                if nearest_y.is_none_or(|(best_d, _)| dist < best_d) {
+                                    nearest_y = Some((dist, y_cursor));
+                                }
+                            }
+                            (TEXT_LINE_HEIGHT, text.clone(), *new_line)
+                        }
+                        _ => (TEXT_LINE_HEIGHT, String::new(), None),
                     };
-                    if let TextRenderRow::DiffCodeLine { new_line, .. } = row
-                        && let Some(target) = self.highlight_line
-                        && let Some(nl) = new_line
-                    {
-                        if *nl == target && target_y.is_none() {
-                            target_y = Some(y_cursor);
-                        }
-                        let dist = nl.abs_diff(target);
-                        if nearest_y.is_none_or(|(best_d, _)| dist < best_d) {
-                            nearest_y = Some((dist, y_cursor));
-                        }
-                    }
+                    diff_row_map.push(RenderedRowMap {
+                        content_y: y_cursor,
+                        height: row_h,
+                        text_x: 76.0,
+                        cell_w,
+                        plain_text,
+                        source_line: src_line,
+                        is_mono: true,
+                    });
                     y_cursor += row_h;
                 }
+                self.cached_row_map = diff_row_map;
                 self.last_content_h = (y_cursor + 16.0).max(self.last_viewport_h);
                 if self.highlight_line.is_some()
                     && let Some(ty) = target_y.or_else(|| nearest_y.map(|(_, y)| y))
@@ -549,6 +937,7 @@ impl TextViewerState {
         }
         if let Some(src_line) = row.source_line {
             self.highlight_line = Some(src_line);
+            self.highlight_col = None;
         }
     }
 
@@ -656,11 +1045,16 @@ impl TextViewerState {
         let Some(body) = self.last_body_rect else {
             return Vec::new();
         };
+        if self.cached_row_map.is_empty() {
+            return Vec::new();
+        }
         let mut rects = Vec::new();
         let r_start = start.row.min(self.cached_row_map.len().saturating_sub(1));
         let r_end = end.row.min(self.cached_row_map.len().saturating_sub(1));
         for r_idx in r_start..=r_end {
-            let row = &self.cached_row_map[r_idx];
+            let Some(row) = self.cached_row_map.get(r_idx) else {
+                break;
+            };
             let y = body.y + row.content_y - self.scroll_y;
             if y + row.height < body.y || y > body.bottom() {
                 continue;
@@ -747,6 +1141,13 @@ fn word_bounds_at_char_col(text: &str, col: usize) -> (usize, usize) {
     }
 }
 
+/// Explicit zoom/pan viewport FSM (structurally forbids pan offsets in `FitToCanvas` mode).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaViewportMode {
+    FitToCanvas,
+    Manual { zoom: f32, pan_offset: (f32, f32) },
+}
+
 /// Shared zoom, fit, and pan state for interactive image and video viewports.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MediaViewportState {
@@ -769,24 +1170,77 @@ impl Default for MediaViewportState {
 }
 
 impl MediaViewportState {
+    /// Returns the explicit [`MediaViewportMode`] FSM view.
+    #[must_use]
+    pub fn mode(&self) -> MediaViewportMode {
+        if self.fit_mode {
+            MediaViewportMode::FitToCanvas
+        } else {
+            let zoom = if self.zoom.is_finite() {
+                self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+            } else {
+                1.0
+            };
+            let px = if self.pan_offset.0.is_finite() {
+                self.pan_offset.0
+            } else {
+                0.0
+            };
+            let py = if self.pan_offset.1.is_finite() {
+                self.pan_offset.1
+            } else {
+                0.0
+            };
+            MediaViewportMode::Manual {
+                zoom,
+                pan_offset: (px, py),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn from_mode(mode: MediaViewportMode) -> Self {
+        match mode {
+            MediaViewportMode::FitToCanvas => Self::default(),
+            MediaViewportMode::Manual { zoom, pan_offset } => Self {
+                zoom: if zoom.is_finite() {
+                    zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+                } else {
+                    1.0
+                },
+                fit_mode: false,
+                pan_offset: (
+                    if pan_offset.0.is_finite() {
+                        pan_offset.0
+                    } else {
+                        0.0
+                    },
+                    if pan_offset.1.is_finite() {
+                        pan_offset.1
+                    } else {
+                        0.0
+                    },
+                ),
+            },
+        }
+    }
+
     /// Computes the effective scale factor for `(media_w, media_h)` inside `canvas`.
     #[must_use]
     pub fn effective_zoom(&self, media_w: u32, media_h: u32, canvas: RectF) -> f32 {
-        if self.fit_mode {
-            compute_fit_zoom(media_w, media_h, canvas)
-        } else if self.zoom.is_finite() {
-            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
-        } else {
-            1.0
+        match self.mode() {
+            MediaViewportMode::FitToCanvas => compute_fit_zoom(media_w, media_h, canvas),
+            MediaViewportMode::Manual { zoom, .. } => zoom,
         }
     }
 
     /// Steps zoom in by [`ZOOM_STEP_FACTOR`], exiting `fit_mode` smoothly from the current visual scale.
     pub fn zoom_in(&mut self, media_w: u32, media_h: u32, canvas: Option<RectF>) {
-        let base = if self.fit_mode {
-            canvas.map_or(self.zoom, |c| compute_fit_zoom(media_w, media_h, c))
-        } else {
-            self.zoom
+        let base = match self.mode() {
+            MediaViewportMode::FitToCanvas => {
+                canvas.map_or(1.0, |c| compute_fit_zoom(media_w, media_h, c))
+            }
+            MediaViewportMode::Manual { zoom, .. } => zoom,
         };
         self.fit_mode = false;
         self.zoom = (base * ZOOM_STEP_FACTOR).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -797,10 +1251,11 @@ impl MediaViewportState {
 
     /// Steps zoom out by [`ZOOM_STEP_FACTOR`], exiting `fit_mode` smoothly from the current visual scale.
     pub fn zoom_out(&mut self, media_w: u32, media_h: u32, canvas: Option<RectF>) {
-        let base = if self.fit_mode {
-            canvas.map_or(self.zoom, |c| compute_fit_zoom(media_w, media_h, c))
-        } else {
-            self.zoom
+        let base = match self.mode() {
+            MediaViewportMode::FitToCanvas => {
+                canvas.map_or(1.0, |c| compute_fit_zoom(media_w, media_h, c))
+            }
+            MediaViewportMode::Manual { zoom, .. } => zoom,
         };
         self.fit_mode = false;
         self.zoom = (base / ZOOM_STEP_FACTOR).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -816,15 +1271,20 @@ impl MediaViewportState {
         self.pan_offset = (0.0, 0.0);
     }
 
-    /// Enables automatic Fit-to-Viewport mode and resets pan to center.
+    /// Enables automatic Fit-to-Viewport mode and resets pan/zoom cleanly.
     pub fn zoom_fit(&mut self) {
         self.fit_mode = true;
+        self.zoom = 1.0;
         self.pan_offset = (0.0, 0.0);
     }
 
-    /// Translates the viewport by `(dx, dy)` logical pixels and clamps to valid pan limits.
+    /// Translates the viewport by `(dx, dy)` logical pixels in Manual mode and clamps to valid pan limits.
+    /// No-op in `FitToCanvas` mode so hidden pan offsets never accumulate and leak into manual zoom.
     pub fn pan_by(&mut self, dx: f32, dy: f32, media_w: u32, media_h: u32, canvas: Option<RectF>) {
-        if !dx.is_finite() || !dy.is_finite() {
+        if self.fit_mode || !dx.is_finite() || !dy.is_finite() {
+            if self.fit_mode {
+                self.pan_offset = (0.0, 0.0);
+            }
             return;
         }
         self.pan_offset.0 += dx;
@@ -837,6 +1297,10 @@ impl MediaViewportState {
     /// Clamps `pan_offset` so media edges never detach from the viewport interior when zoomed in,
     /// and stays centered along any axis where the media fits inside `canvas`.
     pub fn clamp_pan(&mut self, media_w: u32, media_h: u32, canvas: RectF) {
+        if self.fit_mode {
+            self.pan_offset = (0.0, 0.0);
+            return;
+        }
         let scale = self.effective_zoom(media_w, media_h, canvas);
         let disp_w = media_w as f32 * scale;
         let disp_h = media_h as f32 * scale;
@@ -942,6 +1406,14 @@ pub fn compute_media_placement(
     })
 }
 
+/// Validated GPU image surface (forbids `0` texture key or `0×0` dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSurface {
+    pub texture_key: NonZeroU64,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
+}
+
 /// Interactive state for the Image Viewer tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageViewerState {
@@ -980,6 +1452,16 @@ impl ImageViewerState {
         }
     }
 
+    /// Returns the validated GPU [`ImageSurface`] (`None` when texture key or dimensions are 0).
+    #[must_use]
+    pub fn surface(&self) -> Option<ImageSurface> {
+        Some(ImageSurface {
+            texture_key: NonZeroU64::new(self.texture_key)?,
+            width: NonZeroU32::new(self.width)?,
+            height: NonZeroU32::new(self.height)?,
+        })
+    }
+
     /// Formats metadata string like `"1920×1080 · PNG · 412 KB"`.
     #[must_use]
     pub fn metadata_summary(&self) -> String {
@@ -992,6 +1474,33 @@ impl ImageViewerState {
         }
         parts.join(" · ")
     }
+}
+
+/// Explicit video frame decode surface FSM (replaces `texture_key == 0` sentinel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFrameSurface {
+    PendingFirstFrame,
+    Decoded {
+        texture_key: NonZeroU64,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    },
+}
+
+/// Explicit media transport playback FSM (adds `Ended` so finished non-looping media
+/// renders Play instead of Pause).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStatus {
+    Paused,
+    Playing,
+    Ended,
+}
+
+/// Bundled layout metrics for media tabs with both a stage/waveform rect and seek bar rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaTimelineLayout {
+    pub primary_rect: RectF,
+    pub seek_bar_rect: RectF,
 }
 
 /// Interactive state for the Video Player tab.
@@ -1044,6 +1553,48 @@ impl VideoViewerState {
             viewport: MediaViewportState::default(),
             last_canvas_rect: None,
             last_seek_bar_rect: None,
+        }
+    }
+
+    #[must_use]
+    pub fn surface(&self) -> VideoFrameSurface {
+        match (
+            NonZeroU64::new(self.texture_key),
+            NonZeroU32::new(self.width),
+            NonZeroU32::new(self.height),
+        ) {
+            (Some(texture_key), Some(width), Some(height)) => VideoFrameSurface::Decoded {
+                texture_key,
+                width,
+                height,
+            },
+            _ => VideoFrameSurface::PendingFirstFrame,
+        }
+    }
+
+    #[must_use]
+    pub fn playback_status(&self) -> PlaybackStatus {
+        let at_eof = !self.looping
+            && self.duration_secs > 0.0
+            && self.position_secs.is_finite()
+            && self.position_secs >= self.duration_secs;
+        if at_eof {
+            PlaybackStatus::Ended
+        } else if self.playing {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        }
+    }
+
+    #[must_use]
+    pub const fn layout(&self) -> Option<MediaTimelineLayout> {
+        match (self.last_canvas_rect, self.last_seek_bar_rect) {
+            (Some(primary_rect), Some(seek_bar_rect)) => Some(MediaTimelineLayout {
+                primary_rect,
+                seek_bar_rect,
+            }),
+            _ => None,
         }
     }
 
@@ -1183,6 +1734,37 @@ impl AudioViewerState {
     }
 
     #[must_use]
+    pub fn playback_status(&self) -> PlaybackStatus {
+        let at_eof = !self.looping
+            && self.duration_secs > 0.0
+            && self.position_secs.is_finite()
+            && self.position_secs >= self.duration_secs;
+        if at_eof {
+            PlaybackStatus::Ended
+        } else if self.playing {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        }
+    }
+
+    #[must_use]
+    pub fn non_empty_warning(&self) -> Option<&str> {
+        self.warning_banner.as_deref().filter(|w| !w.is_empty())
+    }
+
+    #[must_use]
+    pub const fn layout(&self) -> Option<MediaTimelineLayout> {
+        match (self.last_waveform_rect, self.last_seek_bar_rect) {
+            (Some(primary_rect), Some(seek_bar_rect)) => Some(MediaTimelineLayout {
+                primary_rect,
+                seek_bar_rect,
+            }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn progress_fraction(&self) -> f32 {
         if self.duration_secs <= 0.0 || !self.position_secs.is_finite() {
             return 0.0;
@@ -1238,6 +1820,47 @@ impl AudioViewerState {
     }
 }
 
+/// Validated 1-based PDF page bounds (`1 <= current <= total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageBounds {
+    pub current: NonZeroUsize,
+    pub total: NonZeroUsize,
+}
+
+impl PageBounds {
+    #[must_use]
+    pub fn new(current: usize, total: usize) -> Self {
+        let total = NonZeroUsize::new(total.max(1)).unwrap_or(NonZeroUsize::MIN);
+        let clamped = current.clamp(1, total.get());
+        let current = NonZeroUsize::new(clamped).unwrap_or(NonZeroUsize::MIN);
+        Self { current, total }
+    }
+}
+
+/// Explicit PDF page presentation surface (eliminates `texture_key == 0` sentinel ambiguity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfPageSurface {
+    Rasterized {
+        texture_key: NonZeroU64,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    },
+    TextFallback {
+        notice: String,
+    },
+}
+
+/// Explicit async PDF page load FSM with monotonic `request_gen` rejecting out-of-order completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfPageLoadState {
+    #[default]
+    Idle,
+    Loading {
+        requested_page: NonZeroUsize,
+        request_gen: u64,
+    },
+}
+
 /// Interactive state for the PDF Document Viewer tab (rasterized page + zoom/pan + page navigation).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfViewerState {
@@ -1252,6 +1875,8 @@ pub struct PdfViewerState {
     pub loading_page: bool,
     pub fallback_notice: Option<String>,
     pub last_canvas_rect: Option<RectF>,
+    load_state: PdfPageLoadState,
+    next_load_gen: u64,
 }
 
 impl PdfViewerState {
@@ -1265,11 +1890,11 @@ impl PdfViewerState {
         file_size_bytes: Option<u64>,
         page_text: Option<String>,
     ) -> Self {
-        let count = page_count.max(1);
+        let bounds = PageBounds::new(current_page, page_count);
         Self {
             texture_key,
-            current_page: current_page.clamp(1, count),
-            page_count: count,
+            current_page: bounds.current.get(),
+            page_count: bounds.total.get(),
             page_width,
             page_height,
             viewport: MediaViewportState::default(),
@@ -1278,12 +1903,107 @@ impl PdfViewerState {
             loading_page: false,
             fallback_notice: None,
             last_canvas_rect: None,
+            load_state: PdfPageLoadState::Idle,
+            next_load_gen: 1,
         }
     }
 
     #[must_use]
+    pub fn page_bounds(&self) -> PageBounds {
+        PageBounds::new(self.current_page, self.page_count)
+    }
+
+    #[must_use]
+    pub fn surface(&self) -> PdfPageSurface {
+        match (
+            NonZeroU64::new(self.texture_key),
+            NonZeroU32::new(self.page_width),
+            NonZeroU32::new(self.page_height),
+        ) {
+            (Some(texture_key), Some(width), Some(height)) => PdfPageSurface::Rasterized {
+                texture_key,
+                width,
+                height,
+            },
+            _ => PdfPageSurface::TextFallback {
+                notice: self
+                    .fallback_notice
+                    .clone()
+                    .unwrap_or_else(|| "PDF text preview (raster page unavailable)".to_owned()),
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn load_state(&self) -> PdfPageLoadState {
+        if self.loading_page {
+            match self.load_state {
+                PdfPageLoadState::Loading { .. } => self.load_state,
+                PdfPageLoadState::Idle => PdfPageLoadState::Loading {
+                    requested_page: match NonZeroUsize::new(self.current_page) {
+                        Some(p) => p,
+                        None => NonZeroUsize::MIN,
+                    },
+                    request_gen: 0,
+                },
+            }
+        } else {
+            PdfPageLoadState::Idle
+        }
+    }
+
+    /// Starts an async page rasterization request and returns its monotonic `request_gen`.
+    pub fn begin_page_load(&mut self, page: usize) -> u64 {
+        let bounds = PageBounds::new(page, self.page_count);
+        let gen_id = self.next_load_gen;
+        self.next_load_gen = self.next_load_gen.saturating_add(1);
+        self.loading_page = true;
+        self.load_state = PdfPageLoadState::Loading {
+            requested_page: bounds.current,
+            request_gen: gen_id,
+        };
+        gen_id
+    }
+
+    /// Applies a completed page rasterization iff a load is currently in flight AND `request_gen`
+    /// matches the active load generation (rejecting both mismatched and late post-`Idle` arrivals).
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_page_load(
+        &mut self,
+        request_gen: u64,
+        texture_key: u64,
+        current_page: usize,
+        page_count: usize,
+        page_width: u32,
+        page_height: u32,
+        page_text: Option<String>,
+        fallback_notice: Option<String>,
+    ) -> bool {
+        match self.load_state {
+            PdfPageLoadState::Loading {
+                request_gen: expected,
+                ..
+            } if expected == request_gen => {}
+            _ => return false,
+        }
+        let bounds = PageBounds::new(current_page, page_count);
+        self.texture_key = texture_key;
+        self.current_page = bounds.current.get();
+        self.page_count = bounds.total.get();
+        self.page_width = page_width;
+        self.page_height = page_height;
+        self.page_text = page_text;
+        self.fallback_notice = fallback_notice;
+        self.loading_page = false;
+        self.load_state = PdfPageLoadState::Idle;
+        self.viewport.pan_offset = (0.0, 0.0);
+        true
+    }
+
+    #[must_use]
     pub fn metadata_summary(&self) -> String {
-        let mut parts = vec![format!("{} pages", self.page_count)];
+        let bounds = self.page_bounds();
+        let mut parts = vec![format!("{} pages", bounds.total)];
         if self.page_width > 0 && self.page_height > 0 {
             parts.push(format!("{}×{}", self.page_width, self.page_height));
         }
@@ -1330,6 +2050,67 @@ impl ViewerContent {
     }
 }
 
+/// Non-empty tab list enforcing `active < tabs.len()` by construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NonEmptyTabs {
+    tabs: Vec<ViewerTab>,
+    active: usize,
+}
+
+impl NonEmptyTabs {
+    #[must_use]
+    pub fn new(tabs: Vec<ViewerTab>, active: usize) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+        let active = active.min(tabs.len() - 1);
+        Some(Self { tabs, active })
+    }
+
+    #[must_use]
+    pub fn tabs(&self) -> &[ViewerTab] {
+        &self.tabs
+    }
+
+    #[must_use]
+    pub const fn active_index(&self) -> usize {
+        self.active
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> &ViewerTab {
+        &self.tabs[self.active]
+    }
+}
+
+/// Tab collection FSM (`Empty` or `NonEmpty` with guaranteed in-bounds `active`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ViewerTabs {
+    #[default]
+    Empty,
+    NonEmpty(NonEmptyTabs),
+}
+
+/// Docked vs maximized viewer layout FSM.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewerLayout {
+    Docked { split_ratio: f32 },
+    Maximized { restore_ratio: f32 },
+}
+
+/// Explicit viewer pane FSM (structurally prevents `Open` with 0 tabs or `Closed` while `Maximized`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewerPaneState {
+    Closed {
+        remembered: ViewerTabs,
+        split_ratio: f32,
+    },
+    Open {
+        layout: ViewerLayout,
+        tabs: NonEmptyTabs,
+    },
+}
+
 /// Single open document/media tab inside the docked right-hand Viewer Pane.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerTab {
@@ -1339,6 +2120,9 @@ pub struct ViewerTab {
     pub remote_host: Option<String>,
     pub kind: ViewerTabKind,
     pub content: ViewerContent,
+    /// Monotonic load generation token bumped on every `open_loading_tab` / `open_or_focus_tab`
+    /// so stale async loads cannot clobber newer tab content.
+    load_gen: u64,
 }
 
 impl ViewerTab {
@@ -1359,7 +2143,20 @@ impl ViewerTab {
             remote_host,
             kind,
             content,
+            load_gen: 1,
         }
+    }
+
+    /// Returns the derived [`ViewerTabKind`] from `(&self.content, &self.path)`.
+    #[must_use]
+    pub fn resolved_kind(&self) -> ViewerTabKind {
+        self.content.inferred_kind(&self.path)
+    }
+
+    /// Returns the monotonic load generation token for this tab.
+    #[must_use]
+    pub const fn load_gen(&self) -> u64 {
+        self.load_gen
     }
 
     #[must_use]
@@ -1484,15 +2281,72 @@ impl ViewerState {
         }
     }
 
+    /// Returns the explicit [`ViewerPaneState`] FSM snapshot.
+    #[must_use]
+    pub fn pane_state(&self) -> ViewerPaneState {
+        let split_ratio = clamp_viewer_ratio(self.split_ratio);
+        match NonEmptyTabs::new(self.tabs.clone(), self.active_tab) {
+            Some(tabs) if self.open => {
+                let layout = if self.maximized {
+                    ViewerLayout::Maximized {
+                        restore_ratio: split_ratio,
+                    }
+                } else {
+                    ViewerLayout::Docked { split_ratio }
+                };
+                ViewerPaneState::Open { layout, tabs }
+            }
+            Some(tabs) => ViewerPaneState::Closed {
+                remembered: ViewerTabs::NonEmpty(tabs),
+                split_ratio,
+            },
+            None => ViewerPaneState::Closed {
+                remembered: ViewerTabs::Empty,
+                split_ratio,
+            },
+        }
+    }
+
+    fn apply_mono_cell_w(&self, content: &mut ViewerContent) {
+        if let ViewerContent::Text(txt) = content
+            && self.mono_cell_w.is_finite()
+            && self.mono_cell_w > 1.0
+        {
+            txt.mono_cell_w = self.mono_cell_w;
+        }
+    }
+
+    /// Synchronizes `self.search` after any tab switch, tab close, pane close, or content swap.
+    ///
+    /// - If pane is closed or active tab is non-Text: closes search & clears stale matches.
+    /// - If active tab is Text and search is open: clears old tab's matches and recomputes for the
+    ///   newly active tab so Tab A's byte offsets can NEVER be applied onto Tab B.
+    fn sync_search_after_tab_change(&mut self) {
+        if !self.open {
+            self.search.close();
+            return;
+        }
+        let is_text = self
+            .active_tab()
+            .is_some_and(|t| matches!(t.content, ViewerContent::Text(_)));
+        if !is_text {
+            self.search.close();
+        } else if self.search.open {
+            self.search.invalidate_matches();
+            self.recompute_search();
+        }
+    }
+
     /// Opens a tab for `(path, remote_host)` or focuses & updates it if already open.
     /// Returns the stable `tab_id`.
     pub fn open_or_focus_tab(
         &mut self,
         path: impl Into<String>,
         remote_host: Option<String>,
-        content: ViewerContent,
+        mut content: ViewerContent,
     ) -> u64 {
         let path = path.into();
+        self.apply_mono_cell_w(&mut content);
         if let Some(idx) = self
             .tabs
             .iter()
@@ -1500,10 +2354,15 @@ impl ViewerState {
         {
             self.active_tab = idx;
             self.open = true;
-            let tab = &mut self.tabs[idx];
-            tab.kind = content.inferred_kind(&tab.path);
-            tab.content = content;
-            return tab.id;
+            let id = {
+                let tab = &mut self.tabs[idx];
+                tab.load_gen = tab.load_gen.saturating_add(1);
+                tab.kind = content.inferred_kind(&tab.path);
+                tab.content = content;
+                tab.id
+            };
+            self.sync_search_after_tab_change();
+            return id;
         }
 
         let id = self.next_tab_id;
@@ -1512,39 +2371,63 @@ impl ViewerState {
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.open = true;
+        self.sync_search_after_tab_change();
         id
     }
 
-    /// Opens or focuses a tab in `Loading` state while an async local/remote fetch is in flight.
-    pub fn open_loading_tab(
+    /// Opens or focuses a tab in `Loading` state and returns `(tab_id, load_gen)` so callers
+    /// can pair async completions with [`Self::set_tab_content_for_gen`] and reject stale loads.
+    pub fn open_loading_tab_with_gen(
         &mut self,
         path: impl Into<String>,
         remote_host: Option<String>,
         label: impl Into<String>,
-    ) -> u64 {
-        self.open_or_focus_tab(
+    ) -> (u64, u64) {
+        let id = self.open_or_focus_tab(
             path,
             remote_host,
             ViewerContent::Loading {
                 label: label.into(),
             },
-        )
+        );
+        let gen_id = self.tab_by_id(id).map_or(1, ViewerTab::load_gen);
+        (id, gen_id)
     }
 
-    /// Replaces the content of an existing tab by `tab_id`. Returns `false` if not found.
-    pub fn set_tab_content(&mut self, tab_id: u64, content: ViewerContent) -> bool {
-        let Some(tab) = self.tab_by_id_mut(tab_id) else {
+    /// Replaces tab content iff `tab_id` exists AND `load_gen` matches the tab's current
+    /// generation token (preventing older in-flight async loads from clobbering newer content).
+    pub fn set_tab_content_for_gen(
+        &mut self,
+        tab_id: u64,
+        load_gen: u64,
+        mut content: ViewerContent,
+    ) -> bool {
+        self.apply_mono_cell_w(&mut content);
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return false;
         };
+        if self.tabs[idx].load_gen != load_gen {
+            return false;
+        }
+        let tab = &mut self.tabs[idx];
         tab.kind = content.inferred_kind(&tab.path);
         tab.content = content;
+        if idx == self.active_tab {
+            self.sync_search_after_tab_change();
+        }
         true
     }
 
-    /// Transitions an existing tab to `ViewerContent::Error`. Returns `false` if not found.
-    pub fn set_tab_error(&mut self, tab_id: u64, message: impl Into<String>) -> bool {
-        self.set_tab_content(
+    /// Transitions tab to `ViewerContent::Error` iff `load_gen` matches the tab's current generation.
+    pub fn set_tab_error_for_gen(
+        &mut self,
+        tab_id: u64,
+        load_gen: u64,
+        message: impl Into<String>,
+    ) -> bool {
+        self.set_tab_content_for_gen(
             tab_id,
+            load_gen,
             ViewerContent::Error {
                 message: message.into(),
             },
@@ -1566,6 +2449,7 @@ impl ViewerState {
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
+        self.sync_search_after_tab_change();
         Some(removed)
     }
 
@@ -1577,8 +2461,12 @@ impl ViewerState {
 
     pub fn select_tab(&mut self, index: usize) -> bool {
         if index < self.tabs.len() {
+            let changed = self.active_tab != index;
             self.active_tab = index;
             self.open = true;
+            if changed || !self.search.is_bound_to(self.tabs[index].id) {
+                self.sync_search_after_tab_change();
+            }
             true
         } else {
             false
@@ -1594,17 +2482,20 @@ impl ViewerState {
 
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
-            self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            self.active_tab = (self.active_tab.min(self.tabs.len() - 1) + 1) % self.tabs.len();
+            self.sync_search_after_tab_change();
         }
     }
 
     pub fn prev_tab(&mut self) {
         if !self.tabs.is_empty() {
-            self.active_tab = if self.active_tab == 0 {
+            let cur = self.active_tab.min(self.tabs.len() - 1);
+            self.active_tab = if cur == 0 {
                 self.tabs.len() - 1
             } else {
-                self.active_tab - 1
+                cur - 1
             };
+            self.sync_search_after_tab_change();
         }
     }
 
@@ -1639,6 +2530,7 @@ impl ViewerState {
     pub fn close_pane(&mut self) {
         self.open = false;
         self.maximized = false;
+        self.search.close();
     }
 
     /// Zooms in the active Image, Video, or PDF tab. Returns `true` if the active tab supports zoom.
@@ -1807,32 +2699,55 @@ impl ViewerState {
         }
     }
 
-    /// Toggles word-wrap on the active Text/Code/Markdown tab.
+    /// Toggles word-wrap on the active Text/Code/Markdown tab, clearing stale selection & updating search.
     pub fn toggle_wrap(&mut self) -> bool {
-        let Some(tab) = self.active_tab_mut() else {
-            return false;
-        };
-        match &mut tab.content {
-            ViewerContent::Text(txt) => {
-                txt.word_wrap = !txt.word_wrap;
-                true
+        let changed = {
+            let Some(tab) = self.active_tab_mut() else {
+                return false;
+            };
+            match &mut tab.content {
+                ViewerContent::Text(txt) => {
+                    txt.word_wrap = !txt.word_wrap;
+                    if txt.word_wrap {
+                        txt.scroll_x = 0.0;
+                    }
+                    txt.clear_selection();
+                    txt.bump_layout_epoch();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
+        };
+        if changed && self.search.open {
+            self.recompute_search();
         }
+        changed
     }
 
-    /// Toggles Raw vs Rendered display on the active Markdown tab.
+    /// Toggles Raw vs Rendered display on the active Markdown tab, clearing stale selection & updating search.
     pub fn toggle_raw_markdown(&mut self) -> bool {
-        let Some(tab) = self.active_tab_mut() else {
-            return false;
-        };
-        match &mut tab.content {
-            ViewerContent::Text(txt) if txt.is_markdown => {
-                txt.raw_markdown = !txt.raw_markdown;
-                true
+        let changed = {
+            let Some(tab) = self.active_tab_mut() else {
+                return false;
+            };
+            match &mut tab.content {
+                ViewerContent::Text(txt) if txt.is_markdown => {
+                    if txt.diff_mode {
+                        // Exiting diff mode so switching Raw/Preview has immediate visible effect.
+                        txt.diff_mode = false;
+                    }
+                    txt.raw_markdown = !txt.raw_markdown;
+                    txt.clear_selection();
+                    txt.bump_layout_epoch();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
+        };
+        if changed && self.search.open {
+            self.recompute_search();
         }
+        changed
     }
 
     /// Toggles Play/Pause on the active Video tab, returning the new `playing` state.
@@ -1880,15 +2795,21 @@ impl ViewerState {
         }
     }
 
-    /// Toggles unified git-diff mode on the active Text/Code tab.
+    /// Toggles unified git-diff mode on the active Text/Code tab and updates search if open.
     pub fn toggle_diff_mode(&mut self) -> bool {
-        let Some(tab) = self.active_tab_mut() else {
-            return false;
+        let changed = {
+            let Some(tab) = self.active_tab_mut() else {
+                return false;
+            };
+            match &mut tab.content {
+                ViewerContent::Text(txt) => txt.toggle_diff_mode(),
+                _ => false,
+            }
         };
-        match &mut tab.content {
-            ViewerContent::Text(txt) => txt.toggle_diff_mode(),
-            _ => false,
+        if changed && self.search.open {
+            self.recompute_search();
         }
+        changed
     }
 
     /// Toggles Play/Pause on the active Audio tab, returning the new `playing` state.
@@ -1936,24 +2857,34 @@ impl ViewerState {
         }
     }
 
-    /// Opens the in-viewer `Ctrl+F` search bar, optionally pre-seeding from single-line selection.
+    /// Opens the in-viewer `Ctrl+F` search bar (only on Text/Code/Markdown tabs),
+    /// optionally pre-seeding from single-line selection.
     pub fn open_search(&mut self) {
-        if let Some(tab) = self.active_tab()
-            && let ViewerContent::Text(txt) = &tab.content
-            && let Some(sel) = txt.selected_text()
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let ViewerContent::Text(txt) = &tab.content else {
+            self.search.close();
+            return;
+        };
+        let tab_id = tab.id;
+        let layout_epoch = txt.layout_epoch();
+        if let Some(sel) = txt.selected_text()
             && !sel.contains('\n')
             && sel.len() <= 120
         {
             self.search.input.set_text(sel);
         }
         self.search.open = true;
+        self.search.bound_tab_id = Some(tab_id);
+        self.search.bound_layout_epoch = layout_epoch;
         self.search.input.select_all();
         self.recompute_search();
     }
 
-    /// Closes the in-viewer `Ctrl+F` search bar.
+    /// Closes the in-viewer `Ctrl+F` search bar and clears all stale matches and tab binding.
     pub fn close_search(&mut self) {
-        self.search.open = false;
+        self.search.close();
     }
 
     /// Toggles case sensitivity for in-viewer search and refreshes matches.
@@ -1966,20 +2897,26 @@ impl ViewerState {
     /// Recomputes all [`ViewerSearchMatch`]es in the active tab and preserves/clamps `active_match`.
     pub fn recompute_search(&mut self) {
         self.search.matches.clear();
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.search.active_match = None;
+            self.search.bound_tab_id = None;
+            return;
+        };
+        let ViewerContent::Text(txt) = &tab.content else {
+            self.search.active_match = None;
+            self.search.bound_tab_id = None;
+            return;
+        };
+        let tab_id = tab.id;
+        let layout_epoch = txt.layout_epoch();
+        self.search.bound_tab_id = Some(tab_id);
+        self.search.bound_layout_epoch = layout_epoch;
+
         let query = self.search.input.text().to_owned();
         if query.is_empty() {
             self.search.active_match = None;
             return;
         }
-
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            self.search.active_match = None;
-            return;
-        };
-        let ViewerContent::Text(txt) = &tab.content else {
-            self.search.active_match = None;
-            return;
-        };
 
         let q_cmp = if self.search.case_sensitive {
             query.clone()
@@ -2029,7 +2966,13 @@ impl ViewerState {
 
     /// Advances to the next search match (wrapping around) and scrolls to it.
     pub fn next_search_match(&mut self) -> bool {
-        if self.search.matches.is_empty() {
+        if !self.search.open {
+            return false;
+        }
+        let active_mismatch = self
+            .active_tab()
+            .is_none_or(|t| !self.search.is_bound_to(t.id));
+        if self.search.matches.is_empty() || active_mismatch {
             self.recompute_search();
         }
         let len = self.search.matches.len();
@@ -2048,7 +2991,13 @@ impl ViewerState {
 
     /// Moves to the previous search match (wrapping around) and scrolls to it.
     pub fn prev_search_match(&mut self) -> bool {
-        if self.search.matches.is_empty() {
+        if !self.search.open {
+            return false;
+        }
+        let active_mismatch = self
+            .active_tab()
+            .is_none_or(|t| !self.search.is_bound_to(t.id));
+        if self.search.matches.is_empty() || active_mismatch {
             self.recompute_search();
         }
         let len = self.search.matches.len();
@@ -2067,6 +3016,9 @@ impl ViewerState {
 
     /// Scrolls the active text tab so the currently selected search match is comfortably visible.
     pub fn scroll_to_active_search_match(&mut self) {
+        if !self.search.open {
+            return;
+        }
         let Some(m) = self
             .search
             .active_match
@@ -2089,58 +3041,87 @@ impl ViewerState {
     }
 
     /// Feeds back measured viewport rects & scroll heights from the latest [`ViewerRenderMetrics`].
+    ///
+    /// Uses tagged [`ViewerContentMetrics`] so a content-variant swap between render and sync
+    /// (e.g., `Loading` -> `Image`) NEVER wipes the new variant's layout rects.
     pub fn sync_render_metrics(&mut self, metrics: &ViewerRenderMetrics) {
         let Some(tab_id) = metrics.active_tab_id else {
             return;
         };
         let mono_cell_w = self.mono_cell_w;
+        let is_active_tab = self.active_tab().is_some_and(|t| t.id == tab_id);
+        let mut row_map_updated = false;
+        let content_metrics = metrics.content_metrics();
+
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
             return;
         };
-        match &mut tab.content {
-            ViewerContent::Text(txt) => {
+        match (&mut tab.content, content_metrics) {
+            (
+                ViewerContent::Text(txt),
+                ViewerContentMetrics::Text {
+                    body_rect,
+                    viewport_h,
+                    content_h,
+                    row_map,
+                },
+            ) => {
                 txt.mono_cell_w = mono_cell_w;
-                if metrics.text_viewport_h > 0.0 {
-                    txt.last_viewport_h = metrics.text_viewport_h;
+                if viewport_h.is_finite() && viewport_h > 0.0 {
+                    txt.last_viewport_h = viewport_h;
                 }
-                if metrics.text_content_h > 0.0 {
-                    txt.last_content_h = metrics.text_content_h;
+                if content_h.is_finite() && content_h > 0.0 {
+                    txt.last_content_h = content_h;
                 }
-                if metrics.text_body_rect.is_some() {
-                    txt.last_body_rect = metrics.text_body_rect;
-                }
-                if !metrics.row_map.is_empty() {
-                    txt.cached_row_map = metrics.row_map.clone();
+                if !row_map.is_empty() {
+                    if txt.cached_row_map != *row_map {
+                        txt.cached_row_map = row_map.to_vec();
+                        txt.bump_layout_epoch();
+                        row_map_updated = true;
+                    }
+                    txt.last_body_rect = Some(body_rect);
                 }
                 txt.scroll_y = txt.scroll_y.clamp(0.0, txt.max_scroll());
             }
-            ViewerContent::Image(img) => {
-                img.last_canvas_rect = metrics.canvas_rect;
-                if let Some(c) = metrics.canvas_rect {
-                    img.viewport.clamp_pan(img.width, img.height, c);
+            (ViewerContent::Image(img), ViewerContentMetrics::Canvas { canvas_rect }) => {
+                img.last_canvas_rect = Some(canvas_rect);
+                img.viewport.clamp_pan(img.width, img.height, canvas_rect);
+            }
+            (
+                ViewerContent::Video(vid),
+                ViewerContentMetrics::MediaTimeline {
+                    primary_rect,
+                    seek_bar_rect,
+                },
+            ) => {
+                vid.last_canvas_rect = Some(primary_rect);
+                vid.last_seek_bar_rect = Some(seek_bar_rect);
+                vid.viewport.clamp_pan(vid.width, vid.height, primary_rect);
+            }
+            (
+                ViewerContent::Audio(aud),
+                ViewerContentMetrics::MediaTimeline {
+                    primary_rect,
+                    seek_bar_rect,
+                },
+            ) => {
+                aud.last_waveform_rect = Some(primary_rect);
+                aud.last_seek_bar_rect = Some(seek_bar_rect);
+            }
+            (ViewerContent::Pdf(pdf), ViewerContentMetrics::Canvas { canvas_rect }) => {
+                pdf.last_canvas_rect = Some(canvas_rect);
+                if pdf.page_width > 0 && pdf.page_height > 0 {
+                    pdf.viewport
+                        .clamp_pan(pdf.page_width, pdf.page_height, canvas_rect);
                 }
             }
-            ViewerContent::Video(vid) => {
-                vid.last_canvas_rect = metrics.canvas_rect;
-                vid.last_seek_bar_rect = metrics.seek_bar_rect;
-                if let Some(c) = metrics.canvas_rect {
-                    vid.viewport.clamp_pan(vid.width, vid.height, c);
-                }
-            }
-            ViewerContent::Audio(aud) => {
-                aud.last_waveform_rect = metrics.canvas_rect;
-                aud.last_seek_bar_rect = metrics.seek_bar_rect;
-            }
-            ViewerContent::Pdf(pdf) => {
-                pdf.last_canvas_rect = metrics.canvas_rect;
-                if let Some(c) = metrics.canvas_rect
-                    && pdf.page_width > 0
-                    && pdf.page_height > 0
-                {
-                    pdf.viewport.clamp_pan(pdf.page_width, pdf.page_height, c);
-                }
-            }
-            ViewerContent::Loading { .. } | ViewerContent::Error { .. } => {}
+            // Mismatched content variant (e.g. tab finished loading between render & sync) or
+            // NonInteractive: ignore stale metrics instead of wiping new state!
+            _ => {}
+        }
+
+        if row_map_updated && is_active_tab && self.search.open {
+            self.recompute_search();
         }
     }
 }
@@ -2223,6 +3204,37 @@ pub struct ViewerImagePlacement {
     pub pixel_crisp: bool,
 }
 
+/// Tagged content-specific metrics emitted by [`render_viewer`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ViewerContentMetrics<'a> {
+    #[default]
+    NonInteractive,
+    Text {
+        body_rect: RectF,
+        viewport_h: f32,
+        content_h: f32,
+        row_map: &'a [RenderedRowMap],
+    },
+    Canvas {
+        canvas_rect: RectF,
+    },
+    MediaTimeline {
+        primary_rect: RectF,
+        seek_bar_rect: RectF,
+    },
+}
+
+/// Owned content-metrics tag stored inside [`ViewerRenderMetrics`] to guarantee exact variant
+/// matching during [`ViewerState::sync_render_metrics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewerMetricsKind {
+    #[default]
+    NonInteractive,
+    Text,
+    Canvas,
+    MediaTimeline,
+}
+
 /// Layout metrics measured during [`render_viewer`] that can be synced back into [`ViewerState`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewerRenderMetrics {
@@ -2234,6 +3246,58 @@ pub struct ViewerRenderMetrics {
     pub text_viewport_h: f32,
     pub text_content_h: f32,
     pub row_map: Vec<RenderedRowMap>,
+    content_kind: ViewerMetricsKind,
+}
+
+impl ViewerRenderMetrics {
+    /// Returns the tagged [`ViewerContentMetrics`] view of this frame's measured layout.
+    #[must_use]
+    pub fn content_metrics(&self) -> ViewerContentMetrics<'_> {
+        match self.content_kind {
+            ViewerMetricsKind::Text => match self.text_body_rect {
+                Some(body_rect) => ViewerContentMetrics::Text {
+                    body_rect,
+                    viewport_h: self.text_viewport_h,
+                    content_h: self.text_content_h,
+                    row_map: &self.row_map,
+                },
+                None => ViewerContentMetrics::NonInteractive,
+            },
+            ViewerMetricsKind::Canvas => match self.canvas_rect {
+                Some(canvas_rect) => ViewerContentMetrics::Canvas { canvas_rect },
+                None => ViewerContentMetrics::NonInteractive,
+            },
+            ViewerMetricsKind::MediaTimeline => match (self.canvas_rect, self.seek_bar_rect) {
+                (Some(primary_rect), Some(seek_bar_rect)) => ViewerContentMetrics::MediaTimeline {
+                    primary_rect,
+                    seek_bar_rect,
+                },
+                _ => ViewerContentMetrics::NonInteractive,
+            },
+            ViewerMetricsKind::NonInteractive => {
+                // Fallback for externally constructed compat `ViewerRenderMetrics` structs:
+                if let Some(body_rect) = self.text_body_rect {
+                    ViewerContentMetrics::Text {
+                        body_rect,
+                        viewport_h: self.text_viewport_h,
+                        content_h: self.text_content_h,
+                        row_map: &self.row_map,
+                    }
+                } else if let (Some(primary_rect), Some(seek_bar_rect)) =
+                    (self.canvas_rect, self.seek_bar_rect)
+                {
+                    ViewerContentMetrics::MediaTimeline {
+                        primary_rect,
+                        seek_bar_rect,
+                    }
+                } else if let Some(canvas_rect) = self.canvas_rect {
+                    ViewerContentMetrics::Canvas { canvas_rect }
+                } else {
+                    ViewerContentMetrics::NonInteractive
+                }
+            }
+        }
+    }
 }
 
 /// Combined image placements and layout metrics returned by [`render_viewer`].
@@ -2340,104 +3404,119 @@ pub fn render_viewer_with_measurer(
     );
     draw_list.push_hit(card, HitTarget::ViewerSurface, z_layer::PANE_CHROME);
 
-    draw_list.push_clip(card);
+    draw_list.with_clip(card, |draw_list| {
+        // 3. Top tab bar (`34px`)
+        let tab_bar_h = TAB_BAR_HEIGHT.min(card.h);
+        let tab_bar = RectF::new(card.x, card.y, card.w, tab_bar_h);
+        render_viewer_tab_bar(draw_list, tab_bar, state, interaction, theme, &tokens);
 
-    // 3. Top tab bar (`34px`)
-    let tab_bar_h = TAB_BAR_HEIGHT.min(card.h);
-    let tab_bar = RectF::new(card.x, card.y, card.w, tab_bar_h);
-    render_viewer_tab_bar(draw_list, tab_bar, state, interaction, theme, &tokens);
+        // 4. Subtle breadcrumb bar (`26px`)
+        let crumb_y = tab_bar.bottom();
+        let crumb_h = BREADCRUMB_HEIGHT.min((card.bottom() - crumb_y).max(0.0));
+        let crumb_rect = RectF::new(card.x, crumb_y, card.w, crumb_h);
+        let active_tab = state.active_tab();
+        output.metrics.active_tab_id = active_tab.map(|t| t.id);
 
-    // 4. Subtle breadcrumb bar (`26px`)
-    let crumb_y = tab_bar.bottom();
-    let crumb_h = BREADCRUMB_HEIGHT.min((card.bottom() - crumb_y).max(0.0));
-    let crumb_rect = RectF::new(card.x, crumb_y, card.w, crumb_h);
-    let active_tab = state.active_tab();
-    output.metrics.active_tab_id = active_tab.map(|t| t.id);
-
-    if let Some(tab) = active_tab {
-        output.metrics.breadcrumb_path_rect =
-            render_viewer_breadcrumb(draw_list, crumb_rect, tab, interaction, theme, &tokens);
-    }
-
-    // 5. Active tab content body
-    let body_y = crumb_rect.bottom();
-    let body = RectF::new(card.x, body_y, card.w, (card.bottom() - body_y).max(0.0));
-    if !body.is_empty() {
-        match active_tab {
-            None => render_empty_viewer(draw_list, body, &tokens),
-            Some(tab) => match &tab.content {
-                ViewerContent::Loading { label } => {
-                    render_loading_content(draw_list, body, label, anim_phase, &tokens, theme);
-                }
-                ViewerContent::Error { message } => {
-                    render_error_content(draw_list, body, message, interaction, &tokens, theme);
-                }
-                ViewerContent::Text(txt) => {
-                    let text_out = render_text_content(
-                        draw_list,
-                        body,
-                        txt,
-                        state.mono_cell_w,
-                        &state.search,
-                        interaction,
-                        theme,
-                        &tokens,
-                        &mut measurer,
-                    );
-                    output.metrics.text_viewport_h = text_out.viewport_h;
-                    output.metrics.text_content_h = text_out.content_h;
-                    output.metrics.text_body_rect = Some(body);
-                    output.metrics.row_map = text_out.row_map;
-                    output.images.extend(text_out.inline_images);
-                }
-                ViewerContent::Image(img) => {
-                    let (canvas, placement) =
-                        render_image_content(draw_list, body, img, interaction, theme, &tokens);
-                    output.metrics.canvas_rect = Some(canvas);
-                    if let Some(p) = placement {
-                        output.images.push(p);
-                    }
-                }
-                ViewerContent::Video(vid) => {
-                    let (canvas, seek_bar, placement) =
-                        render_video_content(draw_list, body, vid, interaction, theme, &tokens);
-                    output.metrics.canvas_rect = Some(canvas);
-                    output.metrics.seek_bar_rect = Some(seek_bar);
-                    if let Some(p) = placement {
-                        output.images.push(p);
-                    }
-                }
-                ViewerContent::Audio(aud) => {
-                    let (wave_rect, seek_bar) = render_audio_content(
-                        draw_list,
-                        body,
-                        tab,
-                        aud,
-                        interaction,
-                        theme,
-                        &tokens,
-                    );
-                    output.metrics.canvas_rect = Some(wave_rect);
-                    output.metrics.seek_bar_rect = Some(seek_bar);
-                }
-                ViewerContent::Pdf(pdf) => {
-                    let (canvas, placement) =
-                        render_pdf_content(draw_list, body, pdf, interaction, theme, &tokens);
-                    output.metrics.canvas_rect = Some(canvas);
-                    if let Some(p) = placement {
-                        output.images.push(p);
-                    }
-                }
-            },
+        if let Some(tab) = active_tab {
+            output.metrics.breadcrumb_path_rect =
+                render_viewer_breadcrumb(draw_list, crumb_rect, tab, interaction, theme, &tokens);
         }
 
-        // 6. In-viewer `Ctrl+F` search bar overlay (anchored top-right inside `body`)
-        if state.search.open {
-            render_viewer_search_bar(draw_list, body, &state.search, interaction, theme, &tokens);
-        }
-    }
+        // 5. Active tab content body
+        let body_y = crumb_rect.bottom();
+        let body = RectF::new(card.x, body_y, card.w, (card.bottom() - body_y).max(0.0));
+        if !body.is_empty() {
+            let active_is_text =
+                active_tab.is_some_and(|t| matches!(t.content, ViewerContent::Text(_)));
+            match active_tab {
+                None => render_empty_viewer(draw_list, body, &tokens),
+                Some(tab) => match &tab.content {
+                    ViewerContent::Loading { label } => {
+                        output.metrics.content_kind = ViewerMetricsKind::NonInteractive;
+                        render_loading_content(draw_list, body, label, anim_phase, &tokens, theme);
+                    }
+                    ViewerContent::Error { message } => {
+                        output.metrics.content_kind = ViewerMetricsKind::NonInteractive;
+                        render_error_content(draw_list, body, message, interaction, &tokens, theme);
+                    }
+                    ViewerContent::Text(txt) => {
+                        let text_out = render_text_content(
+                            draw_list,
+                            body,
+                            tab.id,
+                            txt,
+                            state.mono_cell_w,
+                            &state.search,
+                            interaction,
+                            theme,
+                            &tokens,
+                            &mut measurer,
+                        );
+                        output.metrics.content_kind = ViewerMetricsKind::Text;
+                        output.metrics.text_viewport_h = text_out.viewport_h;
+                        output.metrics.text_content_h = text_out.content_h;
+                        output.metrics.text_body_rect = Some(body);
+                        output.metrics.row_map = text_out.row_map;
+                        output.images.extend(text_out.inline_images);
+                    }
+                    ViewerContent::Image(img) => {
+                        let (canvas, placement) =
+                            render_image_content(draw_list, body, img, interaction, theme, &tokens);
+                        output.metrics.content_kind = ViewerMetricsKind::Canvas;
+                        output.metrics.canvas_rect = Some(canvas);
+                        if let Some(p) = placement {
+                            output.images.push(p);
+                        }
+                    }
+                    ViewerContent::Video(vid) => {
+                        let (canvas, seek_bar, placement) =
+                            render_video_content(draw_list, body, vid, interaction, theme, &tokens);
+                        output.metrics.content_kind = ViewerMetricsKind::MediaTimeline;
+                        output.metrics.canvas_rect = Some(canvas);
+                        output.metrics.seek_bar_rect = Some(seek_bar);
+                        if let Some(p) = placement {
+                            output.images.push(p);
+                        }
+                    }
+                    ViewerContent::Audio(aud) => {
+                        let (wave_rect, seek_bar) = render_audio_content(
+                            draw_list,
+                            body,
+                            tab,
+                            aud,
+                            interaction,
+                            theme,
+                            &tokens,
+                        );
+                        output.metrics.content_kind = ViewerMetricsKind::MediaTimeline;
+                        output.metrics.canvas_rect = Some(wave_rect);
+                        output.metrics.seek_bar_rect = Some(seek_bar);
+                    }
+                    ViewerContent::Pdf(pdf) => {
+                        let (canvas, placement) =
+                            render_pdf_content(draw_list, body, pdf, interaction, theme, &tokens);
+                        output.metrics.content_kind = ViewerMetricsKind::Canvas;
+                        output.metrics.canvas_rect = Some(canvas);
+                        if let Some(p) = placement {
+                            output.images.push(p);
+                        }
+                    }
+                },
+            }
 
-    draw_list.pop_clip();
+            // 6. In-viewer `Ctrl+F` search bar overlay (ONLY over Text/Code/Markdown tabs)
+            if state.search.open && active_is_text {
+                render_viewer_search_bar(
+                    draw_list,
+                    body,
+                    &state.search,
+                    interaction,
+                    theme,
+                    &tokens,
+                );
+            }
+        }
+    });
     output
 }
 
@@ -2551,150 +3630,150 @@ fn render_viewer_tab_bar(
         return;
     }
 
-    draw_list.push_clip(strip);
-    let count = state.tabs.len();
-    let tab_gap = 4.0;
-    let ideal_w =
-        ((strip.w - tab_gap * count.saturating_sub(1) as f32) / count as f32).clamp(96.0, 210.0);
-    let pill_r = cap_radius(6.0, theme.rounding);
+    draw_list.with_clip(strip, |draw_list| {
+        let count = state.tabs.len();
+        let tab_gap = 4.0;
+        let ideal_w = ((strip.w - tab_gap * count.saturating_sub(1) as f32) / count as f32)
+            .clamp(96.0, 210.0);
+        let pill_r = cap_radius(6.0, theme.rounding);
 
-    let mut x = strip.x;
-    for (idx, tab) in state.tabs.iter().enumerate() {
-        if x > strip.right() {
-            break;
-        }
-        let is_active = idx == state.active_tab;
-        let tab_rect = RectF::new(
-            x,
-            bar.y + 4.0,
-            ideal_w.min((strip.right() - x).max(0.0)),
-            bar.h - 8.0,
-        );
-        if tab_rect.w < 36.0 {
-            break;
-        }
-
-        let tab_hit = HitTarget::ViewerTab { tab_id: tab.id };
-        let close_hit = HitTarget::ViewerTabClose { tab_id: tab.id };
-        let hovered = interaction.is_hovered(&tab_hit) || interaction.is_hovered(&close_hit);
-
-        let (fill, border) = if is_active {
-            (tokens.surface_tab_active, Some(tokens.border_subtle))
-        } else if hovered {
-            (tokens.surface_row_hover, Some(tokens.border_hairline))
-        } else {
-            (tokens.surface_pane_header, None)
-        };
-        draw_list.push_rect(tab_rect, fill, border, 1.0, pill_r, None);
-
-        if is_active {
-            draw_list.push_rect(
-                RectF::new(
-                    tab_rect.x + 6.0,
-                    tab_rect.bottom() - 2.0,
-                    (tab_rect.w - 12.0).max(0.0),
-                    2.0,
-                ),
-                tokens.accent_primary,
-                None,
-                0.0,
-                1.0,
-                None,
+        let mut x = strip.x;
+        for (idx, tab) in state.tabs.iter().enumerate() {
+            if x > strip.right() {
+                break;
+            }
+            let is_active = idx == state.active_tab;
+            let tab_rect = RectF::new(
+                x,
+                bar.y + 4.0,
+                ideal_w.min((strip.right() - x).max(0.0)),
+                bar.h - 8.0,
             );
-        }
+            if tab_rect.w < 36.0 {
+                break;
+            }
 
-        // File-type icon + compact badge
-        let badge_col = tab.kind.badge_color(theme, tokens);
-        let badge_w = if tab.kind.badge_label().len() >= 4 {
-            32.0
-        } else {
-            26.0
-        };
-        let badge_rect = RectF::new(
-            tab_rect.x + 6.0,
-            tab_rect.y + 5.0,
-            badge_w,
-            (tab_rect.h - 10.0).max(12.0),
-        );
-        draw_list.push_rect(
-            badge_rect,
-            badge_col.with_alpha_f32(0.18),
-            Some(badge_col.with_alpha_f32(0.38)),
-            1.0,
-            cap_radius(4.0, theme.rounding),
-            None,
-        );
-        draw_list.push_text(
-            badge_rect,
-            tab.kind.badge_label(),
-            badge_col,
-            FontKind::Mono,
-            9.5,
-            FontWeight::SemiBold,
-            TextAlign::Center,
-            false,
-        );
+            let tab_hit = HitTarget::ViewerTab { tab_id: tab.id };
+            let close_hit = HitTarget::ViewerTabClose { tab_id: tab.id };
+            let hovered = interaction.is_hovered(&tab_hit) || interaction.is_hovered(&close_hit);
 
-        // Close `×` button on right of tab pill
-        let tab_close_rect = RectF::new(
-            (tab_rect.right() - 20.0).max(tab_rect.x),
-            tab_rect.y + (tab_rect.h - 16.0) * 0.5,
-            16.0,
-            16.0,
-        );
-        let title_x = badge_rect.right() + 6.0;
-        let title_w = (tab_close_rect.x - title_x - 4.0).max(0.0);
-        draw_list.push_text(
-            RectF::new(
-                title_x,
-                tab_rect.y + 4.0,
-                title_w,
-                (tab_rect.h - 8.0).max(12.0),
-            ),
-            &tab.title,
+            let (fill, border) = if is_active {
+                (tokens.surface_tab_active, Some(tokens.border_subtle))
+            } else if hovered {
+                (tokens.surface_row_hover, Some(tokens.border_hairline))
+            } else {
+                (tokens.surface_pane_header, None)
+            };
+            draw_list.push_rect(tab_rect, fill, border, 1.0, pill_r, None);
+
             if is_active {
-                tokens.fg_primary
-            } else {
-                tokens.fg_secondary
-            },
-            FontKind::Sans,
-            11.5,
-            if is_active {
-                FontWeight::SemiBold
-            } else {
-                FontWeight::Regular
-            },
-            TextAlign::Left,
-            true,
-        );
+                draw_list.push_rect(
+                    RectF::new(
+                        tab_rect.x + 6.0,
+                        tab_rect.bottom() - 2.0,
+                        (tab_rect.w - 12.0).max(0.0),
+                        2.0,
+                    ),
+                    tokens.accent_primary,
+                    None,
+                    0.0,
+                    1.0,
+                    None,
+                );
+            }
 
-        draw_list.push_hit(tab_rect, tab_hit, z);
-
-        let (c_surf, c_tint) = interaction.danger_button_style(
-            &close_hit,
-            if is_active || hovered {
-                tokens.fg_secondary
+            // File-type icon + compact badge
+            let badge_col = tab.kind.badge_color(theme, tokens);
+            let badge_w = if tab.kind.badge_label().len() >= 4 {
+                32.0
             } else {
-                tokens.fg_muted
-            },
-            tokens,
-        );
-        if let Some((cf, cb)) = c_surf {
+                26.0
+            };
+            let badge_rect = RectF::new(
+                tab_rect.x + 6.0,
+                tab_rect.y + 5.0,
+                badge_w,
+                (tab_rect.h - 10.0).max(12.0),
+            );
             draw_list.push_rect(
-                tab_close_rect,
-                cf,
-                cb,
+                badge_rect,
+                badge_col.with_alpha_f32(0.18),
+                Some(badge_col.with_alpha_f32(0.38)),
                 1.0,
                 cap_radius(4.0, theme.rounding),
                 None,
             );
-        }
-        draw_list.push_icon(tab_close_rect.inset_uniform(3.0), IconId::Close, c_tint);
-        draw_list.push_hit(tab_close_rect, close_hit, z + 1);
+            draw_list.push_text(
+                badge_rect,
+                tab.kind.badge_label(),
+                badge_col,
+                FontKind::Mono,
+                9.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            );
 
-        x += tab_rect.w + tab_gap;
-    }
-    draw_list.pop_clip();
+            // Close `×` button on right of tab pill
+            let tab_close_rect = RectF::new(
+                (tab_rect.right() - 20.0).max(tab_rect.x),
+                tab_rect.y + (tab_rect.h - 16.0) * 0.5,
+                16.0,
+                16.0,
+            );
+            let title_x = badge_rect.right() + 6.0;
+            let title_w = (tab_close_rect.x - title_x - 4.0).max(0.0);
+            draw_list.push_text(
+                RectF::new(
+                    title_x,
+                    tab_rect.y + 4.0,
+                    title_w,
+                    (tab_rect.h - 8.0).max(12.0),
+                ),
+                &tab.title,
+                if is_active {
+                    tokens.fg_primary
+                } else {
+                    tokens.fg_secondary
+                },
+                FontKind::Sans,
+                11.5,
+                if is_active {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
+                TextAlign::Left,
+                true,
+            );
+
+            draw_list.push_hit(tab_rect, tab_hit, z);
+
+            let (c_surf, c_tint) = interaction.danger_button_style(
+                &close_hit,
+                if is_active || hovered {
+                    tokens.fg_secondary
+                } else {
+                    tokens.fg_muted
+                },
+                tokens,
+            );
+            if let Some((cf, cb)) = c_surf {
+                draw_list.push_rect(
+                    tab_close_rect,
+                    cf,
+                    cb,
+                    1.0,
+                    cap_radius(4.0, theme.rounding),
+                    None,
+                );
+            }
+            draw_list.push_icon(tab_close_rect.inset_uniform(3.0), IconId::Close, c_tint);
+            draw_list.push_hit(tab_close_rect, close_hit, z + 1);
+
+            x += tab_rect.w + tab_gap;
+        }
+    });
 }
 
 fn render_viewer_breadcrumb(
@@ -2794,8 +3873,10 @@ fn render_viewer_breadcrumb(
             );
             draw_list.push_hit(wrap_rect, wrap_hit, z);
 
-            // [Rendered / Raw] pill for Markdown
+            // [Rendered / Raw] pill for Markdown (Preview only highlighted when actually in MarkdownPreview mode)
             if txt.is_markdown {
+                let preview_active =
+                    matches!(txt.view_mode(), TextViewMode::MarkdownPreview { .. });
                 let raw_label = if txt.raw_markdown { "Raw" } else { "Preview" };
                 let raw_w = 56.0;
                 let raw_rect = RectF::new(
@@ -2807,13 +3888,13 @@ fn render_viewer_breadcrumb(
                 right_x = raw_rect.x - 4.0;
                 let raw_hit = HitTarget::ViewerRawToggle;
                 let (rfill, rborder) = interaction
-                    .button_surface(&raw_hit, !txt.raw_markdown, tokens)
+                    .button_surface(&raw_hit, preview_active, tokens)
                     .unwrap_or((tokens.surface_row_hover, Some(tokens.border_hairline)));
                 draw_list.push_rect(raw_rect, rfill, rborder, 1.0, pill_r, None);
                 draw_list.push_text(
                     raw_rect,
                     raw_label,
-                    if !txt.raw_markdown {
+                    if preview_active {
                         tokens.accent_primary
                     } else {
                         tokens.fg_secondary
@@ -3205,6 +4286,7 @@ struct TextRenderOutput {
 fn render_text_content(
     draw_list: &mut UiDrawList,
     body: RectF,
+    tab_id: u64,
     txt: &TextViewerState,
     mono_cell_w: f32,
     search: &ViewerSearchState,
@@ -3372,270 +4454,397 @@ fn render_text_content(
     let max_scroll = (content_h - body.h).max(0.0);
     let scroll_y = txt.scroll_y.clamp(0.0, max_scroll);
 
-    draw_list.push_clip(body);
-
-    // Hit target for text selection & I-beam cursor across body (excluding scrollbar)
-    draw_list.push_hit(
-        RectF::new(
-            body.x,
-            body.y,
-            (body.w - scrollbar_reserve).max(0.0),
-            body.h,
-        ),
-        HitTarget::ViewerTextBody,
-        z_layer::PANE_CHROME + 1,
-    );
-
-    // Subtle gutter background & vertical separator for code/raw/diff views
-    if !formatted_md {
-        draw_list.push_rect(
-            RectF::new(body.x, body.y, gutter_w, body.h),
-            tokens.surface_pane_header.with_alpha_f32(0.35),
-            None,
-            0.0,
-            0.0,
-            None,
+    let inline_images = draw_list.with_clip(body, |draw_list| {
+        // Hit target for text selection & I-beam cursor across body (excluding scrollbar)
+        draw_list.push_hit(
+            RectF::new(
+                body.x,
+                body.y,
+                (body.w - scrollbar_reserve).max(0.0),
+                body.h,
+            ),
+            HitTarget::ViewerTextBody,
+            z_layer::PANE_CHROME + 1,
         );
-        draw_list.push_rect(
-            RectF::new(body.x + gutter_w, body.y, 1.0, body.h),
-            tokens.border_hairline,
-            None,
-            0.0,
-            0.0,
-            None,
-        );
-    }
 
-    let ansi = &theme.palette.terminal.ansi;
-    let color_heading = tokens.accent_primary;
-    let color_inline_code = ansi[6].opaque();
-    let sel_bg = theme.palette.terminal.selection_bg.with_alpha_f32(0.75);
-    let ordered_sel = txt.ordered_selection();
-
-    let mut inline_images = Vec::new();
-
-    for (idx, row) in rows.iter().enumerate() {
-        let rm = &row_map[idx];
-        let y = body.y + rm.content_y - scroll_y;
-        let row_h = rm.height;
-        if y + row_h < body.y || y > body.bottom() {
-            continue;
+        // Subtle gutter background & vertical separator for code/raw/diff views
+        if !formatted_md {
+            draw_list.push_rect(
+                RectF::new(body.x, body.y, gutter_w, body.h),
+                tokens.surface_pane_header.with_alpha_f32(0.35),
+                None,
+                0.0,
+                0.0,
+                None,
+            );
+            draw_list.push_rect(
+                RectF::new(body.x + gutter_w, body.y, 1.0, body.h),
+                tokens.border_hairline,
+                None,
+                0.0,
+                0.0,
+                None,
+            );
         }
-        let row_rect = RectF::new(body.x, y, (body.w - scrollbar_reserve).max(0.0), row_h);
 
-        // Draw selection highlight quad behind text for this row
-        if let Some((sel_start, sel_end)) = ordered_sel
-            && idx >= sel_start.row
-            && idx <= sel_end.row
-        {
-            let char_len = rm.plain_text.chars().count();
-            let c0 = if idx == sel_start.row {
-                sel_start.col.min(char_len)
-            } else {
-                0
-            };
-            let c1 = if idx == sel_end.row {
-                sel_end.col.min(char_len)
-            } else {
-                char_len
-            };
-            if c1 > c0 {
-                let sx = rm.text_x + c0 as f32 * rm.cell_w - txt.scroll_x;
-                let sw = (c1 - c0) as f32 * rm.cell_w;
-                let srect = RectF::new(sx, y, sw, row_h).intersect(row_rect);
-                if !srect.is_empty() {
-                    draw_list.push_rect(srect, sel_bg, None, 0.0, 2.0, None);
-                }
+        let ansi = &theme.palette.terminal.ansi;
+        let color_heading = tokens.accent_primary;
+        let color_inline_code = ansi[6].opaque();
+        let sel_bg = theme.palette.terminal.selection_bg.with_alpha_f32(0.75);
+        let ordered_sel = txt.ordered_selection();
+
+        let mut inline_images = Vec::new();
+
+        for (idx, row) in rows.iter().enumerate() {
+            let rm = &row_map[idx];
+            let y = body.y + rm.content_y - scroll_y;
+            let row_h = rm.height;
+            if y + row_h < body.y || y > body.bottom() {
+                continue;
             }
-        }
+            let row_rect = RectF::new(body.x, y, (body.w - scrollbar_reserve).max(0.0), row_h);
 
-        // Draw Ctrl+F search match highlight quads behind text for this row
-        if search.open && !search.matches.is_empty() {
-            for (m_idx, m) in search.matches.iter().enumerate() {
-                if m.row != idx {
-                    continue;
-                }
-                let sb = m.start_byte.min(rm.plain_text.len());
-                let eb = m.end_byte.min(rm.plain_text.len());
-                if eb <= sb
-                    || !rm.plain_text.is_char_boundary(sb)
-                    || !rm.plain_text.is_char_boundary(eb)
-                {
-                    continue;
-                }
-                let c0 = rm.plain_text[..sb].chars().count();
-                let c1 = rm.plain_text[..eb].chars().count();
-                let mx = rm.text_x + c0 as f32 * rm.cell_w - txt.scroll_x;
-                let mw = ((c1 - c0).max(1) as f32) * rm.cell_w;
-                let mrect = RectF::new(mx, y + 1.0, mw, (row_h - 2.0).max(4.0)).intersect(row_rect);
-                if !mrect.is_empty() {
-                    let is_active = search.active_match == Some(m_idx);
-                    if is_active {
-                        draw_list.push_rect(
-                            mrect,
-                            tokens.accent_primary.with_alpha_f32(0.45),
-                            Some(tokens.accent_primary),
-                            1.0,
-                            2.0,
-                            None,
-                        );
-                    } else {
-                        draw_list.push_rect(
-                            mrect,
-                            ansi[3].with_alpha_f32(0.30),
-                            None,
-                            0.0,
-                            2.0,
-                            None,
-                        );
-                    }
-                }
-            }
-        }
-
-        match row {
-            TextRenderRow::CodeLine {
-                line_no,
-                text,
-                tokens: row_tokens,
-                lang_badge,
-                is_target,
-                in_code_block,
-            } => {
-                let gutter_mark = if !formatted_md {
-                    line_no.and_then(|ln| {
-                        txt.git_diff
-                            .as_ref()
-                            .and_then(|d| d.line_marks.get(&ln).copied())
-                    })
+            // Draw selection highlight quad behind text for this row
+            if let Some((sel_start, sel_end)) = ordered_sel
+                && idx >= sel_start.row
+                && idx <= sel_end.row
+            {
+                let char_len = rm.plain_text.chars().count();
+                let c0 = if idx == sel_start.row {
+                    sel_start.col.min(char_len)
                 } else {
-                    None
+                    0
                 };
-                if *is_target {
-                    draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.16),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                    draw_list.push_rect(
-                        RectF::new(body.x, y, 2.5, row_h),
-                        tokens.accent_primary,
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
+                let c1 = if idx == sel_end.row {
+                    sel_end.col.min(char_len)
+                } else {
+                    char_len
+                };
+                if c1 > c0 {
+                    let sx = rm.text_x + c0 as f32 * rm.cell_w - txt.scroll_x;
+                    let sw = (c1 - c0) as f32 * rm.cell_w;
+                    let srect = RectF::new(sx, y, sw, row_h).intersect(row_rect);
+                    if !srect.is_empty() {
+                        draw_list.push_rect(srect, sel_bg, None, 0.0, 2.0, None);
+                    }
                 }
-                if let Some(mark) = gutter_mark {
-                    let (bar_col, tint_alpha) = match mark {
-                        DiffGutterKind::UnstagedAdded => (ansi[2].opaque(), 0.08),
-                        DiffGutterKind::UnstagedModified => (ansi[3].opaque(), 0.08),
-                        DiffGutterKind::StagedAdded => (ansi[6].opaque(), 0.09),
-                        DiffGutterKind::StagedModified => (ansi[4].opaque(), 0.09),
-                    };
-                    draw_list.push_rect(
-                        RectF::new(
-                            body.x + gutter_w + 1.0,
-                            y,
-                            (row_rect.w - gutter_w - 1.0).max(0.0),
-                            row_h,
-                        ),
-                        bar_col.with_alpha_f32(tint_alpha),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                    draw_list.push_rect(
-                        RectF::new(
-                            (body.x + gutter_w - 3.0).max(body.x),
-                            y + 1.0,
-                            3.0,
-                            row_h - 2.0,
-                        ),
-                        bar_col,
-                        None,
-                        0.0,
-                        1.0,
-                        None,
-                    );
-                } else if !*is_target && *in_code_block {
-                    draw_list.push_rect(
-                        RectF::new(
-                            body.x + 12.0,
-                            y,
-                            (body.w - scrollbar_reserve - 24.0).max(0.0),
-                            row_h,
-                        ),
-                        tokens.surface_row_hover,
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                    draw_list.push_rect(
-                        RectF::new(body.x + 12.0, y, 2.0, row_h),
-                        tokens.border_subtle,
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                }
+            }
 
-                // Deleted-line tick marker in gutter
-                if !formatted_md
-                    && let Some(ln) = line_no
-                    && let Some(diff) = &txt.git_diff
-                {
-                    if *ln == 1 && diff.deleted_after_lines.contains(&0) {
+            // Draw Ctrl+F search match highlight quads behind text for this row (strictly bound to `tab_id`)
+            if search.is_bound_to(tab_id) && !search.matches.is_empty() {
+                for (m_idx, m) in search.matches.iter().enumerate() {
+                    if m.row != idx {
+                        continue;
+                    }
+                    let sb = m.start_byte.min(rm.plain_text.len());
+                    let eb = m.end_byte.min(rm.plain_text.len());
+                    if eb <= sb
+                        || !rm.plain_text.is_char_boundary(sb)
+                        || !rm.plain_text.is_char_boundary(eb)
+                    {
+                        continue;
+                    }
+                    let c0 = rm.plain_text[..sb].chars().count();
+                    let c1 = rm.plain_text[..eb].chars().count();
+                    let mx = rm.text_x + c0 as f32 * rm.cell_w - txt.scroll_x;
+                    let mw = ((c1 - c0).max(1) as f32) * rm.cell_w;
+                    let mrect =
+                        RectF::new(mx, y + 1.0, mw, (row_h - 2.0).max(4.0)).intersect(row_rect);
+                    if !mrect.is_empty() {
+                        let is_active = search.active_match == Some(m_idx);
+                        if is_active {
+                            draw_list.push_rect(
+                                mrect,
+                                tokens.accent_primary.with_alpha_f32(0.45),
+                                Some(tokens.accent_primary),
+                                1.0,
+                                2.0,
+                                None,
+                            );
+                        } else {
+                            draw_list.push_rect(
+                                mrect,
+                                ansi[3].with_alpha_f32(0.30),
+                                None,
+                                0.0,
+                                2.0,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
+            match row {
+                TextRenderRow::CodeLine {
+                    line_no,
+                    text,
+                    tokens: row_tokens,
+                    lang_badge,
+                    is_target,
+                    in_code_block,
+                } => {
+                    let gutter_mark = if !formatted_md {
+                        line_no.and_then(|ln| {
+                            txt.git_diff
+                                .as_ref()
+                                .and_then(|d| d.line_marks.get(&ln).copied())
+                        })
+                    } else {
+                        None
+                    };
+                    if *is_target {
                         draw_list.push_rect(
-                            RectF::new((body.x + gutter_w - 8.0).max(body.x), y, 8.0, 2.0),
-                            ansi[1].opaque(),
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.16),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                        draw_list.push_rect(
+                            RectF::new(body.x, y, 2.5, row_h),
+                            tokens.accent_primary,
                             None,
                             0.0,
                             0.0,
                             None,
                         );
                     }
-                    if diff.deleted_after_lines.contains(ln) {
+                    if let Some(mark) = gutter_mark {
+                        let (bar_col, tint_alpha) = match mark {
+                            DiffGutterKind::UnstagedAdded => (ansi[2].opaque(), 0.08),
+                            DiffGutterKind::UnstagedModified => (ansi[3].opaque(), 0.08),
+                            DiffGutterKind::StagedAdded => (ansi[6].opaque(), 0.09),
+                            DiffGutterKind::StagedModified => (ansi[4].opaque(), 0.09),
+                        };
                         draw_list.push_rect(
                             RectF::new(
-                                (body.x + gutter_w - 8.0).max(body.x),
-                                y + row_h - 2.0,
-                                8.0,
-                                2.0,
+                                body.x + gutter_w + 1.0,
+                                y,
+                                (row_rect.w - gutter_w - 1.0).max(0.0),
+                                row_h,
                             ),
-                            ansi[1].opaque(),
+                            bar_col.with_alpha_f32(tint_alpha),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                        draw_list.push_rect(
+                            RectF::new(
+                                (body.x + gutter_w - 3.0).max(body.x),
+                                y + 1.0,
+                                3.0,
+                                row_h - 2.0,
+                            ),
+                            bar_col,
+                            None,
+                            0.0,
+                            1.0,
+                            None,
+                        );
+                    } else if !*is_target && *in_code_block {
+                        draw_list.push_rect(
+                            RectF::new(
+                                body.x + 12.0,
+                                y,
+                                (body.w - scrollbar_reserve - 24.0).max(0.0),
+                                row_h,
+                            ),
+                            tokens.surface_row_hover,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                        draw_list.push_rect(
+                            RectF::new(body.x + 12.0, y, 2.0, row_h),
+                            tokens.border_subtle,
                             None,
                             0.0,
                             0.0,
                             None,
                         );
                     }
-                }
 
-                if let Some(n) = line_no
-                    && !formatted_md
-                {
+                    // Deleted-line tick marker in gutter
+                    if !formatted_md
+                        && let Some(ln) = line_no
+                        && let Some(diff) = &txt.git_diff
+                    {
+                        if *ln == 1 && diff.deleted_after_lines.contains(&0) {
+                            draw_list.push_rect(
+                                RectF::new((body.x + gutter_w - 8.0).max(body.x), y, 8.0, 2.0),
+                                ansi[1].opaque(),
+                                None,
+                                0.0,
+                                0.0,
+                                None,
+                            );
+                        }
+                        if diff.deleted_after_lines.contains(ln) {
+                            draw_list.push_rect(
+                                RectF::new(
+                                    (body.x + gutter_w - 8.0).max(body.x),
+                                    y + row_h - 2.0,
+                                    8.0,
+                                    2.0,
+                                ),
+                                ansi[1].opaque(),
+                                None,
+                                0.0,
+                                0.0,
+                                None,
+                            );
+                        }
+                    }
+
+                    if let Some(n) = line_no
+                        && !formatted_md
+                    {
+                        draw_list.push_text(
+                            RectF::new(
+                                body.x + 4.0,
+                                y + 2.0,
+                                (gutter_w - 14.0).max(0.0),
+                                row_h - 2.0,
+                            ),
+                            n.to_string(),
+                            if *is_target {
+                                tokens.accent_primary
+                            } else {
+                                tokens.fg_muted
+                            },
+                            FontKind::Mono,
+                            11.5,
+                            if *is_target {
+                                FontWeight::SemiBold
+                            } else {
+                                FontWeight::Regular
+                            },
+                            TextAlign::Right,
+                            false,
+                        );
+                    }
+
+                    if let Some(badge) = lang_badge
+                        && *in_code_block
+                        && !badge.is_empty()
+                    {
+                        let bw = (badge.len() as f32 * 6.2 + 10.0).clamp(26.0, 72.0);
+                        let bx = (body.right() - scrollbar_reserve - 16.0 - bw).max(body.x + 24.0);
+                        draw_list.push_text(
+                            RectF::new(bx, y + 2.0, bw, row_h - 4.0),
+                            badge,
+                            tokens.fg_muted,
+                            FontKind::Mono,
+                            9.5,
+                            FontWeight::SemiBold,
+                            TextAlign::Right,
+                            false,
+                        );
+                    }
+
+                    let draw_x = rm.text_x - txt.scroll_x;
+                    let draw_w = (body.right() - scrollbar_reserve - rm.text_x - 8.0).max(0.0);
+                    let spans = syntax::slice_tokens_to_spans(
+                        text,
+                        row_tokens,
+                        0,
+                        text.len(),
+                        theme,
+                        tokens,
+                    );
+                    let text_rect = RectF::new(draw_x, y + 2.0, draw_w + txt.scroll_x, row_h - 2.0);
+                    let clip_r = RectF::new(rm.text_x, y, draw_w, row_h).intersect(body);
+                    draw_list.push_rich_text(
+                        text_rect,
+                        Some(clip_r),
+                        spans,
+                        12.5,
+                        (12.5_f32 * 1.25).ceil(),
+                        true,
+                    );
+                }
+                TextRenderRow::DiffHunkHeader { text } => {
+                    draw_list.push_rect(
+                        row_rect,
+                        tokens.accent_primary.with_alpha_f32(0.12),
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                    );
                     draw_list.push_text(
                         RectF::new(
-                            body.x + 4.0,
+                            body.x + 12.0,
                             y + 2.0,
-                            (gutter_w - 14.0).max(0.0),
+                            (row_rect.w - 24.0).max(0.0),
                             row_h - 2.0,
                         ),
-                        n.to_string(),
+                        text,
+                        tokens.accent_primary,
+                        FontKind::Mono,
+                        11.5,
+                        FontWeight::SemiBold,
+                        TextAlign::Left,
+                        true,
+                    );
+                }
+                TextRenderRow::DiffCodeLine {
+                    old_line,
+                    new_line,
+                    kind,
+                    text,
+                    tokens: row_tokens,
+                    is_target,
+                } => {
+                    let (bg_col, prefix, prefix_col) = match kind {
+                        DiffLineKind::Added => {
+                            (Some(ansi[2].with_alpha_f32(0.14)), "+", ansi[2].opaque())
+                        }
+                        DiffLineKind::Removed => {
+                            (Some(ansi[1].with_alpha_f32(0.14)), "-", ansi[1].opaque())
+                        }
+                        DiffLineKind::Context => (None, " ", tokens.fg_muted),
+                    };
+                    if let Some(bg) = bg_col {
+                        draw_list.push_rect(row_rect, bg, None, 0.0, 0.0, None);
+                    }
+                    if *is_target {
+                        draw_list.push_rect(
+                            RectF::new(body.x, y, 2.5, row_h),
+                            tokens.accent_primary,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
+                    let old_s = old_line.map_or_else(String::new, |n| n.to_string());
+                    let new_s = new_line.map_or_else(String::new, |n| n.to_string());
+                    let half_gw = ((gutter_w - 20.0) * 0.5).max(18.0);
+                    draw_list.push_text(
+                        RectF::new(body.x + 4.0, y + 2.0, half_gw, row_h - 2.0),
+                        old_s,
+                        tokens.fg_muted,
+                        FontKind::Mono,
+                        11.0,
+                        FontWeight::Regular,
+                        TextAlign::Right,
+                        false,
+                    );
+                    draw_list.push_text(
+                        RectF::new(body.x + 6.0 + half_gw, y + 2.0, half_gw, row_h - 2.0),
+                        new_s,
                         if *is_target {
                             tokens.accent_primary
                         } else {
                             tokens.fg_muted
                         },
                         FontKind::Mono,
-                        11.5,
+                        11.0,
                         if *is_target {
                             FontWeight::SemiBold
                         } else {
@@ -3644,347 +4853,90 @@ fn render_text_content(
                         TextAlign::Right,
                         false,
                     );
-                }
-
-                if let Some(badge) = lang_badge
-                    && *in_code_block
-                    && !badge.is_empty()
-                {
-                    let bw = (badge.len() as f32 * 6.2 + 10.0).clamp(26.0, 72.0);
-                    let bx = (body.right() - scrollbar_reserve - 16.0 - bw).max(body.x + 24.0);
                     draw_list.push_text(
-                        RectF::new(bx, y + 2.0, bw, row_h - 4.0),
-                        badge,
-                        tokens.fg_muted,
+                        RectF::new(
+                            (body.x + gutter_w - 12.0).max(body.x),
+                            y + 2.0,
+                            12.0,
+                            row_h - 2.0,
+                        ),
+                        prefix,
+                        prefix_col,
                         FontKind::Mono,
-                        9.5,
-                        FontWeight::SemiBold,
-                        TextAlign::Right,
+                        12.0,
+                        FontWeight::Bold,
+                        TextAlign::Center,
                         false,
                     );
-                }
 
-                let draw_x = rm.text_x - txt.scroll_x;
-                let draw_w = (body.right() - scrollbar_reserve - rm.text_x - 8.0).max(0.0);
-                let spans =
-                    syntax::slice_tokens_to_spans(text, row_tokens, 0, text.len(), theme, tokens);
-                let text_rect = RectF::new(draw_x, y + 2.0, draw_w + txt.scroll_x, row_h - 2.0);
-                let clip_r = RectF::new(rm.text_x, y, draw_w, row_h).intersect(body);
-                draw_list.push_rich_text(
-                    text_rect,
-                    Some(clip_r),
-                    spans,
-                    12.5,
-                    (12.5_f32 * 1.25).ceil(),
-                    true,
-                );
-            }
-            TextRenderRow::DiffHunkHeader { text } => {
-                draw_list.push_rect(
-                    row_rect,
-                    tokens.accent_primary.with_alpha_f32(0.12),
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                );
-                draw_list.push_text(
-                    RectF::new(
-                        body.x + 12.0,
-                        y + 2.0,
-                        (row_rect.w - 24.0).max(0.0),
-                        row_h - 2.0,
-                    ),
+                    let draw_x = rm.text_x - txt.scroll_x;
+                    let draw_w = (body.right() - scrollbar_reserve - rm.text_x - 8.0).max(0.0);
+                    let spans = syntax::slice_tokens_to_spans(
+                        text,
+                        row_tokens,
+                        0,
+                        text.len(),
+                        theme,
+                        tokens,
+                    );
+                    let clip_r = RectF::new(rm.text_x, y, draw_w, row_h).intersect(body);
+                    draw_list.push_rich_text(
+                        RectF::new(draw_x, y + 2.0, draw_w + txt.scroll_x, row_h - 2.0),
+                        Some(clip_r),
+                        spans,
+                        12.5,
+                        (12.5_f32 * 1.25).ceil(),
+                        true,
+                    );
+                }
+                TextRenderRow::MarkdownHeading {
+                    level,
                     text,
-                    tokens.accent_primary,
-                    FontKind::Mono,
-                    11.5,
-                    FontWeight::SemiBold,
-                    TextAlign::Left,
-                    true,
-                );
-            }
-            TextRenderRow::DiffCodeLine {
-                old_line,
-                new_line,
-                kind,
-                text,
-                tokens: row_tokens,
-                is_target,
-            } => {
-                let (bg_col, prefix, prefix_col) = match kind {
-                    DiffLineKind::Added => {
-                        (Some(ansi[2].with_alpha_f32(0.14)), "+", ansi[2].opaque())
-                    }
-                    DiffLineKind::Removed => {
-                        (Some(ansi[1].with_alpha_f32(0.14)), "-", ansi[1].opaque())
-                    }
-                    DiffLineKind::Context => (None, " ", tokens.fg_muted),
-                };
-                if let Some(bg) = bg_col {
-                    draw_list.push_rect(row_rect, bg, None, 0.0, 0.0, None);
-                }
-                if *is_target {
-                    draw_list.push_rect(
-                        RectF::new(body.x, y, 2.5, row_h),
-                        tokens.accent_primary,
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                }
-                let old_s = old_line.map_or_else(String::new, |n| n.to_string());
-                let new_s = new_line.map_or_else(String::new, |n| n.to_string());
-                let half_gw = ((gutter_w - 20.0) * 0.5).max(18.0);
-                draw_list.push_text(
-                    RectF::new(body.x + 4.0, y + 2.0, half_gw, row_h - 2.0),
-                    old_s,
-                    tokens.fg_muted,
-                    FontKind::Mono,
-                    11.0,
-                    FontWeight::Regular,
-                    TextAlign::Right,
-                    false,
-                );
-                draw_list.push_text(
-                    RectF::new(body.x + 6.0 + half_gw, y + 2.0, half_gw, row_h - 2.0),
-                    new_s,
+                    is_target,
+                } => {
                     if *is_target {
-                        tokens.accent_primary
-                    } else {
-                        tokens.fg_muted
-                    },
-                    FontKind::Mono,
-                    11.0,
-                    if *is_target {
-                        FontWeight::SemiBold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    TextAlign::Right,
-                    false,
-                );
-                draw_list.push_text(
-                    RectF::new(
-                        (body.x + gutter_w - 12.0).max(body.x),
-                        y + 2.0,
-                        12.0,
-                        row_h - 2.0,
-                    ),
-                    prefix,
-                    prefix_col,
-                    FontKind::Mono,
-                    12.0,
-                    FontWeight::Bold,
-                    TextAlign::Center,
-                    false,
-                );
-
-                let draw_x = rm.text_x - txt.scroll_x;
-                let draw_w = (body.right() - scrollbar_reserve - rm.text_x - 8.0).max(0.0);
-                let spans =
-                    syntax::slice_tokens_to_spans(text, row_tokens, 0, text.len(), theme, tokens);
-                let clip_r = RectF::new(rm.text_x, y, draw_w, row_h).intersect(body);
-                draw_list.push_rich_text(
-                    RectF::new(draw_x, y + 2.0, draw_w + txt.scroll_x, row_h - 2.0),
-                    Some(clip_r),
-                    spans,
-                    12.5,
-                    (12.5_f32 * 1.25).ceil(),
-                    true,
-                );
-            }
-            TextRenderRow::MarkdownHeading {
-                level,
-                text,
-                is_target,
-            } => {
-                if *is_target {
-                    draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.14),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                }
-                let size_px = match level {
-                    1 => 16.0,
-                    2 => 14.5,
-                    _ => 13.0,
-                };
-                let (clean, _) = extract_markdown_inline_spans(text);
-                draw_list.push_text(
-                    RectF::new(
-                        body.x + 14.0,
-                        y + 2.0,
-                        (body.w - scrollbar_reserve - 28.0).max(0.0),
-                        row_h - 4.0,
-                    ),
-                    clean,
-                    if *level <= 2 {
-                        color_heading
-                    } else {
-                        tokens.fg_primary
-                    },
-                    FontKind::Sans,
-                    size_px,
-                    FontWeight::Bold,
-                    TextAlign::Left,
-                    true,
-                );
-                if *level <= 2 {
-                    draw_list.push_rect(
+                        draw_list.push_rect(
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.14),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
+                    let size_px = match level {
+                        1 => 16.0,
+                        2 => 14.5,
+                        _ => 13.0,
+                    };
+                    let (clean, _) = extract_markdown_inline_spans(text);
+                    draw_list.push_text(
                         RectF::new(
                             body.x + 14.0,
-                            y + row_h - 2.0,
+                            y + 2.0,
                             (body.w - scrollbar_reserve - 28.0).max(0.0),
-                            1.0,
+                            row_h - 4.0,
                         ),
-                        tokens.border_hairline,
-                        None,
-                        0.0,
-                        0.0,
-                        None,
+                        clean,
+                        if *level <= 2 {
+                            color_heading
+                        } else {
+                            tokens.fg_primary
+                        },
+                        FontKind::Sans,
+                        size_px,
+                        FontWeight::Bold,
+                        TextAlign::Left,
+                        true,
                     );
-                }
-            }
-            TextRenderRow::MarkdownQuote { text, is_target } => {
-                if *is_target {
-                    draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.14),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                }
-                draw_list.push_rect(
-                    RectF::new(body.x + 16.0, y + 2.0, 2.5, row_h - 4.0),
-                    tokens.accent_primary.with_alpha_f32(0.65),
-                    None,
-                    0.0,
-                    1.0,
-                    None,
-                );
-                let qrect = RectF::new(
-                    body.x + 26.0,
-                    y + 2.0,
-                    (body.w - scrollbar_reserve - 40.0).max(0.0),
-                    row_h - 2.0,
-                );
-                emit_markdown_inline_rich_text(
-                    draw_list,
-                    qrect,
-                    body,
-                    text,
-                    tokens.fg_secondary,
-                    color_inline_code,
-                    tokens,
-                    measurer,
-                );
-            }
-            TextRenderRow::MarkdownListItem {
-                marker,
-                text,
-                indent,
-                is_target,
-            } => {
-                if *is_target {
-                    draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.14),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
-                    );
-                }
-                let mx = body.x + 14.0 + *indent;
-                draw_list.push_text(
-                    RectF::new(mx, y + 2.0, 18.0, row_h - 2.0),
-                    marker,
-                    tokens.accent_primary,
-                    FontKind::Sans,
-                    12.5,
-                    FontWeight::SemiBold,
-                    TextAlign::Left,
-                    false,
-                );
-                let tx = mx + 18.0;
-                let tw = (body.right() - scrollbar_reserve - tx - 10.0).max(0.0);
-                emit_markdown_inline_rich_text(
-                    draw_list,
-                    RectF::new(tx, y + 2.0, tw, row_h - 2.0),
-                    body,
-                    text,
-                    tokens.fg_primary,
-                    color_inline_code,
-                    tokens,
-                    measurer,
-                );
-            }
-            TextRenderRow::MarkdownRule => {
-                draw_list.push_rect(
-                    RectF::new(
-                        body.x + 14.0,
-                        y + row_h * 0.5,
-                        (body.w - scrollbar_reserve - 28.0).max(0.0),
-                        1.0,
-                    ),
-                    tokens.border_subtle,
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                );
-            }
-            TextRenderRow::MarkdownTableRow {
-                cells,
-                alignments,
-                col_weights,
-                is_header,
-                is_even_row,
-                is_target,
-            } => {
-                let table_x = body.x + 14.0;
-                let table_w = (body.w - scrollbar_reserve - 28.0).max(40.0);
-                let table_rect = RectF::new(table_x, y, table_w, row_h);
-                let bg = if *is_target {
-                    Some(tokens.accent_primary.with_alpha_f32(0.14))
-                } else if *is_header {
-                    Some(tokens.surface_pane_header)
-                } else if *is_even_row {
-                    Some(tokens.surface_row_hover)
-                } else {
-                    None
-                };
-                if let Some(fill) = bg {
-                    draw_list.push_rect(table_rect, fill, None, 0.0, 0.0, None);
-                }
-                draw_list.push_rect(
-                    RectF::new(table_x, y + row_h - 1.0, table_w, 1.0),
-                    if *is_header {
-                        tokens.border_subtle
-                    } else {
-                        tokens.border_hairline
-                    },
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                );
-                let total_weight: usize = col_weights.iter().sum::<usize>().max(1);
-                let mut cx = table_x;
-                for (ci, cell) in cells.iter().enumerate() {
-                    let w_share = col_weights.get(ci).copied().unwrap_or(1).max(1);
-                    let cw = table_w * (w_share as f32 / total_weight as f32);
-                    if ci > 0 {
+                    if *level <= 2 {
                         draw_list.push_rect(
-                            RectF::new(cx, y, 1.0, row_h),
+                            RectF::new(
+                                body.x + 14.0,
+                                y + row_h - 2.0,
+                                (body.w - scrollbar_reserve - 28.0).max(0.0),
+                                1.0,
+                            ),
                             tokens.border_hairline,
                             None,
                             0.0,
@@ -3992,206 +4944,350 @@ fn render_text_content(
                             None,
                         );
                     }
-                    let align = alignments.get(ci).copied().unwrap_or(TextAlign::Left);
-                    let (clean, _) = extract_markdown_inline_spans(cell);
-                    draw_list.push_text(
-                        RectF::new(cx + 6.0, y + 3.0, (cw - 12.0).max(4.0), row_h - 5.0),
-                        clean,
-                        if *is_header {
-                            tokens.fg_primary
-                        } else {
-                            tokens.fg_secondary
-                        },
-                        FontKind::Sans,
-                        12.0,
-                        if *is_header {
-                            FontWeight::Bold
-                        } else {
-                            FontWeight::Regular
-                        },
-                        align,
-                        true,
-                    );
-                    cx += cw;
                 }
-            }
-            TextRenderRow::MarkdownImage {
-                alt,
-                src,
-                is_target,
-            } => {
-                if *is_target {
+                TextRenderRow::MarkdownQuote { text, is_target } => {
+                    if *is_target {
+                        draw_list.push_rect(
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.14),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
                     draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.10),
+                        RectF::new(body.x + 16.0, y + 2.0, 2.5, row_h - 4.0),
+                        tokens.accent_primary.with_alpha_f32(0.65),
+                        None,
+                        0.0,
+                        1.0,
+                        None,
+                    );
+                    let qrect = RectF::new(
+                        body.x + 26.0,
+                        y + 2.0,
+                        (body.w - scrollbar_reserve - 40.0).max(0.0),
+                        row_h - 2.0,
+                    );
+                    emit_markdown_inline_rich_text(
+                        draw_list,
+                        qrect,
+                        body,
+                        text,
+                        tokens.fg_secondary,
+                        color_inline_code,
+                        tokens,
+                        measurer,
+                    );
+                }
+                TextRenderRow::MarkdownListItem {
+                    marker,
+                    text,
+                    indent,
+                    is_target,
+                } => {
+                    if *is_target {
+                        draw_list.push_rect(
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.14),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
+                    let mx = body.x + 14.0 + *indent;
+                    draw_list.push_text(
+                        RectF::new(mx, y + 2.0, 18.0, row_h - 2.0),
+                        marker,
+                        tokens.accent_primary,
+                        FontKind::Sans,
+                        12.5,
+                        FontWeight::SemiBold,
+                        TextAlign::Left,
+                        false,
+                    );
+                    let tx = mx + 18.0;
+                    let tw = (body.right() - scrollbar_reserve - tx - 10.0).max(0.0);
+                    emit_markdown_inline_rich_text(
+                        draw_list,
+                        RectF::new(tx, y + 2.0, tw, row_h - 2.0),
+                        body,
+                        text,
+                        tokens.fg_primary,
+                        color_inline_code,
+                        tokens,
+                        measurer,
+                    );
+                }
+                TextRenderRow::MarkdownRule => {
+                    draw_list.push_rect(
+                        RectF::new(
+                            body.x + 14.0,
+                            y + row_h * 0.5,
+                            (body.w - scrollbar_reserve - 28.0).max(0.0),
+                            1.0,
+                        ),
+                        tokens.border_subtle,
                         None,
                         0.0,
                         0.0,
                         None,
                     );
                 }
-                let img_x = body.x + 16.0;
-                match txt.inline_images.get(src) {
-                    Some(MarkdownInlineImage::Loaded {
-                        texture_key,
-                        width,
-                        height,
-                    }) if *width > 0 && *height > 0 => {
-                        let scale = (max_img_w / *width as f32)
-                            .min(280.0 / *height as f32)
-                            .min(1.0);
-                        let disp_w = (*width as f32 * scale).max(1.0);
-                        let disp_h = (*height as f32 * scale).max(1.0);
-                        let raw_rect = RectF::new(img_x, y + 6.0, disp_w, disp_h);
-                        let vis_rect = raw_rect.intersect(body);
-                        if !vis_rect.is_empty() {
-                            let u0 = ((vis_rect.x - raw_rect.x) / disp_w).clamp(0.0, 1.0);
-                            let v0 = ((vis_rect.y - raw_rect.y) / disp_h).clamp(0.0, 1.0);
-                            let u1 = ((vis_rect.right() - raw_rect.x) / disp_w).clamp(0.0, 1.0);
-                            let v1 = ((vis_rect.bottom() - raw_rect.y) / disp_h).clamp(0.0, 1.0);
-                            let corner_r = cap_radius(4.0, theme.rounding);
+                TextRenderRow::MarkdownTableRow {
+                    cells,
+                    alignments,
+                    col_weights,
+                    is_header,
+                    is_even_row,
+                    is_target,
+                } => {
+                    let table_x = body.x + 14.0;
+                    let table_w = (body.w - scrollbar_reserve - 28.0).max(40.0);
+                    let table_rect = RectF::new(table_x, y, table_w, row_h);
+                    let bg = if *is_target {
+                        Some(tokens.accent_primary.with_alpha_f32(0.14))
+                    } else if *is_header {
+                        Some(tokens.surface_pane_header)
+                    } else if *is_even_row {
+                        Some(tokens.surface_row_hover)
+                    } else {
+                        None
+                    };
+                    if let Some(fill) = bg {
+                        draw_list.push_rect(table_rect, fill, None, 0.0, 0.0, None);
+                    }
+                    draw_list.push_rect(
+                        RectF::new(table_x, y + row_h - 1.0, table_w, 1.0),
+                        if *is_header {
+                            tokens.border_subtle
+                        } else {
+                            tokens.border_hairline
+                        },
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                    );
+                    let total_weight: usize = col_weights.iter().sum::<usize>().max(1);
+                    let mut cx = table_x;
+                    for (ci, cell) in cells.iter().enumerate() {
+                        let w_share = col_weights.get(ci).copied().unwrap_or(1).max(1);
+                        let cw = table_w * (w_share as f32 / total_weight as f32);
+                        if ci > 0 {
                             draw_list.push_rect(
-                                vis_rect,
-                                Rgba::new(0, 0, 0, 0),
-                                Some(tokens.border_subtle),
-                                1.0,
-                                corner_r,
+                                RectF::new(cx, y, 1.0, row_h),
+                                tokens.border_hairline,
+                                None,
+                                0.0,
+                                0.0,
                                 None,
                             );
-                            inline_images.push(ViewerImagePlacement {
-                                texture_key: *texture_key,
-                                dest_rect: vis_rect,
-                                uv_bounds: [u0, v0, u1, v1],
-                                clip_rect: body,
-                                corner_radius: corner_r,
-                                opacity: 1.0,
-                                pixel_crisp: false,
-                            });
+                        }
+                        let align = alignments.get(ci).copied().unwrap_or(TextAlign::Left);
+                        let (clean, _) = extract_markdown_inline_spans(cell);
+                        draw_list.push_text(
+                            RectF::new(cx + 6.0, y + 3.0, (cw - 12.0).max(4.0), row_h - 5.0),
+                            clean,
+                            if *is_header {
+                                tokens.fg_primary
+                            } else {
+                                tokens.fg_secondary
+                            },
+                            FontKind::Sans,
+                            12.0,
+                            if *is_header {
+                                FontWeight::Bold
+                            } else {
+                                FontWeight::Regular
+                            },
+                            align,
+                            true,
+                        );
+                        cx += cw;
+                    }
+                }
+                TextRenderRow::MarkdownImage {
+                    alt,
+                    src,
+                    is_target,
+                } => {
+                    if *is_target {
+                        draw_list.push_rect(
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.10),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
+                    let img_x = body.x + 16.0;
+                    match txt.inline_images.get(src) {
+                        Some(MarkdownInlineImage::Loaded {
+                            texture_key,
+                            width,
+                            height,
+                        }) if *width > 0 && *height > 0 => {
+                            let scale = (max_img_w / *width as f32)
+                                .min(280.0 / *height as f32)
+                                .min(1.0);
+                            let disp_w = (*width as f32 * scale).max(1.0);
+                            let disp_h = (*height as f32 * scale).max(1.0);
+                            let raw_rect = RectF::new(img_x, y + 6.0, disp_w, disp_h);
+                            let vis_rect = raw_rect.intersect(body);
+                            if !vis_rect.is_empty() {
+                                let u0 = ((vis_rect.x - raw_rect.x) / disp_w).clamp(0.0, 1.0);
+                                let v0 = ((vis_rect.y - raw_rect.y) / disp_h).clamp(0.0, 1.0);
+                                let u1 = ((vis_rect.right() - raw_rect.x) / disp_w).clamp(0.0, 1.0);
+                                let v1 =
+                                    ((vis_rect.bottom() - raw_rect.y) / disp_h).clamp(0.0, 1.0);
+                                let corner_r = cap_radius(4.0, theme.rounding);
+                                draw_list.push_rect(
+                                    vis_rect,
+                                    Rgba::new(0, 0, 0, 0),
+                                    Some(tokens.border_subtle),
+                                    1.0,
+                                    corner_r,
+                                    None,
+                                );
+                                inline_images.push(ViewerImagePlacement {
+                                    texture_key: *texture_key,
+                                    dest_rect: vis_rect,
+                                    uv_bounds: [u0, v0, u1, v1],
+                                    clip_rect: body,
+                                    corner_radius: corner_r,
+                                    opacity: 1.0,
+                                    pixel_crisp: false,
+                                });
+                            }
+                        }
+                        Some(MarkdownInlineImage::Loading) => {
+                            let pill = RectF::new(img_x, y + 4.0, (max_img_w).min(260.0), 20.0);
+                            draw_list.push_rect(
+                                pill,
+                                tokens.surface_pane_header,
+                                Some(tokens.border_hairline),
+                                1.0,
+                                cap_radius(4.0, theme.rounding),
+                                None,
+                            );
+                            draw_list.push_text(
+                                pill,
+                                format!("Loading image: {alt}…"),
+                                tokens.fg_muted,
+                                FontKind::Sans,
+                                11.0,
+                                FontWeight::Regular,
+                                TextAlign::Center,
+                                true,
+                            );
+                        }
+                        _ => {
+                            let label = if alt.is_empty() {
+                                format!("Image unavailable: {src}")
+                            } else {
+                                format!("Image unavailable: {alt}")
+                            };
+                            let pill = RectF::new(img_x, y + 4.0, (max_img_w).min(300.0), 20.0);
+                            draw_list.push_rect(
+                                pill,
+                                tokens.surface_pane_header,
+                                Some(tokens.border_subtle),
+                                1.0,
+                                cap_radius(4.0, theme.rounding),
+                                None,
+                            );
+                            draw_list.push_icon(
+                                RectF::new(pill.x + 6.0, pill.y + 4.0, 12.0, 12.0),
+                                IconId::Warning,
+                                tokens.fg_muted,
+                            );
+                            draw_list.push_text(
+                                RectF::new(pill.x + 22.0, pill.y, (pill.w - 28.0).max(0.0), pill.h),
+                                label,
+                                tokens.fg_muted,
+                                FontKind::Sans,
+                                11.0,
+                                FontWeight::Regular,
+                                TextAlign::Left,
+                                true,
+                            );
                         }
                     }
-                    Some(MarkdownInlineImage::Loading) => {
-                        let pill = RectF::new(img_x, y + 4.0, (max_img_w).min(260.0), 20.0);
-                        draw_list.push_rect(
-                            pill,
-                            tokens.surface_pane_header,
-                            Some(tokens.border_hairline),
-                            1.0,
-                            cap_radius(4.0, theme.rounding),
-                            None,
-                        );
-                        draw_list.push_text(
-                            pill,
-                            format!("Loading image: {alt}…"),
-                            tokens.fg_muted,
-                            FontKind::Sans,
-                            11.0,
-                            FontWeight::Regular,
-                            TextAlign::Center,
-                            true,
-                        );
-                    }
-                    _ => {
-                        let label = if alt.is_empty() {
-                            format!("Image unavailable: {src}")
-                        } else {
-                            format!("Image unavailable: {alt}")
-                        };
-                        let pill = RectF::new(img_x, y + 4.0, (max_img_w).min(300.0), 20.0);
-                        draw_list.push_rect(
-                            pill,
-                            tokens.surface_pane_header,
-                            Some(tokens.border_subtle),
-                            1.0,
-                            cap_radius(4.0, theme.rounding),
-                            None,
-                        );
-                        draw_list.push_icon(
-                            RectF::new(pill.x + 6.0, pill.y + 4.0, 12.0, 12.0),
-                            IconId::Warning,
-                            tokens.fg_muted,
-                        );
-                        draw_list.push_text(
-                            RectF::new(pill.x + 22.0, pill.y, (pill.w - 28.0).max(0.0), pill.h),
-                            label,
-                            tokens.fg_muted,
-                            FontKind::Sans,
-                            11.0,
-                            FontWeight::Regular,
-                            TextAlign::Left,
-                            true,
-                        );
-                    }
                 }
-            }
-            TextRenderRow::MarkdownParagraph { text, is_target } => {
-                if *is_target {
-                    draw_list.push_rect(
-                        row_rect,
-                        tokens.accent_primary.with_alpha_f32(0.14),
-                        None,
-                        0.0,
-                        0.0,
-                        None,
+                TextRenderRow::MarkdownParagraph { text, is_target } => {
+                    if *is_target {
+                        draw_list.push_rect(
+                            row_rect,
+                            tokens.accent_primary.with_alpha_f32(0.14),
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                        );
+                    }
+                    let tx = body.x + 14.0;
+                    let tw = (body.w - scrollbar_reserve - 28.0).max(0.0);
+                    emit_markdown_inline_rich_text(
+                        draw_list,
+                        RectF::new(tx, y + 2.0, tw, row_h - 2.0),
+                        body,
+                        text,
+                        tokens.fg_primary,
+                        color_inline_code,
+                        tokens,
+                        measurer,
                     );
                 }
-                let tx = body.x + 14.0;
-                let tw = (body.w - scrollbar_reserve - 28.0).max(0.0);
-                emit_markdown_inline_rich_text(
-                    draw_list,
-                    RectF::new(tx, y + 2.0, tw, row_h - 2.0),
-                    body,
-                    text,
-                    tokens.fg_primary,
-                    color_inline_code,
-                    tokens,
-                    measurer,
-                );
             }
         }
-    }
 
-    // Thin vertical scrollbar when content overflows
-    if max_scroll > 0.5 && body.h > 20.0 {
-        let track = RectF::new(
-            body.right() - 10.0,
-            body.y + 4.0,
-            8.0,
-            (body.h - 8.0).max(0.0),
-        );
-        let min_thumb = 24.0_f32.min(track.h);
-        let thumb_h = ((body.h / content_h) * track.h).clamp(min_thumb, track.h);
-        let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = track.y + frac * (track.h - thumb_h);
-        let thumb = RectF::new(track.x + 1.0, thumb_y, 6.0, thumb_h);
+        // Thin vertical scrollbar when content overflows
+        if max_scroll > 0.5 && body.h > 20.0 {
+            let track = RectF::new(
+                body.right() - 10.0,
+                body.y + 4.0,
+                8.0,
+                (body.h - 8.0).max(0.0),
+            );
+            let min_thumb = 24.0_f32.min(track.h);
+            let thumb_h = ((body.h / content_h) * track.h).clamp(min_thumb, track.h);
+            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track.y + frac * (track.h - thumb_h);
+            let thumb = RectF::new(track.x + 1.0, thumb_y, 6.0, thumb_h);
 
-        let sb_hot = interaction.is_hovered(&HitTarget::ViewerScrollbarThumb)
-            || interaction.is_pressed(&HitTarget::ViewerScrollbarThumb)
-            || interaction.is_hovered(&HitTarget::ViewerScrollbarTrack);
-        draw_list.push_rect(
-            thumb,
-            if sb_hot {
-                tokens.scrollbar_thumb_hover
-            } else {
-                tokens.scrollbar_thumb
-            },
-            None,
-            0.0,
-            3.0,
-            None,
-        );
-        draw_list.push_hit(
-            track,
-            HitTarget::ViewerScrollbarTrack,
-            z_layer::PANE_CHROME + 2,
-        );
-        draw_list.push_hit(
-            thumb,
-            HitTarget::ViewerScrollbarThumb,
-            z_layer::PANE_CHROME + 3,
-        );
-    }
+            let sb_hot = interaction.is_hovered(&HitTarget::ViewerScrollbarThumb)
+                || interaction.is_pressed(&HitTarget::ViewerScrollbarThumb)
+                || interaction.is_hovered(&HitTarget::ViewerScrollbarTrack);
+            draw_list.push_rect(
+                thumb,
+                if sb_hot {
+                    tokens.scrollbar_thumb_hover
+                } else {
+                    tokens.scrollbar_thumb
+                },
+                None,
+                0.0,
+                3.0,
+                None,
+            );
+            draw_list.push_hit(
+                track,
+                HitTarget::ViewerScrollbarTrack,
+                z_layer::PANE_CHROME + 2,
+            );
+            draw_list.push_hit(
+                thumb,
+                HitTarget::ViewerScrollbarThumb,
+                z_layer::PANE_CHROME + 3,
+            );
+        }
 
-    draw_list.pop_clip();
+        inline_images
+    });
     TextRenderOutput {
         viewport_h: body.h,
         content_h,
@@ -4355,7 +5451,7 @@ fn render_viewer_search_bar(
         true,
     );
     let caret_x = input_rect.x
-        + (state.input.text().chars().count() as f32 * 7.2).min((input_rect.w - 2.0).max(0.0));
+        + (state.input.cursor_char_col() as f32 * 7.2).min((input_rect.w - 2.0).max(0.0));
     draw_list.push_rect(
         RectF::new(caret_x, input_rect.y + 3.0, 1.5, 14.0),
         tokens.accent_primary,
@@ -4531,9 +5627,8 @@ fn render_audio_content(
             true,
         );
     }
-    if let Some(warn) = aud.warning_banner.as_deref()
-        && !warn.is_empty()
-    {
+    let warn_text = aud.non_empty_warning();
+    if let Some(warn) = warn_text {
         draw_list.push_text(
             RectF::new(card.x + 16.0, card.y + 54.0, (card.w - 32.0).max(0.0), 16.0),
             warn,
@@ -4546,12 +5641,7 @@ fn render_audio_content(
         );
     }
 
-    let wave_top = card.y
-        + if aud.warning_banner.is_some() {
-            76.0
-        } else {
-            62.0
-        };
+    let wave_top = card.y + if warn_text.is_some() { 76.0 } else { 62.0 };
     let wave_rect = RectF::new(
         card.x + 16.0,
         wave_top,
@@ -4817,38 +5907,41 @@ fn render_pdf_content(
         z_layer::PANE_CHROME + 1,
     );
 
-    let computed = if pdf.texture_key != 0 && pdf.page_width > 0 && pdf.page_height > 0 {
-        compute_media_placement(
-            pdf.page_width,
-            pdf.page_height,
+    let surface = pdf.surface();
+    let computed = match surface {
+        PdfPageSurface::Rasterized { width, height, .. } => compute_media_placement(
+            width.get(),
+            height.get(),
             canvas,
             pdf.viewport.zoom,
             pdf.viewport.fit_mode,
             pdf.viewport.pan_offset,
-        )
-    } else {
-        None
+        ),
+        PdfPageSurface::TextFallback { .. } => None,
     };
 
-    let placement = computed.map(|c| {
-        draw_list.push_rect(
-            c.dest_rect,
-            Rgba::new(0, 0, 0, 0),
-            Some(tokens.border_subtle),
-            1.0,
-            cap_radius(2.0, theme.rounding),
-            None,
-        );
-        ViewerImagePlacement {
-            texture_key: pdf.texture_key,
-            dest_rect: c.dest_rect,
-            uv_bounds: c.uv_bounds,
-            clip_rect: c.clip_rect,
-            corner_radius: cap_radius(2.0, theme.rounding),
-            opacity: 1.0,
-            pixel_crisp: c.effective_zoom > 2.0,
+    let placement = match (&surface, computed) {
+        (PdfPageSurface::Rasterized { texture_key, .. }, Some(c)) => {
+            draw_list.push_rect(
+                c.dest_rect,
+                Rgba::new(0, 0, 0, 0),
+                Some(tokens.border_subtle),
+                1.0,
+                cap_radius(2.0, theme.rounding),
+                None,
+            );
+            Some(ViewerImagePlacement {
+                texture_key: texture_key.get(),
+                dest_rect: c.dest_rect,
+                uv_bounds: c.uv_bounds,
+                clip_rect: c.clip_rect,
+                corner_radius: cap_radius(2.0, theme.rounding),
+                opacity: 1.0,
+                pixel_crisp: c.effective_zoom > 2.0,
+            })
         }
-    });
+        _ => None,
+    };
 
     // Text-only fallback when rasterizer (`pdftoppm`) is unavailable
     if placement.is_none() && !canvas.is_empty() {
@@ -4861,10 +5954,10 @@ fn render_pdf_content(
             cap_radius(6.0, theme.rounding),
             None,
         );
-        let notice = pdf
-            .fallback_notice
-            .as_deref()
-            .unwrap_or("PDF text preview (raster page unavailable)");
+        let notice = match &surface {
+            PdfPageSurface::TextFallback { notice } => notice.as_str(),
+            PdfPageSurface::Rasterized { .. } => "PDF text preview (raster page unavailable)",
+        };
         draw_list.push_text(
             RectF::new(card.x + 12.0, card.y + 10.0, (card.w - 24.0).max(0.0), 18.0),
             notice,
@@ -4944,16 +6037,25 @@ fn render_pdf_toolbar(
     let btn_y = bar.y + (bar.h - 24.0) * 0.5;
     let mut x = bar.x + 8.0;
 
-    // Prev page button
+    let bounds = pdf.page_bounds();
+    let is_raster = matches!(pdf.surface(), PdfPageSurface::Rasterized { .. });
+    let is_loading = matches!(pdf.load_state(), PdfPageLoadState::Loading { .. });
+
+    // Prev page button (interactive only when current > 1)
     let prev_rect = RectF::new(x, btn_y, 24.0, 24.0);
-    let (pf, pb) = interaction
-        .button_surface(&HitTarget::ViewerPdfPrevPage, false, tokens)
-        .unwrap_or((tokens.surface_row_hover, Some(tokens.border_hairline)));
+    let can_prev = bounds.current.get() > 1;
+    let (pf, pb) = if can_prev {
+        interaction
+            .button_surface(&HitTarget::ViewerPdfPrevPage, false, tokens)
+            .unwrap_or((tokens.surface_row_hover, Some(tokens.border_hairline)))
+    } else {
+        (tokens.surface_pane_header, Some(tokens.border_hairline))
+    };
     draw_list.push_rect(prev_rect, pf, pb, 1.0, r, None);
     draw_list.push_text(
         prev_rect,
         "◀",
-        if pdf.current_page > 1 {
+        if can_prev {
             tokens.fg_primary
         } else {
             tokens.fg_muted
@@ -4964,15 +6066,25 @@ fn render_pdf_toolbar(
         TextAlign::Center,
         false,
     );
-    draw_list.push_hit(prev_rect, HitTarget::ViewerPdfPrevPage, z);
+    if can_prev {
+        draw_list.push_hit(prev_rect, HitTarget::ViewerPdfPrevPage, z);
+    }
     x = prev_rect.right() + 4.0;
 
-    let page_label = format!("Page {} / {}", pdf.current_page, pdf.page_count);
-    let page_w = (page_label.len() as f32 * 6.4 + 8.0).clamp(68.0, 124.0);
+    let page_label = if is_loading {
+        format!("Loading… ({}/{})", bounds.current, bounds.total)
+    } else {
+        format!("Page {} / {}", bounds.current, bounds.total)
+    };
+    let page_w = (page_label.len() as f32 * 6.4 + 8.0).clamp(68.0, 140.0);
     draw_list.push_text(
         RectF::new(x, btn_y, page_w, 24.0),
         page_label,
-        tokens.fg_primary,
+        if is_loading {
+            tokens.status_working
+        } else {
+            tokens.fg_primary
+        },
         FontKind::Mono,
         11.0,
         FontWeight::SemiBold,
@@ -4981,16 +6093,21 @@ fn render_pdf_toolbar(
     );
     x += page_w + 4.0;
 
-    // Next page button
+    // Next page button (interactive only when current < total)
     let next_rect = RectF::new(x, btn_y, 24.0, 24.0);
-    let (nf, nb) = interaction
-        .button_surface(&HitTarget::ViewerPdfNextPage, false, tokens)
-        .unwrap_or((tokens.surface_row_hover, Some(tokens.border_hairline)));
+    let can_next = bounds.current < bounds.total;
+    let (nf, nb) = if can_next {
+        interaction
+            .button_surface(&HitTarget::ViewerPdfNextPage, false, tokens)
+            .unwrap_or((tokens.surface_row_hover, Some(tokens.border_hairline)))
+    } else {
+        (tokens.surface_pane_header, Some(tokens.border_hairline))
+    };
     draw_list.push_rect(next_rect, nf, nb, 1.0, r, None);
     draw_list.push_text(
         next_rect,
         "▶",
-        if pdf.current_page < pdf.page_count {
+        if can_next {
             tokens.fg_primary
         } else {
             tokens.fg_muted
@@ -5001,11 +6118,13 @@ fn render_pdf_toolbar(
         TextAlign::Center,
         false,
     );
-    draw_list.push_hit(next_rect, HitTarget::ViewerPdfNextPage, z);
+    if can_next {
+        draw_list.push_hit(next_rect, HitTarget::ViewerPdfNextPage, z);
+    }
     x = next_rect.right() + 8.0;
 
-    // Zoom controls if space fits
-    if bar.right() - x >= 150.0 {
+    // Zoom controls (only in rasterized mode and if space fits)
+    if is_raster && bar.right() - x >= 150.0 {
         let buttons: [(&str, f32, HitTarget, bool); 4] = [
             ("-", 24.0, HitTarget::ViewerZoomOut, false),
             (
@@ -5087,37 +6206,43 @@ fn render_image_content(
         z_layer::PANE_CHROME + 1,
     );
 
-    let computed = compute_media_placement(
-        img.width,
-        img.height,
-        canvas,
-        img.viewport.zoom,
-        img.viewport.fit_mode,
-        img.viewport.pan_offset,
-    );
-
-    let placement = computed.map(|c| {
-        if img.has_alpha {
-            render_checkerboard(draw_list, c.dest_rect, theme.is_dark);
-        }
-        draw_list.push_rect(
-            c.dest_rect,
-            Rgba::new(0, 0, 0, 0),
-            Some(tokens.border_subtle),
-            1.0,
-            cap_radius(2.0, theme.rounding),
-            None,
-        );
-        ViewerImagePlacement {
-            texture_key: img.texture_key,
-            dest_rect: c.dest_rect,
-            uv_bounds: c.uv_bounds,
-            clip_rect: c.clip_rect,
-            corner_radius: cap_radius(2.0, theme.rounding),
-            opacity: 1.0,
-            pixel_crisp: c.effective_zoom > 2.0,
-        }
+    let surface = img.surface();
+    let computed = surface.and_then(|s| {
+        compute_media_placement(
+            s.width.get(),
+            s.height.get(),
+            canvas,
+            img.viewport.zoom,
+            img.viewport.fit_mode,
+            img.viewport.pan_offset,
+        )
     });
+
+    let placement = match (surface, computed) {
+        (Some(s), Some(c)) => {
+            if img.has_alpha {
+                render_checkerboard(draw_list, c.dest_rect, theme.is_dark());
+            }
+            draw_list.push_rect(
+                c.dest_rect,
+                Rgba::new(0, 0, 0, 0),
+                Some(tokens.border_subtle),
+                1.0,
+                cap_radius(2.0, theme.rounding),
+                None,
+            );
+            Some(ViewerImagePlacement {
+                texture_key: s.texture_key.get(),
+                dest_rect: c.dest_rect,
+                uv_bounds: c.uv_bounds,
+                clip_rect: c.clip_rect,
+                corner_radius: cap_radius(2.0, theme.rounding),
+                opacity: 1.0,
+                pixel_crisp: c.effective_zoom > 2.0,
+            })
+        }
+        _ => None,
+    };
 
     // Footer toolbar: [-][100%][+][Fit]   125%        1920×1080 · PNG · 412 KB
     let eff_zoom = computed.map_or(img.viewport.zoom, |c| c.effective_zoom);
@@ -5248,7 +6373,7 @@ fn render_video_content(
     // Dark cinematic backdrop for video
     draw_list.push_rect(
         canvas_outer,
-        if theme.is_dark {
+        if theme.is_dark() {
             Rgba::new(8, 8, 10, 255)
         } else {
             tokens.surface_frame
@@ -5264,29 +6389,37 @@ fn render_video_content(
         z_layer::PANE_CHROME + 1,
     );
 
-    let computed = compute_media_placement(
-        vid.width,
-        vid.height,
-        canvas,
-        vid.viewport.zoom,
-        vid.viewport.fit_mode,
-        vid.viewport.pan_offset,
-    );
+    let surface = vid.surface();
+    let computed = match surface {
+        VideoFrameSurface::Decoded { width, height, .. } => compute_media_placement(
+            width.get(),
+            height.get(),
+            canvas,
+            vid.viewport.zoom,
+            vid.viewport.fit_mode,
+            vid.viewport.pan_offset,
+        ),
+        VideoFrameSurface::PendingFirstFrame => None,
+    };
 
-    let placement = computed.and_then(|c| {
-        (vid.texture_key != 0).then_some(ViewerImagePlacement {
-            texture_key: vid.texture_key,
+    let placement = match (surface, computed) {
+        (VideoFrameSurface::Decoded { texture_key, .. }, Some(c)) => Some(ViewerImagePlacement {
+            texture_key: texture_key.get(),
             dest_rect: c.dest_rect,
             uv_bounds: c.uv_bounds,
             clip_rect: c.clip_rect,
             corner_radius: cap_radius(2.0, theme.rounding),
             opacity: 1.0,
             pixel_crisp: c.effective_zoom > 2.0,
-        })
-    });
+        }),
+        _ => None,
+    };
 
-    // Center play badge overlay when paused
-    if !vid.playing && canvas_outer.w >= 64.0 && canvas_outer.h >= 64.0 {
+    // Center play badge overlay when paused or ended
+    if !matches!(vid.playback_status(), PlaybackStatus::Playing)
+        && canvas_outer.w >= 64.0
+        && canvas_outer.h >= 64.0
+    {
         let badge_size = 56.0;
         let badge = RectF::new(
             canvas_outer.x + (canvas_outer.w - badge_size) * 0.5,
@@ -6270,7 +7403,9 @@ fn parse_markdown_inline_segments(input: &str) -> Vec<MarkdownInlineSeg> {
             continue;
         }
 
-        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         let ch_len = ch.len_utf8();
         push_seg(&mut segs, &input[i..i + ch_len], MarkdownSpanKind::Text);
         i += ch_len;
@@ -6342,7 +7477,9 @@ fn parse_markdown_inline_into(
             continue;
         }
 
-        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -6542,7 +7679,8 @@ mod tests {
         let mut st = ViewerState::new();
         assert!(!st.open);
 
-        let id1 = st.open_loading_tab("/home/user/README.md", None, "Loading README.md…");
+        let (id1, _) =
+            st.open_loading_tab_with_gen("/home/user/README.md", None, "Loading README.md…");
         assert!(st.open);
         assert_eq!(st.tabs.len(), 1);
         assert_eq!(st.active_tab().unwrap().id, id1);
@@ -6562,7 +7700,7 @@ mod tests {
         ));
 
         // Same path on a remote host creates a distinct tab
-        let id2 = st.open_loading_tab(
+        let (id2, _) = st.open_loading_tab_with_gen(
             "/home/user/README.md",
             Some("mac-mini".into()),
             "Downloading from mac-mini…",
@@ -6904,7 +8042,7 @@ mod tests {
         };
 
         // 1. Loading state
-        let load_id = tree.viewer.open_loading_tab(
+        let (load_id, load_gen) = tree.viewer.open_loading_tab_with_gen(
             "/remote/video.mp4",
             Some("mac-mini".into()),
             "Downloading from mac-mini…",
@@ -6921,7 +8059,10 @@ mod tests {
         );
 
         // 2. Error state exposes Open External fallback hit target
-        assert!(tree.viewer.set_tab_error(load_id, "permission denied"));
+        assert!(
+            tree.viewer
+                .set_tab_error_for_gen(load_id, load_gen, "permission denied")
+        );
         let out_err = tree.render(&input, &theme, Instant::now(), 0.5);
         out_err
             .draw_list
@@ -7469,10 +8610,10 @@ let answer = 42;
         // Close first tab -> stays open; close last tab -> schedules `closing_viewer` fade-out!
         assert!(tree.close_viewer_tab(aud_id).is_some());
         assert!(tree.viewer.open);
-        assert!(tree.anim.closing_viewer.is_none());
+        assert!(tree.anim.viewer.closing_shadow().is_none());
         assert!(tree.close_viewer_tab(pdf_id).is_some());
         assert!(!tree.viewer.open);
-        assert!(tree.anim.closing_viewer.is_some());
+        assert!(tree.anim.viewer.closing_shadow().is_some());
     }
 
     #[test]

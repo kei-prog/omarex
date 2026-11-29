@@ -201,6 +201,7 @@ impl OmarexController {
                     width: placement.pixel_width,
                     height: placement.pixel_height,
                     source_path,
+                    placement,
                 },
                 Vec::new(),
             ));
@@ -279,7 +280,9 @@ impl OmarexController {
         if let Some((target, spans)) = self.resolve_terminal_target(key, col, row) {
             match &target {
                 HoveredTerminalTarget::Url(url) | HoveredTerminalTarget::ThreadLink(url) => {
-                    self.pending_hover_image = None;
+                    if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                        self.win.hover_image = HoverImageState::None;
+                    }
                     self.ui.hover_preview = Some(HoverPreviewState::FilePath {
                         path: url.clone(),
                         line: None,
@@ -320,20 +323,23 @@ impl OmarexController {
                             anchor_x: px,
                             anchor_y: py,
                         });
-                        if self
-                            .loaded_hover_image
-                            .as_ref()
-                            .is_some_and(|(p, _)| p == resolved_path)
-                        {
-                            self.hover_image_id = Some(HOVER_PREVIEW_IMAGE_GPU_ID);
-                            self.pending_hover_image = None;
-                        } else {
-                            self.hover_image_gen = self.hover_image_gen.saturating_add(1);
-                            self.pending_hover_image =
-                                Some((resolved_path.clone(), self.hover_image_gen));
+                        let already_loaded = matches!(
+                            &self.win.hover_image,
+                            HoverImageState::Loaded { path, .. } if path == resolved_path
+                        );
+                        if !already_loaded {
+                            self.win.hover_image_gen = self.win.hover_image_gen.saturating_add(1);
+                            // Transitions immediately to `Pending`, clearing any previous GPU texture
+                            // ID so the old image never flashes inside the new image's card.
+                            self.win.hover_image = HoverImageState::Pending {
+                                path: resolved_path.clone(),
+                                generation: self.win.hover_image_gen,
+                            };
                         }
                     } else {
-                        self.pending_hover_image = None;
+                        if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                            self.win.hover_image = HoverImageState::None;
+                        }
                         self.ui.hover_preview = Some(HoverPreviewState::FilePath {
                             path: display_path.clone(),
                             line: *line,
@@ -349,7 +355,9 @@ impl OmarexController {
                     column,
                     ..
                 } => {
-                    self.pending_hover_image = None;
+                    if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                        self.win.hover_image = HoverImageState::None;
+                    }
                     self.ui.hover_preview = Some(HoverPreviewState::FilePath {
                         path: remote_path.clone(),
                         line: *line,
@@ -364,7 +372,9 @@ impl OmarexController {
                     source_path,
                     ..
                 } => {
-                    self.pending_hover_image = None;
+                    if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                        self.win.hover_image = HoverImageState::None;
+                    }
                     let label = source_path
                         .as_ref()
                         .and_then(|p| p.file_name().and_then(|n| n.to_str()))
@@ -381,17 +391,21 @@ impl OmarexController {
                     });
                 }
             }
-            self.hovered_link_spans = (!spans.is_empty()).then(|| (key.clone(), spans));
-            self.hovered_terminal_target = Some((key.clone(), target));
-            self.needs_redraw = true;
+            self.win.terminal_hover = Some(TerminalHoverState {
+                cell: (key.clone(), col, row),
+                target,
+                link_spans: spans,
+            });
+            self.win.needs_redraw = true;
         } else {
-            self.hovered_terminal_target = None;
-            if self.hovered_link_spans.take().is_some() {
-                self.needs_redraw = true;
+            if self.win.terminal_hover.take().is_some() {
+                self.win.needs_redraw = true;
             }
-            self.pending_hover_image = None;
+            if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                self.win.hover_image = HoverImageState::None;
+            }
             if self.ui.hover_preview.take().is_some() {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
         }
     }
@@ -445,46 +459,53 @@ impl OmarexController {
                         .viewer
                         .jump_active_to_line(l as usize, column.map(|c| c as usize));
                 } else if is_pdf {
-                    if self.media_backend.pdf_goto_page(tab_id, l as usize)
+                    if self.win.media_backend.pdf_goto_page(tab_id, l as usize)
                         && let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Pdf(pdf) = &mut tab.content
                     {
                         pdf.loading_page = true;
                     }
                 } else {
-                    self.pending_tab_jump_lines.insert(tab_id, (l, column));
+                    self.win.pending_tab_jump_lines.insert(tab_id, (l, column));
                 }
             }
             self.ui.focus_viewer();
-            self.force_immediate_resize = true;
-            self.needs_redraw = true;
+            self.win.force_immediate_resize = true;
+            self.win.needs_redraw = true;
             return tab_id;
         }
 
-        let tab_id =
-            self.ui
-                .viewer
-                .open_loading_tab(path_key, None, format!("Loading {tab_label}…"));
+        let (tab_id, load_gen) = self.ui.viewer.open_loading_tab_with_gen(
+            path_key,
+            None,
+            format!("Loading {tab_label}…"),
+        );
+        self.win.viewer_tab_load_gens.insert(tab_id, load_gen);
         let media_kind = Self::media_kind_for_target(kind);
         let resolved_media = media_kind.resolve(&resolved_path);
         let initial_page = if resolved_media == MediaKind::Pdf {
             line.map(|p| p as usize)
         } else {
             if let Some(l) = line {
-                self.pending_tab_jump_lines.insert(tab_id, (l, column));
+                self.win.pending_tab_jump_lines.insert(tab_id, (l, column));
             }
             None
         };
         if let Some(page) = initial_page {
-            self.media_backend
-                .request_load_local_at(tab_id, resolved_path, media_kind, Some(page));
+            self.win.media_backend.request_load_local_at(
+                tab_id,
+                resolved_path,
+                media_kind,
+                Some(page),
+            );
         } else {
-            self.media_backend
+            self.win
+                .media_backend
                 .request_load_local(tab_id, resolved_path, media_kind);
         }
         self.ui.focus_viewer();
-        self.force_immediate_resize = true;
-        self.needs_redraw = true;
+        self.win.force_immediate_resize = true;
+        self.win.needs_redraw = true;
         tab_id
     }
 
@@ -501,13 +522,27 @@ impl OmarexController {
             .host(&key.host_id)
             .map(|h| h.label.clone())
             .unwrap_or_else(|| key.host_id.clone());
-        let tab_id = self.ui.viewer.open_loading_tab(
+        let (tab_id, load_gen) = self.ui.viewer.open_loading_tab_with_gen(
             remote_path.to_owned(),
             Some(host_label),
             format!("Downloading {remote_path}…"),
         );
+        // Tombstone any earlier in-flight remote download for this reused tab so out-of-order
+        // completion cannot clobber the newer load or fall through to an external open.
+        let mut stale_tids = Vec::new();
+        self.win.pending_viewer_downloads.retain(|tid, dl| {
+            if dl.tab_id == tab_id && dl.load_gen != load_gen {
+                stale_tids.push(tid.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for stale_tid in stale_tids {
+            self.cancelled_viewer_downloads.insert(stale_tid);
+        }
         if let Some(l) = line {
-            self.pending_tab_jump_lines.insert(tab_id, (l, column));
+            self.win.pending_tab_jump_lines.insert(tab_id, (l, column));
         }
 
         let media_kind = Self::media_kind_for_target(Some(kind));
@@ -517,10 +552,11 @@ impl OmarexController {
             .and_then(|(path, ver)| path.exists().then(|| ver.clone()).flatten());
         let transfer_id = format!("viewer-dl-{}", self.next_transfer_id);
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
-        self.pending_viewer_downloads.insert(
+        self.win.pending_viewer_downloads.insert(
             transfer_id.clone(),
             PendingRemoteViewerDownload {
                 tab_id,
+                load_gen,
                 remote_path: remote_path.to_owned(),
                 kind: media_kind,
             },
@@ -536,8 +572,8 @@ impl OmarexController {
             max_bytes: None,
         });
         self.ui.focus_viewer();
-        self.force_immediate_resize = true;
-        self.needs_redraw = true;
+        self.win.force_immediate_resize = true;
+        self.win.needs_redraw = true;
         tab_id
     }
 
@@ -779,6 +815,7 @@ impl OmarexController {
                 width,
                 height,
                 source_path,
+                placement,
             } => {
                 if let Some(path) = source_path
                     && path.exists()
@@ -805,16 +842,21 @@ impl OmarexController {
                     return;
                 }
 
-                match self.pane_store.read_kitty_image(key, *image_id) {
+                match self
+                    .pane_store
+                    .read_kitty_image_for_placement(key, placement)
+                {
                     Ok(Some(pixels)) if pixels.width > 0 && pixels.height > 0 => {
                         let title = format!("inline-image-{image_id}.png");
-                        let tab_id = self.ui.viewer.open_loading_tab(
+                        let (tab_id, load_gen) = self.ui.viewer.open_loading_tab_with_gen(
                             title,
                             None,
                             format!("Opening inline image ({width}×{height})…"),
                         );
+                        self.win.viewer_tab_load_gens.insert(tab_id, load_gen);
                         let texture_key = texture_key_for_tab(tab_id);
-                        self.viewer_upload_gen = self.viewer_upload_gen.saturating_add(1);
+                        self.record_viewer_tab_texture_key(tab_id, texture_key);
+                        self.win.viewer_upload_gen = self.win.viewer_upload_gen.saturating_add(1);
                         let byte_len = pixels.rgba8.len() as u64;
                         let img_state = ImageViewerState::new(
                             texture_key,
@@ -824,21 +866,25 @@ impl OmarexController {
                             Some(byte_len),
                             true,
                         );
-                        self.ui
-                            .viewer
-                            .set_tab_content(tab_id, ViewerContent::Image(img_state));
-                        self.pending_viewer_uploads.push(PendingViewerUpload {
-                            texture_key,
-                            generation: self.viewer_upload_gen,
-                            frame: RgbaFrame {
-                                width: pixels.width,
-                                height: pixels.height,
-                                rgba: pixels.rgba8,
-                            },
-                        });
+                        self.ui.viewer.set_tab_content_for_gen(
+                            tab_id,
+                            load_gen,
+                            ViewerContent::Image(img_state),
+                        );
+                        self.win
+                            .pending_viewer_texture_ops
+                            .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                texture_key,
+                                generation: self.win.viewer_upload_gen,
+                                frame: RgbaFrame {
+                                    width: pixels.width,
+                                    height: pixels.height,
+                                    rgba: pixels.rgba8,
+                                },
+                            }));
                         self.ui.focus_viewer();
-                        self.force_immediate_resize = true;
-                        self.needs_redraw = true;
+                        self.win.force_immediate_resize = true;
+                        self.win.needs_redraw = true;
                     }
                     Ok(_) => {
                         self.push_toast_at(
@@ -863,15 +909,15 @@ impl OmarexController {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ThreadOpenTargets {
-    pub(super) desktop_uri: Option<String>,
-    pub(super) web_fallback_url: Option<String>,
+pub(crate) struct ThreadOpenTargets {
+    pub(crate) desktop_uri: Option<String>,
+    pub(crate) web_fallback_url: Option<String>,
 }
 
 /// Encodes a single T3 thread/environment URI path segment (`A-Za-z0-9-_` verbatim, all other
 /// bytes percent-encoded uppercase). Matches T3 Code's `hostedSegment` / `encodeURIComponent`
 /// so literal `%` and `:` inside delegated thread IDs round-trip cleanly through T3 Code's router.
-fn encode_t3_uri_segment(raw: &str) -> String {
+pub(crate) fn encode_t3_uri_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
@@ -887,7 +933,7 @@ fn encode_t3_uri_segment(raw: &str) -> String {
 /// Maps internal `t3-thread://v2/<env>/<thread>` links (which OS browsers/XDG do not handle)
 /// into T3 Code Desktop's registered `t3code://threads/<env>/<thread>` deep link plus T3's
 /// hosted web fallback `https://app.t3.codes/threads/<env>/<thread>`.
-pub(super) fn resolve_thread_open_targets(uri: &str) -> ThreadOpenTargets {
+pub(crate) fn resolve_thread_open_targets(uri: &str) -> ThreadOpenTargets {
     let trimmed = uri.trim();
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
     let (base, query_suffix) = match without_fragment.split_once('?') {

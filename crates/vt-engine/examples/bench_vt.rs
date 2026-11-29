@@ -125,20 +125,19 @@ fn bench_render_state() {
     let overscan = Overscan { above: 1, below: 1 };
 
     // Warmup
-    rs.begin_update(&term, overscan).unwrap();
-    rs.end_update().unwrap();
+    rs.start_update(&term, overscan).unwrap().finish().unwrap();
     rs.clean().unwrap();
 
     const ITERS: usize = 500;
 
-    // A) Clean frame skip (begin_update + end_update + DirtyState::Clean check)
+    // A) Clean frame skip (start_update + finish + DirtyState::Clean check)
     let mut clean_begin_ns = Vec::with_capacity(ITERS);
     let mut clean_total_ns = Vec::with_capacity(ITERS);
     for _ in 0..ITERS {
         let t0 = Instant::now();
-        let snap = rs.begin_update(&term, overscan).unwrap();
+        let pending = rs.start_update(&term, overscan).unwrap();
         let t1 = Instant::now();
-        rs.end_update().unwrap();
+        let snap = pending.finish().unwrap();
         assert_eq!(rs.dirty_state(), DirtyState::Clean);
         let t2 = Instant::now();
         black_box(snap);
@@ -146,7 +145,7 @@ fn bench_render_state() {
         clean_total_ns.push((t2 - t0).as_nanos() as u64);
     }
 
-    // B) 1-row partial update (mutate 1 line -> begin_update -> end_update -> for_each_dirty_row -> clean)
+    // B) 1-row partial update (mutate 1 line -> start_update -> finish -> for_each_dirty_row -> clean)
     let mut partial_begin_ns = Vec::with_capacity(ITERS);
     let mut partial_end_ns = Vec::with_capacity(ITERS);
     let mut partial_extract_ns = Vec::with_capacity(ITERS);
@@ -160,9 +159,9 @@ fn bench_render_state() {
         term.write(tick.as_bytes());
 
         let t0 = Instant::now();
-        let snap = rs.begin_update(&term, overscan).unwrap();
+        let pending = rs.start_update(&term, overscan).unwrap();
         let t1 = Instant::now();
-        rs.end_update().unwrap();
+        let snap = pending.finish().unwrap();
         let t2 = Instant::now();
         let mut dirty_rows = 0usize;
         rs.for_each_dirty_row(|row| {
@@ -197,9 +196,9 @@ fn bench_render_state() {
         term.write(line.as_bytes());
 
         let t0 = Instant::now();
-        let snap = rs.begin_update(&term, overscan).unwrap();
+        let pending = rs.start_update(&term, overscan).unwrap();
         let t1 = Instant::now();
-        rs.end_update().unwrap();
+        let snap = pending.finish().unwrap();
         let mut cell_count = 0usize;
         rs.for_each_row(|row| {
             cell_count += row.cells.len();

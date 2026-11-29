@@ -1,7 +1,8 @@
 //! Dual client-action dispatcher (`client.action.client_actions` and pushed
 //! `client_perform_requested`) plus multi-server `client_call_requested` proxy routing.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -250,28 +251,51 @@ pub enum ClientCommand {
     },
 }
 
+/// Validated authorized requester principal (parsed fail-closed from [`ClientPrincipal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizedPrincipal<'a> {
+    UnixPeer { uid: Option<u32> },
+    TailscaleUser { user_id: Option<&'a str> },
+    WindowsPeer,
+}
+
 /// Authorizes a `client_perform_requested` call using `requester.principal` ONLY
 /// (never trusts self-reported `requester.info`).
+///
+/// Fails **closed** on Unix peer UID verification: whenever `local_uid` is `Some(expected)`,
+/// `principal.uid` MUST be `Some(actual)` with `actual == expected` (missing UID is rejected!).
 pub fn authorize_principal(
     principal: &ClientPrincipal,
     local_uid: Option<u32>,
 ) -> Result<(), &'static str> {
+    parse_authorized_principal(principal, local_uid).map(|_| ())
+}
+
+/// Parses and authorizes a [`ClientPrincipal`] into an explicit [`AuthorizedPrincipal`].
+pub fn parse_authorized_principal<'a>(
+    principal: &'a ClientPrincipal,
+    local_uid: Option<u32>,
+) -> Result<AuthorizedPrincipal<'a>, &'static str> {
     match principal.kind.as_str() {
         "peer" => {
-            if let (Some(expected), Some(actual)) = (local_uid, principal.uid)
-                && actual != expected
-            {
-                return Err("peer UID mismatch");
+            if let Some(expected) = local_uid {
+                match principal.uid {
+                    Some(actual) if actual == expected => {}
+                    Some(_) => return Err("peer UID mismatch"),
+                    None => return Err("peer principal missing verified UID"),
+                }
             }
-            Ok(())
+            Ok(AuthorizedPrincipal::UnixPeer { uid: principal.uid })
         }
         "tailscale" => {
             if principal.is_tagged_machine() {
                 return Err("tagged Tailscale machine principals may not drive remote actions");
             }
-            Ok(())
+            Ok(AuthorizedPrincipal::TailscaleUser {
+                user_id: principal.user_id.as_deref(),
+            })
         }
-        "windows_peer" => Ok(()),
+        "windows_peer" => Ok(AuthorizedPrincipal::WindowsPeer),
         "anonymous" | "" => Err("anonymous clients may not drive remote actions"),
         _ => Err("unrecognized requester principal kind"),
     }
@@ -505,14 +529,92 @@ pub struct ProxyCallPlan {
 }
 
 impl ProxyCallPlan {
-    /// Builds the unordered `client.reply` payload when the remote server succeeds.
-    pub fn reply_ok(&self, result: serde_json::Value) -> ClientReplyPayload {
-        ClientReplyPayload::ok_value(self.call_id.clone(), result)
+    /// Consumes this plan and builds the single unordered `client.reply` payload on success
+    /// (compile-time at-most-once reply guarantee: `PromptAndProxyLifecycle.tla`).
+    pub fn into_reply_ok(self, result: serde_json::Value) -> ClientReplyPayload {
+        ClientReplyPayload::ok_value(self.call_id, result)
     }
 
-    /// Builds the unordered `client.reply` payload when the remote server fails or times out.
-    pub fn reply_error(&self, code: &str, message: impl Into<String>) -> ClientReplyPayload {
-        ClientReplyPayload::error(self.call_id.clone(), code, message)
+    /// Consumes this plan and builds the single unordered `client.reply` payload on failure/timeout.
+    pub fn into_reply_error(self, code: &str, message: impl Into<String>) -> ClientReplyPayload {
+        ClientReplyPayload::error(self.call_id, code, message)
+    }
+}
+
+/// Explicit tracker enforcing at-most-once `client.reply` delivery for concurrent in-flight
+/// `client_call_requested` multi-server proxy calls racing remote completion vs 10s timeout
+/// (`PromptAndProxyLifecycle.tla`: `ProxyReplyAtMostOnce`).
+#[derive(Debug, Default)]
+pub struct ProxyCallTracker {
+    in_flight: HashMap<String, (ProxyCallPlan, Instant)>,
+}
+
+impl ProxyCallTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn is_in_flight(&self, call_id: &str) -> bool {
+        self.in_flight.contains_key(call_id)
+    }
+
+    /// Registers an accepted [`ProxyCallPlan`] with its deadline. Returns `Err` if `call_id`
+    /// is already tracked (prevents duplicate execution).
+    pub fn register(
+        &mut self,
+        plan: ProxyCallPlan,
+        now: Instant,
+    ) -> Result<(), ClientReplyPayload> {
+        if self.in_flight.contains_key(&plan.call_id) {
+            return Err(plan.into_reply_error("conflict", "duplicate proxy call_id"));
+        }
+        let deadline = now.checked_add(plan.timeout).unwrap_or(now);
+        self.in_flight
+            .insert(plan.call_id.clone(), (plan, deadline));
+        Ok(())
+    }
+
+    /// Completes an in-flight call with a remote success result, returning `None` if already
+    /// replied (e.g. timed out earlier).
+    pub fn complete_ok(
+        &mut self,
+        call_id: &str,
+        result: serde_json::Value,
+    ) -> Option<ClientReplyPayload> {
+        let (plan, _) = self.in_flight.remove(call_id)?;
+        Some(plan.into_reply_ok(result))
+    }
+
+    /// Completes an in-flight call with an error, returning `None` if already replied.
+    pub fn complete_error(
+        &mut self,
+        call_id: &str,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Option<ClientReplyPayload> {
+        let (plan, _) = self.in_flight.remove(call_id)?;
+        Some(plan.into_reply_error(code, message))
+    }
+
+    /// Expires all calls whose deadline has passed, returning their single timeout replies.
+    pub fn expire_timed_out(&mut self, now: Instant) -> Vec<ClientReplyPayload> {
+        let expired_ids: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, (_, deadline))| now >= *deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut replies = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some((plan, _)) = self.in_flight.remove(&id) {
+                replies.push(plan.into_reply_error("timeout", "remote proxy call timed out"));
+            }
+        }
+        replies
     }
 }
 

@@ -24,6 +24,32 @@ pub enum HostConnectionState {
     Offline,
 }
 
+/// Explicit host locality & connection FSM (structurally prevents `Local` from being `Offline`/`Reconnecting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKind {
+    Local,
+    Remote(HostConnectionState),
+}
+
+/// Explicit sidebar filter FSM (structurally prevents a closed filter from filtering tabs).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SidebarFilter {
+    #[default]
+    Closed,
+    Open(TextInput),
+}
+
+/// Explicit sidebar view mode FSM bundling tree vs activity-filter controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarViewMode {
+    #[default]
+    Tree,
+    Activity {
+        sort: ActivitySortMode,
+        include_idle: bool,
+    },
+}
+
 /// Activity view grouping mode (`client.sidebar.activity.by_priority` vs `.by_session`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivitySortMode {
@@ -153,6 +179,41 @@ pub struct SidebarHostView {
     pub sessions: Vec<SidebarSessionView>,
 }
 
+impl SidebarHostView {
+    /// Returns the explicit [`HostKind`] (`Local` is always online).
+    #[must_use]
+    pub const fn host_kind(&self) -> HostKind {
+        if self.is_local {
+            HostKind::Local
+        } else {
+            HostKind::Remote(self.connection)
+        }
+    }
+
+    /// Constructs a [`SidebarHostView`] from an explicit [`HostKind`].
+    #[must_use]
+    pub fn from_host_kind(
+        host_id: impl Into<String>,
+        label: impl Into<String>,
+        kind: HostKind,
+        collapsed: bool,
+        sessions: Vec<SidebarSessionView>,
+    ) -> Self {
+        let (is_local, connection) = match kind {
+            HostKind::Local => (true, HostConnectionState::Online),
+            HostKind::Remote(conn) => (false, conn),
+        };
+        Self {
+            host_id: host_id.into(),
+            label: label.into(),
+            is_local,
+            connection,
+            collapsed,
+            sessions,
+        }
+    }
+}
+
 /// Computed vertical layout metrics for the scrollable sidebar tree/activity list.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SidebarScrollMetrics {
@@ -198,6 +259,57 @@ impl Default for SidebarState {
 }
 
 impl SidebarState {
+    /// Returns the explicit [`SidebarFilter`] state (`Closed` when hidden, `Open(input)` when open).
+    #[must_use]
+    pub fn filter_state(&self) -> SidebarFilter {
+        if self.filter_open {
+            SidebarFilter::Open(self.filter_input.clone())
+        } else {
+            SidebarFilter::Closed
+        }
+    }
+
+    /// Returns the active trimmed lowercase filter query ONLY when the filter bar is open.
+    ///
+    /// Fixes the hidden-filter bug where non-empty `filter_input` silently filtered tabs while closed.
+    #[must_use]
+    pub fn active_filter_query(&self) -> Option<String> {
+        if !self.filter_open {
+            return None;
+        }
+        let q = self.filter_input.text().trim().to_ascii_lowercase();
+        (!q.is_empty()).then_some(q)
+    }
+
+    /// Returns the explicit [`SidebarViewMode`].
+    #[must_use]
+    pub const fn view_mode(&self) -> SidebarViewMode {
+        if self.activity_mode {
+            SidebarViewMode::Activity {
+                sort: self.activity_sort,
+                include_idle: self.include_idle_in_activity,
+            }
+        } else {
+            SidebarViewMode::Tree
+        }
+    }
+
+    /// Transitions to an explicit [`SidebarViewMode`].
+    pub fn set_view_mode(&mut self, mode: SidebarViewMode) {
+        match mode {
+            SidebarViewMode::Tree => {
+                self.activity_mode = false;
+            }
+            SidebarViewMode::Activity { sort, include_idle } => {
+                self.activity_mode = true;
+                self.activity_sort = sort;
+                self.include_idle_in_activity = include_idle;
+            }
+        }
+        self.scroll_offset_y = 0.0;
+        self.last_auto_scrolled_tab = None;
+    }
+
     pub fn toggle_activity(&mut self) {
         self.activity_mode = !self.activity_mode;
         self.scroll_offset_y = 0.0;
@@ -299,7 +411,7 @@ pub fn compute_sidebar_scroll_metrics(
     }
     let scroll_rect = sidebar_scroll_viewport_rect(sidebar_rect, state);
     let viewport_height = scroll_rect.h.max(0.0);
-    let filter_query = state.filter_input.text().trim().to_ascii_lowercase();
+    let filter_query = state.active_filter_query().unwrap_or_default();
 
     let mut y = SIDEBAR_CONTENT_PAD;
     let mut active_tab_span: Option<(f32, f32)> = None;
@@ -626,80 +738,88 @@ pub fn render_sidebar(
     );
 
     if !scroll_rect.is_empty() {
-        draw_list.push_clip(scroll_rect);
-        let filter_query = state.filter_input.text().trim().to_ascii_lowercase();
-        if state.activity_mode && state.activity_sort == ActivitySortMode::ByPriority {
-            render_activity_priority_list(
-                draw_list,
-                scroll_rect,
-                effective_scroll_y,
-                hosts,
-                &filter_query,
-                state,
-                interaction,
-                &tokens,
-                theme.rounding,
-                anim_phase,
-                z,
-            );
-        } else {
-            render_host_session_tree(
-                draw_list,
-                scroll_rect,
-                effective_scroll_y,
-                hosts,
-                &filter_query,
-                state,
-                interaction,
-                &tokens,
-                theme.rounding,
-                anim_phase,
-                z,
-                tab_reorder,
-            );
-        }
+        draw_list.with_clip(scroll_rect, |draw_list| {
+            let filter_query = state.active_filter_query().unwrap_or_default();
+            if matches!(
+                state.view_mode(),
+                SidebarViewMode::Activity {
+                    sort: ActivitySortMode::ByPriority,
+                    ..
+                }
+            ) {
+                render_activity_priority_list(
+                    draw_list,
+                    scroll_rect,
+                    effective_scroll_y,
+                    hosts,
+                    &filter_query,
+                    state,
+                    interaction,
+                    &tokens,
+                    theme.rounding,
+                    anim_phase,
+                    z,
+                );
+            } else {
+                render_host_session_tree(
+                    draw_list,
+                    scroll_rect,
+                    effective_scroll_y,
+                    hosts,
+                    &filter_query,
+                    state,
+                    interaction,
+                    &tokens,
+                    theme.rounding,
+                    anim_phase,
+                    z,
+                    tab_reorder,
+                );
+            }
 
-        // Soft bottom edge feather when more scrollable tabs continue below the viewport
-        // so clipped tab cards fade smoothly into the footer bar instead of harsh half-cuts.
-        if scroll_metrics.max_scroll > 0.5 && effective_scroll_y < scroll_metrics.max_scroll - 1.0 {
-            let fade_h = 12.0_f32.min(scroll_rect.h * 0.25);
-            let step_h = fade_h / 3.0;
-            for (step, alpha) in [(0, 0.28_f32), (1, 0.58), (2, 0.88)] {
+            // Soft bottom edge feather when more scrollable tabs continue below the viewport
+            // so clipped tab cards fade smoothly into the footer bar instead of harsh half-cuts.
+            if scroll_metrics.max_scroll > 0.5
+                && effective_scroll_y < scroll_metrics.max_scroll - 1.0
+            {
+                let fade_h = 12.0_f32.min(scroll_rect.h * 0.25);
+                let step_h = fade_h / 3.0;
+                for (step, alpha) in [(0, 0.28_f32), (1, 0.58), (2, 0.88)] {
+                    draw_list.push_rect(
+                        RectF::new(
+                            scroll_rect.x,
+                            scroll_rect.bottom() - fade_h + step as f32 * step_h,
+                            (scroll_rect.w - 1.0).max(0.0),
+                            step_h + 0.5,
+                        ),
+                        tokens.surface_sidebar.with_alpha_f32(alpha),
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                    );
+                }
+            }
+
+            // Subtle overlay scroll indicator when sidebar content overflows its viewport.
+            if scroll_metrics.max_scroll > 0.5 && scroll_metrics.content_height > 0.0 {
+                let track_h = (scroll_rect.h - 10.0).max(16.0);
+                let min_thumb = 24.0_f32.min(track_h);
+                let thumb_h = ((scroll_rect.h / scroll_metrics.content_height) * track_h)
+                    .clamp(min_thumb, track_h);
+                let ratio = (effective_scroll_y / scroll_metrics.max_scroll).clamp(0.0, 1.0);
+                let thumb_y = scroll_rect.y + 5.0 + ratio * (track_h - thumb_h);
+                let thumb_x = (scroll_rect.right() - 5.0).max(scroll_rect.x);
                 draw_list.push_rect(
-                    RectF::new(
-                        scroll_rect.x,
-                        scroll_rect.bottom() - fade_h + step as f32 * step_h,
-                        (scroll_rect.w - 1.0).max(0.0),
-                        step_h + 0.5,
-                    ),
-                    tokens.surface_sidebar.with_alpha_f32(alpha),
+                    RectF::new(thumb_x, thumb_y, 3.0, thumb_h),
+                    tokens.fg_muted.with_alpha_f32(0.36),
                     None,
                     0.0,
-                    0.0,
+                    1.5,
                     None,
                 );
             }
-        }
-
-        // Subtle overlay scroll indicator when sidebar content overflows its viewport.
-        if scroll_metrics.max_scroll > 0.5 && scroll_metrics.content_height > 0.0 {
-            let track_h = (scroll_rect.h - 10.0).max(16.0);
-            let min_thumb = 24.0_f32.min(track_h);
-            let thumb_h = ((scroll_rect.h / scroll_metrics.content_height) * track_h)
-                .clamp(min_thumb, track_h);
-            let ratio = (effective_scroll_y / scroll_metrics.max_scroll).clamp(0.0, 1.0);
-            let thumb_y = scroll_rect.y + 5.0 + ratio * (track_h - thumb_h);
-            let thumb_x = (scroll_rect.right() - 5.0).max(scroll_rect.x);
-            draw_list.push_rect(
-                RectF::new(thumb_x, thumb_y, 3.0, thumb_h),
-                tokens.fg_muted.with_alpha_f32(0.36),
-                None,
-                0.0,
-                1.5,
-                None,
-            );
-        }
-        draw_list.pop_clip();
+        });
     }
 
     // 6. Bottom utility bar (`38px`, opaque backdrop + crisp search / + Session / settings / hosts)
@@ -1093,236 +1213,243 @@ fn render_host_session_tree(
     };
 
     if !content_clip.is_empty() {
-        draw_list.push_clip(content_clip);
-        let mut y = base_y;
-        for (host_idx, host) in hosts.iter().enumerate() {
-            if host_idx > 0 {
-                y += HOST_GROUP_GAP;
-            }
-            let host_rect = RectF::new(inner_x, y, inner_w, 26.0);
-            if host_rect.bottom() >= content_clip.y && host_rect.y <= content_clip.bottom() {
-                let host_target = HitTarget::HostHeader {
-                    host_id: host.host_id.clone(),
-                };
-                let host_plus_target = HitTarget::HostNewSession {
-                    host_id: host.host_id.clone(),
-                };
-                let host_hot = interaction.is_hovered(&host_target)
-                    || interaction.is_hovered(&host_plus_target);
-                if let Some((fill, _)) = interaction.button_surface(&host_target, false, tokens) {
-                    draw_list.push_rect(host_rect, fill, None, 0.0, row_r, None);
-                } else if host_hot {
+        draw_list.with_clip(content_clip, |draw_list| {
+            let mut y = base_y;
+            for (host_idx, host) in hosts.iter().enumerate() {
+                if host_idx > 0 {
+                    y += HOST_GROUP_GAP;
+                }
+                let host_rect = RectF::new(inner_x, y, inner_w, 26.0);
+                if host_rect.bottom() >= content_clip.y && host_rect.y <= content_clip.bottom() {
+                    let host_target = HitTarget::HostHeader {
+                        host_id: host.host_id.clone(),
+                    };
+                    let host_plus_target = HitTarget::HostNewSession {
+                        host_id: host.host_id.clone(),
+                    };
+                    let host_hot = interaction.is_hovered(&host_target)
+                        || interaction.is_hovered(&host_plus_target);
+                    if let Some((fill, _)) = interaction.button_surface(&host_target, false, tokens)
+                    {
+                        draw_list.push_rect(host_rect, fill, None, 0.0, row_r, None);
+                    } else if host_hot {
+                        draw_list.push_rect(
+                            host_rect,
+                            tokens.surface_row_hover,
+                            None,
+                            0.0,
+                            row_r,
+                            None,
+                        );
+                    }
+                    let host_icon = if host.is_local {
+                        IconId::Terminal
+                    } else {
+                        IconId::Server
+                    };
+                    let host_chev = if host.collapsed {
+                        IconId::ChevronRight
+                    } else {
+                        IconId::ChevronDown
+                    };
+                    draw_list.push_icon(
+                        RectF::new(host_rect.x + 3.0, host_rect.y + 7.5, 11.0, 11.0),
+                        host_chev,
+                        if host_hot {
+                            tokens.fg_secondary
+                        } else {
+                            tokens.fg_muted
+                        },
+                    );
+                    draw_list.push_icon(
+                        RectF::new(host_rect.x + 16.0, host_rect.y + 6.0, 14.0, 14.0),
+                        host_icon,
+                        if host_hot {
+                            tokens.fg_primary
+                        } else {
+                            tokens.fg_secondary
+                        },
+                    );
+                    draw_list.push_text(
+                        RectF::new(
+                            host_rect.x + 35.0,
+                            host_rect.y + 4.0,
+                            (host_rect.w - 74.0).max(0.0),
+                            18.0,
+                        ),
+                        &host.label,
+                        tokens.fg_primary,
+                        FontKind::Sans,
+                        12.5,
+                        FontWeight::Medium,
+                        TextAlign::Left,
+                        true,
+                    );
+                    let host_plus_rect = RectF::new(
+                        (host_rect.right() - 36.0).max(host_rect.x),
+                        host_rect.y + 3.0,
+                        20.0,
+                        20.0,
+                    );
+                    if let Some((fill, stroke)) =
+                        interaction.button_surface(&host_plus_target, false, tokens)
+                    {
+                        draw_list.push_rect(host_plus_rect, fill, stroke, 1.0, row_r, None);
+                    }
+                    draw_list.push_icon(
+                        RectF::new(host_plus_rect.x + 4.0, host_plus_rect.y + 4.0, 12.0, 12.0),
+                        IconId::Plus,
+                        if interaction.is_hovered(&host_plus_target) {
+                            tokens.fg_primary
+                        } else if host_hot {
+                            tokens.fg_secondary
+                        } else {
+                            tokens.fg_muted
+                        },
+                    );
+                    let conn_color = match host.connection {
+                        HostConnectionState::Online => tokens.status_done,
+                        HostConnectionState::Reconnecting => tokens.status_blocked,
+                        HostConnectionState::Offline => tokens.status_error,
+                    };
                     draw_list.push_rect(
-                        host_rect,
-                        tokens.surface_row_hover,
+                        RectF::new(
+                            (host_rect.right() - 12.0).max(host_rect.x),
+                            host_rect.y + 10.0,
+                            6.0,
+                            6.0,
+                        ),
+                        conn_color,
                         None,
                         0.0,
-                        row_r,
+                        3.0,
                         None,
                     );
+                    draw_list.push_hit(host_rect.intersect(content_clip), host_target, z + 1);
+                    let plus_hit = host_plus_rect.intersect(content_clip);
+                    if !plus_hit.is_empty() {
+                        draw_list.push_hit(plus_hit, host_plus_target, z + 2);
+                    }
                 }
-                let host_icon = if host.is_local {
-                    IconId::Terminal
-                } else {
-                    IconId::Server
-                };
-                let host_chev = if host.collapsed {
-                    IconId::ChevronRight
-                } else {
-                    IconId::ChevronDown
-                };
-                draw_list.push_icon(
-                    RectF::new(host_rect.x + 3.0, host_rect.y + 7.5, 11.0, 11.0),
-                    host_chev,
-                    if host_hot {
-                        tokens.fg_secondary
-                    } else {
-                        tokens.fg_muted
-                    },
-                );
-                draw_list.push_icon(
-                    RectF::new(host_rect.x + 16.0, host_rect.y + 6.0, 14.0, 14.0),
-                    host_icon,
-                    if host_hot {
-                        tokens.fg_primary
-                    } else {
-                        tokens.fg_secondary
-                    },
-                );
-                draw_list.push_text(
-                    RectF::new(
-                        host_rect.x + 35.0,
-                        host_rect.y + 4.0,
-                        (host_rect.w - 74.0).max(0.0),
-                        18.0,
-                    ),
-                    &host.label,
-                    tokens.fg_primary,
-                    FontKind::Sans,
-                    12.5,
-                    FontWeight::Medium,
-                    TextAlign::Left,
-                    true,
-                );
-                let host_plus_rect = RectF::new(
-                    (host_rect.right() - 36.0).max(host_rect.x),
-                    host_rect.y + 3.0,
-                    20.0,
-                    20.0,
-                );
-                if let Some((fill, stroke)) =
-                    interaction.button_surface(&host_plus_target, false, tokens)
-                {
-                    draw_list.push_rect(host_plus_rect, fill, stroke, 1.0, row_r, None);
-                }
-                draw_list.push_icon(
-                    RectF::new(host_plus_rect.x + 4.0, host_plus_rect.y + 4.0, 12.0, 12.0),
-                    IconId::Plus,
-                    if interaction.is_hovered(&host_plus_target) {
-                        tokens.fg_primary
-                    } else if host_hot {
-                        tokens.fg_secondary
-                    } else {
-                        tokens.fg_muted
-                    },
-                );
-                let conn_color = match host.connection {
-                    HostConnectionState::Online => tokens.status_done,
-                    HostConnectionState::Reconnecting => tokens.status_blocked,
-                    HostConnectionState::Offline => tokens.status_error,
-                };
-                draw_list.push_rect(
-                    RectF::new(
-                        (host_rect.right() - 12.0).max(host_rect.x),
-                        host_rect.y + 10.0,
-                        6.0,
-                        6.0,
-                    ),
-                    conn_color,
-                    None,
-                    0.0,
-                    3.0,
-                    None,
-                );
-                draw_list.push_hit(host_rect.intersect(content_clip), host_target, z + 1);
-                let plus_hit = host_plus_rect.intersect(content_clip);
-                if !plus_hit.is_empty() {
-                    draw_list.push_hit(plus_hit, host_plus_target, z + 2);
-                }
-            }
-            y += HOST_ROW_ADVANCE;
+                y += HOST_ROW_ADVANCE;
 
-            if host.collapsed {
-                continue;
-            }
-
-            for session in &host.sessions {
-                let session_matches_filter = filter_query.is_empty()
-                    || session.label.to_ascii_lowercase().contains(filter_query)
-                    || host.label.to_ascii_lowercase().contains(filter_query);
-
-                let matching_tabs: Vec<&SidebarTabView> = session
-                    .tabs
-                    .iter()
-                    .filter(|t| {
-                        let activity_ok = !state.activity_mode
-                            || t.is_active_in_activity_view(state.include_idle_in_activity);
-                        let filter_ok =
-                            session_matches_filter || tab_matches_query(t, filter_query);
-                        activity_ok && filter_ok
-                    })
-                    .collect();
-
-                if !filter_query.is_empty() && !session_matches_filter && matching_tabs.is_empty() {
-                    continue;
-                }
-                if state.activity_mode && matching_tabs.is_empty() {
+                if host.collapsed {
                     continue;
                 }
 
-                let sess_rect = RectF::new(inner_x, y, inner_w, SESSION_ROW_HEIGHT);
-                if sess_rect.bottom() >= content_clip.y && sess_rect.y <= content_clip.bottom() {
-                    render_session_header(
-                        draw_list,
-                        sess_rect,
-                        content_clip,
-                        host,
-                        session,
-                        state,
-                        interaction,
-                        tokens,
-                        theme_rounding,
-                        z,
-                    );
-                }
-                y += SESSION_ROW_ADVANCE;
+                for session in &host.sessions {
+                    let session_matches_filter = filter_query.is_empty()
+                        || session.label.to_ascii_lowercase().contains(filter_query)
+                        || host.label.to_ascii_lowercase().contains(filter_query);
 
-                if session.collapsed {
-                    continue;
-                }
+                    let matching_tabs: Vec<&SidebarTabView> = session
+                        .tabs
+                        .iter()
+                        .filter(|t| {
+                            let activity_ok = !state.activity_mode
+                                || t.is_active_in_activity_view(state.include_idle_in_activity);
+                            let filter_ok =
+                                session_matches_filter || tab_matches_query(t, filter_query);
+                            activity_ok && filter_ok
+                        })
+                        .collect();
 
-                // Preserve exact server tab order (critical for `tr3x` T3 Code priority sorting!).
-                for tab in matching_tabs {
-                    let row_rect = RectF::new(inner_x, y, inner_w, TAB_ROW_HEIGHT);
-                    if row_rect.bottom() >= content_clip.y && row_rect.y <= content_clip.bottom() {
-                        render_tab_card(
+                    if !filter_query.is_empty()
+                        && !session_matches_filter
+                        && matching_tabs.is_empty()
+                    {
+                        continue;
+                    }
+                    if state.activity_mode && matching_tabs.is_empty() {
+                        continue;
+                    }
+
+                    let sess_rect = RectF::new(inner_x, y, inner_w, SESSION_ROW_HEIGHT);
+                    if sess_rect.bottom() >= content_clip.y && sess_rect.y <= content_clip.bottom()
+                    {
+                        render_session_header(
                             draw_list,
-                            row_rect,
+                            sess_rect,
                             content_clip,
-                            &host.host_id,
-                            &session.session_id,
-                            tab,
+                            host,
+                            session,
                             state,
                             interaction,
                             tokens,
                             theme_rounding,
-                            anim_phase,
                             z,
                         );
-                        if let Some(overlay) = tab_reorder
-                            && overlay.host_id == host.host_id
-                            && overlay.session_id == session.session_id
-                            && overlay.dragged_window_id == tab.window_id
-                        {
-                            draw_list.push_rect(
-                                row_rect,
-                                tokens.accent_primary.with_alpha_f32(0.10),
-                                Some(tokens.accent_primary.with_alpha_f32(0.70)),
-                                1.25,
-                                cap_radius(8.0, theme_rounding),
-                                None,
-                            );
-                        }
                     }
-                    y += TAB_ROW_ADVANCE;
+                    y += SESSION_ROW_ADVANCE;
+
+                    if session.collapsed {
+                        continue;
+                    }
+
+                    // Preserve exact server tab order (critical for `tr3x` T3 Code priority sorting!).
+                    for tab in matching_tabs {
+                        let row_rect = RectF::new(inner_x, y, inner_w, TAB_ROW_HEIGHT);
+                        if row_rect.bottom() >= content_clip.y
+                            && row_rect.y <= content_clip.bottom()
+                        {
+                            render_tab_card(
+                                draw_list,
+                                row_rect,
+                                content_clip,
+                                &host.host_id,
+                                &session.session_id,
+                                tab,
+                                state,
+                                interaction,
+                                tokens,
+                                theme_rounding,
+                                anim_phase,
+                                z,
+                            );
+                            if let Some(overlay) = tab_reorder
+                                && overlay.host_id == host.host_id
+                                && overlay.session_id == session.session_id
+                                && overlay.dragged_window_id == tab.window_id
+                            {
+                                draw_list.push_rect(
+                                    row_rect,
+                                    tokens.accent_primary.with_alpha_f32(0.10),
+                                    Some(tokens.accent_primary.with_alpha_f32(0.70)),
+                                    1.25,
+                                    cap_radius(8.0, theme_rounding),
+                                    None,
+                                );
+                            }
+                        }
+                        y += TAB_ROW_ADVANCE;
+                    }
                 }
             }
-        }
-        if let Some(overlay) = tab_reorder
-            && let Some(ind) = overlay.indicator_rect
-            && ind.bottom() >= content_clip.y
-            && ind.y <= content_clip.bottom()
-        {
-            draw_list.push_rect(ind, tokens.accent_primary, None, 0.0, 1.25, None);
-            let cy = ind.y + ind.h * 0.5;
-            draw_list.push_rect(
-                RectF::new(ind.x - 2.0, cy - 2.5, 5.0, 5.0),
-                tokens.accent_primary,
-                None,
-                0.0,
-                2.5,
-                None,
-            );
-            draw_list.push_rect(
-                RectF::new(ind.right() - 3.0, cy - 2.5, 5.0, 5.0),
-                tokens.accent_primary,
-                None,
-                0.0,
-                2.5,
-                None,
-            );
-        }
-        draw_list.pop_clip();
+            if let Some(overlay) = tab_reorder
+                && let Some(ind) = overlay.indicator_rect
+                && ind.bottom() >= content_clip.y
+                && ind.y <= content_clip.bottom()
+            {
+                draw_list.push_rect(ind, tokens.accent_primary, None, 0.0, 1.25, None);
+                let cy = ind.y + ind.h * 0.5;
+                draw_list.push_rect(
+                    RectF::new(ind.x - 2.0, cy - 2.5, 5.0, 5.0),
+                    tokens.accent_primary,
+                    None,
+                    0.0,
+                    2.5,
+                    None,
+                );
+                draw_list.push_rect(
+                    RectF::new(ind.right() - 3.0, cy - 2.5, 5.0, 5.0),
+                    tokens.accent_primary,
+                    None,
+                    0.0,
+                    2.5,
+                    None,
+                );
+            }
+        });
     }
 
     // Paint the sticky session header cleanly pinned at the top of `scroll_rect` with an opaque

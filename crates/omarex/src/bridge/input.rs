@@ -34,16 +34,16 @@ impl OmarexController {
     /// Routes a normalized keyboard event honoring [`FocusTarget`] (modals/find/filter first,
     /// then `KeymapEngine`, then `libghostty-vt` key encoding to PTY).
     pub fn handle_key(&mut self, input: &KeyInputEvent, now: Instant) {
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
 
         if input.pressed
             && input.canonical_key == "escape"
             && matches!(
-                self.active_drag,
+                self.win.gesture.active_drag(),
                 Some(ActiveDrag::PaneMove { .. } | ActiveDrag::TabReorder { .. })
             )
         {
-            self.active_drag = None;
+            self.win.gesture = PointerGesture::Idle;
             self.ui.tab_reorder_overlay = None;
             return;
         }
@@ -99,7 +99,7 @@ impl OmarexController {
             return;
         }
 
-        if let Some(cm_key) = self.copy_mode.as_ref().map(|c| c.block_key.clone())
+        if let Some(cm_key) = self.win.copy_mode.as_ref().map(|c| c.block_key.clone())
             && self.focused_block_key().as_ref() == Some(&cm_key)
         {
             if input.pressed && !input.composing {
@@ -111,7 +111,7 @@ impl OmarexController {
         // Keymap resolution applies on key press (non-composing).
         if input.pressed && !input.composing {
             let chord = KeyChord::new(input.mods, &input.canonical_key);
-            match self.actions.keymap_mut().resolve_key(chord) {
+            match self.actions.resolve_key(chord) {
                 KeyResolution::Action { action, args, .. } => {
                     self.ui.which_key = None;
                     self.dispatch_command_id(&action, args, now);
@@ -232,7 +232,7 @@ impl OmarexController {
     fn handle_sidebar_filter_key(&mut self, input: &KeyInputEvent) {
         if input.canonical_key == "escape" {
             self.ui.sidebar.close_filter();
-            self.ui.focus.restore_terminal();
+            self.ui.restore_focus_for_overlays();
             return;
         }
         let _ = apply_key_to_text_input(&mut self.ui.sidebar.filter_input, input);
@@ -366,7 +366,7 @@ impl OmarexController {
                     self.ui.viewer.close_search();
                 } else if self.ui.viewer.maximized {
                     self.ui.viewer.toggle_maximized();
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                 } else {
                     self.ui.focus.restore_terminal();
                 }
@@ -496,12 +496,12 @@ impl OmarexController {
                         Some(ViewerContent::Video(vid)) => {
                             let next = (vid.position_secs - 5.0).max(0.0);
                             vid.position_secs = next;
-                            self.media_backend.video_seek(tab_id, next);
+                            self.win.media_backend.video_seek(tab_id, next);
                         }
                         Some(ViewerContent::Audio(aud)) => {
                             let next = (aud.position_secs - 5.0).max(0.0);
                             aud.position_secs = next;
-                            self.media_backend.audio_seek(tab_id, next);
+                            self.win.media_backend.audio_seek(tab_id, next);
                         }
                         Some(ViewerContent::Pdf(_)) => {
                             self.dispatch_viewer_action(ViewerAction::PdfPrevPage { tab_id }, now);
@@ -519,13 +519,13 @@ impl OmarexController {
                             let max_t = vid.duration_secs.max(0.0);
                             let next = (vid.position_secs + 5.0).min(max_t);
                             vid.position_secs = next;
-                            self.media_backend.video_seek(tab_id, next);
+                            self.win.media_backend.video_seek(tab_id, next);
                         }
                         Some(ViewerContent::Audio(aud)) => {
                             let max_t = aud.duration_secs.max(0.0);
                             let next = (aud.position_secs + 5.0).min(max_t);
                             aud.position_secs = next;
-                            self.media_backend.audio_seek(tab_id, next);
+                            self.win.media_backend.audio_seek(tab_id, next);
                         }
                         Some(ViewerContent::Pdf(_)) => {
                             self.dispatch_viewer_action(ViewerAction::PdfNextPage { tab_id }, now);
@@ -593,26 +593,41 @@ impl OmarexController {
     /// Handles pointer motion (hover tracking, active drag updates, terminal mouse motion / selection,
     /// and cell-debounced file-path hover detection).
     pub fn handle_pointer_move(&mut self, px: f32, py: f32, mods: Modifiers, now: Instant) {
-        let moved = self.pointer_pos != (px, py);
-        self.pointer_pos = (px, py);
+        let moved = self.win.pointer_pos != (px, py);
+        self.win.pointer_pos = (px, py);
         if moved
-            && self.active_drag.is_none()
+            && self.win.gesture.active_drag().is_none()
             && let Some((key, ..)) = self.pane_cell_at_pointer(px, py)
         {
             self.reclaim_on_pointer_activity(&key, now);
         }
 
         // 1. Active drag takes priority
-        if let Some(drag) = self.active_drag.clone() {
-            self.needs_redraw = true;
-            match drag {
+        if let PointerGesture::Dragging {
+            button: owner_button,
+            drag,
+            mut pending_plain_link,
+        } = std::mem::take(&mut self.win.gesture)
+        {
+            self.win.needs_redraw = true;
+            if let Some(pending) = &pending_plain_link
+                && (px - pending.press_px.0).hypot(py - pending.press_px.1) >= 5.0
+            {
+                pending_plain_link = None;
+            }
+            let updated_drag = match drag {
                 ActiveDrag::SidebarResize { on_right } => {
-                    let raw = if on_right { self.viewport_w - px } else { px };
+                    let raw = if on_right {
+                        self.win.viewport_w - px
+                    } else {
+                        px
+                    };
                     self.ui.layout_cfg.sidebar_width = raw.clamp(
                         ChromeLayoutConfig::MIN_SIDEBAR_WIDTH,
                         ChromeLayoutConfig::MAX_SIDEBAR_WIDTH,
                     );
                     self.settings.sidebar_width_px = self.ui.layout_cfg.sidebar_width;
+                    ActiveDrag::SidebarResize { on_right }
                 }
                 ActiveDrag::SplitDivider {
                     host_id,
@@ -621,17 +636,24 @@ impl OmarexController {
                     split_target,
                 } => {
                     let ratio = compute_drag_ratio(&divider, px, py);
-                    if let Some((direction, before_block_id, after_block_id)) = split_target {
+                    if let Some((direction, before_block_id, after_block_id)) = split_target.clone()
+                    {
                         self.send_command(HostCommand::ResizePane {
-                            host_id,
+                            host_id: host_id.clone(),
                             request: SessionResizePaneRequest {
-                                session_id,
+                                session_id: session_id.clone(),
                                 direction,
                                 before_block_id,
                                 after_block_id,
                                 ratio: f64::from(ratio),
                             },
                         });
+                    }
+                    ActiveDrag::SplitDivider {
+                        host_id,
+                        session_id,
+                        divider,
+                        split_target,
                     }
                 }
                 ActiveDrag::FloatingLayer {
@@ -642,7 +664,6 @@ impl OmarexController {
                     start_px,
                     start_bounds,
                     workspace,
-                    ..
                 } => {
                     let next = compute_floating_drag_bounds(
                         start_bounds,
@@ -651,10 +672,10 @@ impl OmarexController {
                         (py - start_px.1) / workspace.h.max(1.0),
                     );
                     self.send_command(HostCommand::ResizeLayer {
-                        host_id,
+                        host_id: host_id.clone(),
                         request: SessionResizeLayerRequest {
-                            session_id,
-                            layer_id,
+                            session_id: session_id.clone(),
+                            layer_id: layer_id.clone(),
                             bounds: [
                                 f64::from(next[0]),
                                 f64::from(next[1]),
@@ -663,6 +684,15 @@ impl OmarexController {
                             ],
                         },
                     });
+                    ActiveDrag::FloatingLayer {
+                        host_id,
+                        session_id,
+                        layer_id,
+                        zone,
+                        start_px,
+                        start_bounds,
+                        workspace,
+                    }
                 }
                 ActiveDrag::TerminalSelection {
                     key,
@@ -690,6 +720,13 @@ impl OmarexController {
                         geom,
                         rectangle || mods.alt,
                     );
+                    ActiveDrag::TerminalSelection {
+                        key,
+                        content_rect,
+                        cell_w,
+                        cell_h,
+                        rectangle,
+                    }
                 }
                 ActiveDrag::PaneScrollbar { key, track_rect } => {
                     let frac = ((py - track_rect.y) / track_rect.h.max(1.0)).clamp(0.0, 1.0);
@@ -700,20 +737,23 @@ impl OmarexController {
                             .pane_store
                             .scroll_viewport(&key, ScrollViewport::Row(row));
                     }
+                    ActiveDrag::PaneScrollbar { key, track_rect }
                 }
                 ActiveDrag::ViewerDivider { workspace } => {
                     let ratio = compute_viewer_drag_ratio(workspace, px);
                     self.ui.viewer.set_split_ratio(ratio);
+                    ActiveDrag::ViewerDivider { workspace }
                 }
                 ActiveDrag::ViewerPan { last_px } => {
                     let dx = px - last_px.0;
                     let dy = py - last_px.1;
                     self.ui.viewer.pan_by(dx, dy);
-                    self.active_drag = Some(ActiveDrag::ViewerPan { last_px: (px, py) });
+                    ActiveDrag::ViewerPan { last_px: (px, py) }
                 }
                 ActiveDrag::ViewerScrollbar { track_rect } => {
                     let frac = ((py - track_rect.y) / track_rect.h.max(1.0)).clamp(0.0, 1.0);
                     self.ui.viewer.scroll_active_to_fraction(frac);
+                    ActiveDrag::ViewerScrollbar { track_rect }
                 }
                 ActiveDrag::ViewerVideoSeek { tab_id, bar_rect } => {
                     let frac = scrub_fraction_from_x(bar_rect, px);
@@ -721,8 +761,9 @@ impl OmarexController {
                         && let ViewerContent::Video(vid) = &mut tab.content
                     {
                         let secs = vid.seek_to_fraction(frac);
-                        self.media_backend.video_seek(tab_id, secs);
+                        self.win.media_backend.video_seek(tab_id, secs);
                     }
+                    ActiveDrag::ViewerVideoSeek { tab_id, bar_rect }
                 }
                 ActiveDrag::ViewerAudioSeek { tab_id, bar_rect } => {
                     let frac = scrub_fraction_from_x(bar_rect, px);
@@ -730,8 +771,9 @@ impl OmarexController {
                         && let ViewerContent::Audio(aud) = &mut tab.content
                     {
                         let secs = aud.seek_to_fraction(frac);
-                        self.media_backend.audio_seek(tab_id, secs);
+                        self.win.media_backend.audio_seek(tab_id, secs);
                     }
+                    ActiveDrag::ViewerAudioSeek { tab_id, bar_rect }
                 }
                 ActiveDrag::ViewerTextSelection { tab_id } => {
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
@@ -748,45 +790,50 @@ impl OmarexController {
                             txt.drag_selection(pos);
                         }
                     }
+                    ActiveDrag::ViewerTextSelection { tab_id }
                 }
                 ActiveDrag::PaneMove {
                     host_id,
                     session_id,
                     block_id,
-                    start_px,
-                    mut activated,
-                    mut hover_target,
+                    phase,
                 } => {
-                    if !activated && (px - start_px.0).hypot(py - start_px.1) >= 6.0 {
-                        activated = true;
-                    }
-                    if activated {
-                        hover_target = self.compute_pane_drop_target(&block_id, px, py);
-                    }
-                    self.active_drag = Some(ActiveDrag::PaneMove {
+                    let next_phase = match phase {
+                        PaneMovePhase::Armed { start_px } => {
+                            if (px - start_px.0).hypot(py - start_px.1) >= 6.0 {
+                                let hover_target = self.compute_pane_drop_target(&block_id, px, py);
+                                PaneMovePhase::Dragging { hover_target }
+                            } else {
+                                PaneMovePhase::Armed { start_px }
+                            }
+                        }
+                        PaneMovePhase::Dragging { .. } => {
+                            let hover_target = self.compute_pane_drop_target(&block_id, px, py);
+                            PaneMovePhase::Dragging { hover_target }
+                        }
+                    };
+                    ActiveDrag::PaneMove {
                         host_id,
                         session_id,
                         block_id,
-                        start_px,
-                        activated,
-                        hover_target,
-                    });
+                        phase: next_phase,
+                    }
                 }
                 ActiveDrag::TabReorder {
                     host_id,
                     session_id,
                     window_id,
-                    start_px,
-                    mut activated,
                     horizontal,
-                    mut before_window_id,
-                    mut has_valid_drop,
+                    phase,
                 } => {
-                    if !activated && (px - start_px.0).hypot(py - start_px.1) >= 6.0 {
-                        activated = true;
-                    }
-                    if activated {
-                        if let Some((before, ind_rect, valid)) = self.compute_tab_reorder_target(
+                    let is_now_dragging = match phase {
+                        TabReorderPhase::Armed { start_px } => {
+                            (px - start_px.0).hypot(py - start_px.1) >= 6.0
+                        }
+                        TabReorderPhase::Dragging => true,
+                    };
+                    let next_phase = if is_now_dragging {
+                        if let Some((_, ind_rect, valid)) = self.compute_tab_reorder_target(
                             &host_id,
                             &session_id,
                             &window_id,
@@ -794,8 +841,6 @@ impl OmarexController {
                             px,
                             py,
                         ) {
-                            before_window_id = before;
-                            has_valid_drop = valid;
                             self.ui.tab_reorder_overlay = Some(TabReorderOverlay {
                                 host_id: host_id.clone(),
                                 session_id: session_id.clone(),
@@ -803,37 +848,40 @@ impl OmarexController {
                                 indicator_rect: valid.then_some(ind_rect),
                             });
                         } else {
-                            before_window_id = None;
-                            has_valid_drop = false;
                             self.ui.tab_reorder_overlay = None;
                         }
-                    }
-                    self.active_drag = Some(ActiveDrag::TabReorder {
+                        TabReorderPhase::Dragging
+                    } else {
+                        phase
+                    };
+                    ActiveDrag::TabReorder {
                         host_id,
                         session_id,
                         window_id,
-                        start_px,
-                        activated,
                         horizontal,
-                        before_window_id,
-                        has_valid_drop,
-                    });
+                        phase: next_phase,
+                    }
                 }
-            }
+            };
+            self.win.gesture = PointerGesture::Dragging {
+                button: owner_button,
+                drag: updated_drag,
+                pending_plain_link,
+            };
             return;
         }
 
         // Cancel a pending plain link click once the pointer drags beyond click jitter.
-        if let Some(pending) = &self.pending_plain_link_click
-            && (px - pending.press_px.0).hypot(py - pending.press_px.1) >= 5.0
+        if let PointerGesture::ArmedPlainLinkClick { ref click, .. } = self.win.gesture
+            && (px - click.press_px.0).hypot(py - click.press_px.1) >= 5.0
         {
-            self.pending_plain_link_click = None;
+            self.win.gesture = PointerGesture::Idle;
         }
 
         // 2. Update unified chrome hover state + on-hover toolbar reveal
-        if let Some(out) = &self.last_ui_output {
+        if let Some(out) = &self.win.last_ui_output {
             if self.ui.update_pointer_hover(&out.draw_list, px, py) {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
 
             if self.ui.layout_cfg.toolbar_behavior == ToolbarBehavior::OnHover {
@@ -846,7 +894,7 @@ impl OmarexController {
                 let should_reveal = on_edge || (self.ui.layout_cfg.toolbar_revealed && on_toolbar);
                 if should_reveal != self.ui.layout_cfg.toolbar_revealed {
                     self.ui.layout_cfg.toolbar_revealed = should_reveal;
-                    self.needs_redraw = true;
+                    self.win.needs_redraw = true;
                 }
             }
 
@@ -856,7 +904,7 @@ impl OmarexController {
             if let Some((key, content_rect, col, row, rel_x, rel_y)) =
                 self.pane_cell_at_pointer(px, py)
             {
-                let metrics = self.last_cell_metrics.unwrap_or(CellMetrics {
+                let metrics = self.win.last_cell_metrics.unwrap_or(CellMetrics {
                     font_size: 14.0,
                     scale_factor: 1.0,
                     cell_width: 8.0,
@@ -896,19 +944,18 @@ impl OmarexController {
 
                 // Cell-debounced hover link/path/media detection (only runs on cell change!).
                 let cell_id = (key.clone(), col, row);
-                if self.hovered_path_cell.as_ref() != Some(&cell_id) {
-                    self.hovered_path_cell = Some(cell_id);
+                if self.win.terminal_hover.as_ref().map(|h| &h.cell) != Some(&cell_id) {
                     self.update_hovered_file_path(&key, col, row, px, py);
                 }
             } else {
-                self.hovered_path_cell = None;
-                self.hovered_terminal_target = None;
-                if self.hovered_link_spans.take().is_some() {
-                    self.needs_redraw = true;
+                if self.win.terminal_hover.take().is_some() {
+                    self.win.needs_redraw = true;
                 }
-                self.pending_hover_image = None;
+                if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+                    self.win.hover_image = HoverImageState::None;
+                }
                 if self.ui.hover_preview.take().is_some() {
-                    self.needs_redraw = true;
+                    self.win.needs_redraw = true;
                 }
             }
         }
@@ -925,13 +972,15 @@ impl OmarexController {
         time_ns: u64,
         now: Instant,
     ) {
-        self.pointer_pos = (px, py);
-        self.pending_plain_link_click = None;
-        self.needs_redraw = true;
+        self.win.pointer_pos = (px, py);
+        if matches!(self.win.gesture, PointerGesture::ArmedPlainLinkClick { .. }) {
+            self.win.gesture = PointerGesture::Idle;
+        }
+        self.win.needs_redraw = true;
 
         // Middle-click on a tab closes it immediately (`gui-spec.md §2.2`).
         if button == PointerButton::Middle {
-            if let Some(out) = &self.last_ui_output
+            if let Some(out) = &self.win.last_ui_output
                 && let Some(HitTarget::TabCard {
                     host_id,
                     session_id,
@@ -954,7 +1003,7 @@ impl OmarexController {
         }
 
         // Check if click lands inside a terminal pane's content rect (and NOT covered by modal/menu/header).
-        let is_pane_surface_hit = self.last_ui_output.as_ref().is_some_and(|out| {
+        let is_pane_surface_hit = self.win.last_ui_output.as_ref().is_some_and(|out| {
             matches!(
                 out.draw_list.hit_test(px, py),
                 Some(HitTarget::PaneSurface { .. })
@@ -971,10 +1020,11 @@ impl OmarexController {
             self.reclaim_on_pointer_activity(&key, now);
 
             let clicked_target = if matches!(button, PointerButton::Left | PointerButton::Right) {
-                self.hovered_terminal_target
+                self.win
+                    .terminal_hover
                     .as_ref()
-                    .filter(|(k, _)| k == &key)
-                    .map(|(_, t)| t.clone())
+                    .filter(|h| h.cell.0 == key)
+                    .map(|h| h.target.clone())
                     .or_else(|| self.resolve_terminal_target(&key, col, row).map(|(t, _)| t))
             } else {
                 None
@@ -994,7 +1044,7 @@ impl OmarexController {
             //    arm a non-drag click (fires on pointer-up if movement < 5px). When SGR mouse
             //    tracking is active (e.g. `tr3x`), consume press so TUI doesn't swallow the click;
             //    when tracking is off, fall through to selection so dragging still selects text!
-            let mut armed_plain_click = false;
+            let mut armed_plain_click: Option<PendingPlainLinkClick> = None;
             if button == PointerButton::Left
                 && !mods.ctrl
                 && !mods.super_key
@@ -1002,19 +1052,20 @@ impl OmarexController {
                 && !mods.shift
                 && let Some(target) = clicked_target.clone()
             {
-                self.pending_plain_link_click = Some(PendingPlainLinkClick {
+                let click = PendingPlainLinkClick {
                     key: key.clone(),
                     target,
                     press_px: (px, py),
-                });
-                armed_plain_click = true;
+                };
                 let mouse_tracking_active = self
                     .pane_store
                     .mouse_tracking_mode(&key)
                     .is_some_and(|m| m != MouseTrackingMode::None);
                 if mouse_tracking_active {
+                    self.win.gesture = PointerGesture::ArmedPlainLinkClick { button, click };
                     return;
                 }
+                armed_plain_click = Some(click);
             }
 
             // 3. Right-click over a detected link/path/image opens OmaRex's context menu with
@@ -1025,7 +1076,7 @@ impl OmarexController {
                 right_click_terminal_target = Some((key.clone(), target));
             } else {
                 // 4. Terminal SGR mouse tracking (honors Shift-bypass automatically via `encode_mouse`)
-                let metrics = self.last_cell_metrics.unwrap_or(CellMetrics {
+                let metrics = self.win.last_cell_metrics.unwrap_or(CellMetrics {
                     font_size: 14.0,
                     scale_factor: 1.0,
                     cell_width: 8.0,
@@ -1052,7 +1103,7 @@ impl OmarexController {
                     x: rel_x,
                     y: rel_y,
                 };
-                if !armed_plain_click
+                if armed_plain_click.is_none()
                     && let Ok(Some(bytes)) = self.pane_store.encode_mouse(&key, &mouse_in, geom)
                     && let Ok(data) = String::from_utf8(bytes)
                 {
@@ -1075,26 +1126,30 @@ impl OmarexController {
                         f64::from(rel_y),
                         time_ns,
                     );
-                    self.active_drag = Some(ActiveDrag::TerminalSelection {
-                        key,
-                        content_rect,
-                        cell_w: metrics.cell_width.max(1.0),
-                        cell_h: metrics.cell_height.max(1.0),
-                        rectangle: mods.alt,
-                    });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button,
+                        drag: ActiveDrag::TerminalSelection {
+                            key,
+                            content_rect,
+                            cell_w: metrics.cell_width.max(1.0),
+                            cell_h: metrics.cell_height.max(1.0),
+                            rectangle: mods.alt,
+                        },
+                        pending_plain_link: armed_plain_click,
+                    };
                     return;
                 }
             }
         }
 
         // Track pressed chrome target for tactile button feedback & remember right-clicked target for Rename.
-        if let Some(out) = self.last_ui_output.clone() {
+        if let Some(out) = self.win.last_ui_output.clone() {
             if button == PointerButton::Left && self.ui.set_pointer_pressed(&out.draw_list, px, py)
             {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
             if button == PointerButton::Right {
-                self.pending_rename_target = match out.draw_list.hit_test(px, py) {
+                self.win.pending_context_rename_target = match out.draw_list.hit_test(px, py) {
                     Some(
                         HitTarget::HostHeader { host_id } | HitTarget::HostNewSession { host_id },
                     ) if host_id != LOCAL_HOST_ID => Some(PendingRenameTarget::Host {
@@ -1157,17 +1212,22 @@ impl OmarexController {
                         .pane_store
                         .scroll_viewport(&key, ScrollViewport::Row(row));
                 }
-                self.active_drag = Some(ActiveDrag::PaneScrollbar { key, track_rect });
+                self.win.gesture = PointerGesture::Dragging {
+                    button,
+                    drag: ActiveDrag::PaneScrollbar { key, track_rect },
+                    pending_plain_link: None,
+                };
                 return;
             }
         }
 
         // Route all other clicks (sidebar, tabs, headers, viewer, modals, context menu) through `UiTree`.
         let hit_target = self
+            .win
             .last_ui_output
             .as_ref()
             .and_then(|o| o.draw_list.hit_test(px, py).cloned());
-        let action = if let Some(out) = self.last_ui_output.clone() {
+        let action = if let Some(out) = self.win.last_ui_output.clone() {
             self.ui
                 .handle_click(&out.draw_list, px, py, button == PointerButton::Right)
         } else {
@@ -1175,7 +1235,7 @@ impl OmarexController {
         };
 
         if button == PointerButton::Left && matches!(hit_target, Some(HitTarget::ViewerTextBody)) {
-            let clicks = if let Some((prev_t, prev_pos, prev_count)) = self.last_viewer_click
+            let clicks = if let Some((prev_t, prev_pos, prev_count)) = self.win.last_viewer_click
                 && now.duration_since(prev_t) <= Duration::from_millis(400)
                 && (px - prev_pos.0).hypot(py - prev_pos.1) < 5.0
             {
@@ -1183,13 +1243,17 @@ impl OmarexController {
             } else {
                 1
             };
-            self.last_viewer_click = Some((now, (px, py), clicks));
+            self.win.last_viewer_click = Some((now, (px, py), clicks));
             if let Some(tab) = self.ui.viewer.active_tab_mut()
                 && let ViewerContent::Text(txt) = &mut tab.content
                 && let Some(pos) = txt.hit_test_text_pos(px, py)
             {
                 txt.begin_selection(pos, clicks);
-                self.active_drag = Some(ActiveDrag::ViewerTextSelection { tab_id: tab.id });
+                self.win.gesture = PointerGesture::Dragging {
+                    button,
+                    drag: ActiveDrag::ViewerTextSelection { tab_id: tab.id },
+                    pending_plain_link: None,
+                };
             }
         }
 
@@ -1203,7 +1267,7 @@ impl OmarexController {
                         | HoveredTerminalTarget::RemoteFile { .. }
                         | HoveredTerminalTarget::KittyImage { .. }
                 );
-                self.context_menu_terminal_target = Some((key, target));
+                self.win.context_menu_terminal_target = Some((key, target));
                 if let Some(menu) = self.ui.context_menu.as_mut() {
                     let mut extra = Vec::new();
                     if is_file_or_image {
@@ -1262,7 +1326,7 @@ impl OmarexController {
                     menu.items = extra;
                 }
             } else {
-                self.context_menu_terminal_target = None;
+                self.win.context_menu_terminal_target = None;
             }
         }
 
@@ -1272,18 +1336,21 @@ impl OmarexController {
             match hit_target {
                 Some(HitTarget::PaneHeader { block_id }) => {
                     let is_tiled = self
+                        .win
                         .last_ui_output
                         .as_ref()
                         .is_some_and(|out| out.tiled_panes.iter().any(|p| p.id == block_id));
                     if is_tiled && let Some(sk) = self.workspace.active_session.clone() {
-                        self.active_drag = Some(ActiveDrag::PaneMove {
-                            host_id: sk.host_id,
-                            session_id: sk.session_id,
-                            block_id,
-                            start_px: (px, py),
-                            activated: false,
-                            hover_target: None,
-                        });
+                        self.win.gesture = PointerGesture::Dragging {
+                            button,
+                            drag: ActiveDrag::PaneMove {
+                                host_id: sk.host_id,
+                                session_id: sk.session_id,
+                                block_id,
+                                phase: PaneMovePhase::Armed { start_px: (px, py) },
+                            },
+                            pending_plain_link: None,
+                        };
                     }
                 }
                 Some(HitTarget::TabCard {
@@ -1292,6 +1359,7 @@ impl OmarexController {
                     window_id,
                 }) => {
                     let in_tabbar = self
+                        .win
                         .last_ui_output
                         .as_ref()
                         .and_then(|o| o.chrome.tab_bar)
@@ -1304,16 +1372,17 @@ impl OmarexController {
                         .and_then(|s| s.view.as_ref())
                         .is_some_and(|v| v.windows.len() >= 2);
                     if multi_tab && (in_tabbar || sidebar_allows_reorder) {
-                        self.active_drag = Some(ActiveDrag::TabReorder {
-                            host_id,
-                            session_id,
-                            window_id,
-                            start_px: (px, py),
-                            activated: false,
-                            horizontal: in_tabbar,
-                            before_window_id: None,
-                            has_valid_drop: false,
-                        });
+                        self.win.gesture = PointerGesture::Dragging {
+                            button,
+                            drag: ActiveDrag::TabReorder {
+                                host_id,
+                                session_id,
+                                window_id,
+                                horizontal: in_tabbar,
+                                phase: TabReorderPhase::Armed { start_px: (px, py) },
+                            },
+                            pending_plain_link: None,
+                        };
                     }
                 }
                 _ => {}
@@ -1321,19 +1390,29 @@ impl OmarexController {
         }
     }
 
-    /// Handles pointer leaving the window surface (clears transient hover/pressed tooltips).
+    /// Handles pointer leaving the window surface (clears transient hover/pressed tooltips and
+    /// cancels any transient pointer gesture cleanly).
     pub fn handle_pointer_leave(&mut self) {
         let mut changed = self.ui.clear_pointer_pressed();
         if self.ui.hover_preview.take().is_some() {
             changed = true;
         }
-        if self.hovered_link_spans.take().is_some() {
+        if self.win.terminal_hover.take().is_some() {
             changed = true;
         }
-        self.hovered_path_cell = None;
-        self.hovered_terminal_target = None;
-        self.pending_hover_image = None;
-        self.pending_plain_link_click = None;
+        if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+            self.win.hover_image = HoverImageState::None;
+        }
+        if !matches!(self.win.gesture, PointerGesture::Idle) {
+            if matches!(
+                self.win.gesture.active_drag(),
+                Some(ActiveDrag::TabReorder { .. })
+            ) {
+                self.ui.tab_reorder_overlay = None;
+            }
+            self.win.gesture = PointerGesture::Idle;
+            changed = true;
+        }
         if self
             .ui
             .update_pointer_hover(&ui_chrome::UiDrawList::new(), -1.0, -1.0)
@@ -1341,147 +1420,193 @@ impl OmarexController {
             changed = true;
         }
         if changed {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
     }
 
     /// Handles pointer button release (finalizes active drags, selection gestures, plain link clicks, or mouse release).
     pub fn handle_pointer_up(&mut self, px: f32, py: f32, button: PointerButton, mods: Modifiers) {
-        self.pointer_pos = (px, py);
+        self.win.pointer_pos = (px, py);
         if self.ui.clear_pointer_pressed() {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
 
-        let pending_link = self.pending_plain_link_click.take();
-        if let Some(drag) = self.active_drag.take() {
-            self.needs_redraw = true;
-            match drag {
-                ActiveDrag::SidebarResize { .. } => {
-                    self.mark_shared_settings_changed(true);
-                    self.save_settings_best_effort();
-                }
-                ActiveDrag::ViewerDivider { .. } => {
-                    self.force_immediate_resize = true;
-                }
-                ActiveDrag::TerminalSelection {
-                    key,
-                    content_rect,
-                    cell_w,
-                    cell_h,
-                    ..
-                } => {
-                    let col = ((px - content_rect.x).max(0.0) / cell_w).floor() as u16;
-                    let row = ((py - content_rect.y).max(0.0) / cell_h).floor() as u32;
-                    let _ = self.pane_store.selection_release(&key, Some((col, row)));
-                    // If this was a non-drag plain click on a detected link/path/image, open it!
-                    if button == PointerButton::Left
-                        && let Some(click) = pending_link
-                        && (px - click.press_px.0).hypot(py - click.press_px.1) < 5.0
-                    {
-                        self.open_terminal_target(&click.key, &click.target, false, Instant::now());
+        // Ignore release of a non-owning mouse button while another button owns the gesture.
+        match &self.win.gesture {
+            PointerGesture::Dragging {
+                button: owner_btn, ..
+            } if *owner_btn != button => {
+                return;
+            }
+            PointerGesture::ArmedPlainLinkClick {
+                button: owner_btn, ..
+            } if *owner_btn != button => {
+                return;
+            }
+            _ => {}
+        }
+
+        match std::mem::take(&mut self.win.gesture) {
+            PointerGesture::Dragging {
+                drag,
+                pending_plain_link,
+                ..
+            } => {
+                self.win.needs_redraw = true;
+                match drag {
+                    ActiveDrag::SidebarResize { .. } => {
+                        self.mark_shared_settings_changed(true);
+                        self.save_settings_best_effort();
                     }
-                }
-                ActiveDrag::PaneMove {
-                    host_id,
-                    session_id,
-                    block_id,
-                    activated,
-                    ..
-                } => {
-                    if activated
-                        && let Some((target_id, hit)) =
-                            self.compute_pane_drop_target(&block_id, px, py)
-                    {
-                        match hit.zone {
-                            DropZone::CenterSwap => {
-                                self.send_command(HostCommand::SwapBlocks {
-                                    host_id,
-                                    request: SessionSwapBlocksRequest {
-                                        session_id,
-                                        block_id: block_id.clone(),
-                                        other_block_id: target_id,
-                                    },
-                                });
-                            }
-                            DropZone::Left | DropZone::Right | DropZone::Top | DropZone::Bottom => {
-                                let (direction, side) = match hit.zone {
-                                    DropZone::Left => ("horizontal", "before"),
-                                    DropZone::Right => ("horizontal", "after"),
-                                    DropZone::Top => ("vertical", "before"),
-                                    DropZone::Bottom => ("vertical", "after"),
-                                    DropZone::CenterSwap => unreachable!(),
-                                };
-                                self.send_command(HostCommand::MoveBlock {
+                    ActiveDrag::ViewerDivider { .. } => {
+                        self.win.force_immediate_resize = true;
+                    }
+                    ActiveDrag::TerminalSelection {
+                        key,
+                        content_rect,
+                        cell_w,
+                        cell_h,
+                        ..
+                    } => {
+                        let col = ((px - content_rect.x).max(0.0) / cell_w).floor() as u16;
+                        let row = ((py - content_rect.y).max(0.0) / cell_h).floor() as u32;
+                        let _ = self.pane_store.selection_release(&key, Some((col, row)));
+                        // If this was a non-drag plain click on a detected link/path/image, open it!
+                        if button == PointerButton::Left
+                            && let Some(click) = pending_plain_link
+                            && (px - click.press_px.0).hypot(py - click.press_px.1) < 5.0
+                        {
+                            self.open_terminal_target(
+                                &click.key,
+                                &click.target,
+                                false,
+                                Instant::now(),
+                            );
+                        }
+                    }
+                    ActiveDrag::PaneMove {
+                        host_id,
+                        session_id,
+                        block_id,
+                        phase,
+                    } => {
+                        if matches!(phase, PaneMovePhase::Dragging { .. })
+                            && let Some((target_id, hit)) =
+                                self.compute_pane_drop_target(&block_id, px, py)
+                        {
+                            match hit.zone {
+                                DropZone::CenterSwap => {
+                                    self.send_command(HostCommand::SwapBlocks {
+                                        host_id,
+                                        request: SessionSwapBlocksRequest {
+                                            session_id,
+                                            block_id: block_id.clone(),
+                                            other_block_id: target_id,
+                                        },
+                                    });
+                                }
+                                DropZone::Left => self.send_command(HostCommand::MoveBlock {
                                     host_id,
                                     session_id,
                                     block_id: block_id.clone(),
                                     anchor_block_id: target_id,
-                                    direction: direction.to_owned(),
-                                    side: side.to_owned(),
+                                    direction: "horizontal".to_owned(),
+                                    side: "before".to_owned(),
                                     ratio: Some(0.5),
-                                });
+                                }),
+                                DropZone::Right => self.send_command(HostCommand::MoveBlock {
+                                    host_id,
+                                    session_id,
+                                    block_id: block_id.clone(),
+                                    anchor_block_id: target_id,
+                                    direction: "horizontal".to_owned(),
+                                    side: "after".to_owned(),
+                                    ratio: Some(0.5),
+                                }),
+                                DropZone::Top => self.send_command(HostCommand::MoveBlock {
+                                    host_id,
+                                    session_id,
+                                    block_id: block_id.clone(),
+                                    anchor_block_id: target_id,
+                                    direction: "vertical".to_owned(),
+                                    side: "before".to_owned(),
+                                    ratio: Some(0.5),
+                                }),
+                                DropZone::Bottom => self.send_command(HostCommand::MoveBlock {
+                                    host_id,
+                                    session_id,
+                                    block_id: block_id.clone(),
+                                    anchor_block_id: target_id,
+                                    direction: "vertical".to_owned(),
+                                    side: "after".to_owned(),
+                                    ratio: Some(0.5),
+                                }),
                             }
+                            self.ui.focus.focus_terminal(Some(block_id));
                         }
-                        self.ui.focus.focus_terminal(Some(block_id));
                     }
-                }
-                ActiveDrag::TabReorder {
-                    host_id,
-                    session_id,
-                    window_id,
-                    activated,
-                    horizontal,
-                    ..
-                } => {
-                    self.ui.tab_reorder_overlay = None;
-                    if activated
-                        && let Some((before_window_id, _, true)) = self.compute_tab_reorder_target(
-                            &host_id,
-                            &session_id,
-                            &window_id,
-                            horizontal,
-                            px,
-                            py,
-                        )
-                    {
-                        self.optimistic_reorder_window(
-                            &host_id,
-                            &session_id,
-                            &window_id,
-                            before_window_id.as_deref(),
-                        );
-                        self.send_command(HostCommand::MoveWindow {
-                            host_id,
-                            session_id,
-                            window_id,
-                            before_window_id,
-                        });
+                    ActiveDrag::TabReorder {
+                        host_id,
+                        session_id,
+                        window_id,
+                        horizontal,
+                        phase,
+                    } => {
+                        self.ui.tab_reorder_overlay = None;
+                        if matches!(phase, TabReorderPhase::Dragging)
+                            && let Some((before_window_id, _, true)) = self
+                                .compute_tab_reorder_target(
+                                    &host_id,
+                                    &session_id,
+                                    &window_id,
+                                    horizontal,
+                                    px,
+                                    py,
+                                )
+                        {
+                            self.optimistic_reorder_window(
+                                &host_id,
+                                &session_id,
+                                &window_id,
+                                before_window_id.as_deref(),
+                            );
+                            self.send_command(HostCommand::MoveWindow {
+                                host_id,
+                                session_id,
+                                window_id,
+                                before_window_id,
+                            });
+                        }
                     }
+                    ActiveDrag::SplitDivider { .. }
+                    | ActiveDrag::FloatingLayer { .. }
+                    | ActiveDrag::PaneScrollbar { .. }
+                    | ActiveDrag::ViewerPan { .. }
+                    | ActiveDrag::ViewerScrollbar { .. }
+                    | ActiveDrag::ViewerVideoSeek { .. }
+                    | ActiveDrag::ViewerAudioSeek { .. }
+                    | ActiveDrag::ViewerTextSelection { .. } => {}
                 }
-                ActiveDrag::SplitDivider { .. }
-                | ActiveDrag::FloatingLayer { .. }
-                | ActiveDrag::PaneScrollbar { .. }
-                | ActiveDrag::ViewerPan { .. }
-                | ActiveDrag::ViewerScrollbar { .. }
-                | ActiveDrag::ViewerVideoSeek { .. }
-                | ActiveDrag::ViewerAudioSeek { .. }
-                | ActiveDrag::ViewerTextSelection { .. } => {}
+                return;
             }
-            return;
-        }
-
-        // Fire non-drag plain link click in SGR mouse-tracking panes (where selection drag didn't run).
-        if button == PointerButton::Left
-            && let Some(click) = pending_link
-            && (px - click.press_px.0).hypot(py - click.press_px.1) < 5.0
-        {
-            self.open_terminal_target(&click.key, &click.target, false, Instant::now());
-            return;
+            PointerGesture::ArmedPlainLinkClick { click, .. } => {
+                // Fire non-drag plain link click in SGR mouse-tracking panes (where selection drag didn't run).
+                if button == PointerButton::Left
+                    && (px - click.press_px.0).hypot(py - click.press_px.1) < 5.0
+                {
+                    self.open_terminal_target(&click.key, &click.target, false, Instant::now());
+                    return;
+                }
+            }
+            PointerGesture::ExternalDndHover { pos } => {
+                self.win.gesture = PointerGesture::ExternalDndHover { pos };
+            }
+            PointerGesture::Idle => {}
         }
 
         // Forward release to mouse-tracking terminal if active.
         if let Some((key, content_rect, _, _, rel_x, rel_y)) = self.pane_cell_at_pointer(px, py)
-            && let Some(metrics) = self.last_cell_metrics
+            && let Some(metrics) = self.win.last_cell_metrics
         {
             let geom = MouseGeometry {
                 screen_width: content_rect.w.round().max(1.0) as u32,
@@ -1522,8 +1647,8 @@ impl OmarexController {
         delta_y_px: f32,
         mods: Modifiers,
     ) {
-        self.pointer_pos = (px, py);
-        self.needs_redraw = true;
+        self.win.pointer_pos = (px, py);
+        self.win.needs_redraw = true;
 
         // 0. If a modal is open, scroll the modal list instead of leaking wheel input to the terminal.
         if let Some(modal) = self.ui.modal.as_mut() {
@@ -1537,7 +1662,7 @@ impl OmarexController {
         }
 
         // 1. Scroll or zoom inside the docked right-hand Viewer Pane if pointer is over it.
-        if let Some(out) = &self.last_ui_output
+        if let Some(out) = &self.win.last_ui_output
             && let Some(vs) = out.viewer_split
             && vs.viewer_rect.contains(px, py)
         {
@@ -1558,7 +1683,7 @@ impl OmarexController {
         }
 
         // 2. Scroll sidebar or overflowing horizontal tab bar if pointer is over chrome toolbar
-        if let Some(out) = &self.last_ui_output {
+        if let Some(out) = &self.win.last_ui_output {
             if out.chrome.sidebar.is_some_and(|r| r.contains(px, py)) {
                 self.ui
                     .sidebar
@@ -1580,9 +1705,11 @@ impl OmarexController {
         if let Some((key, content_rect, _, _, rel_x, rel_y)) = self.pane_cell_at_pointer(px, py) {
             self.reclaim_on_pointer_activity(&key, Instant::now());
             let cell_h = self
+                .win
                 .last_cell_metrics
                 .map_or(19.0, |m| m.cell_height.max(1.0));
             let cell_w = self
+                .win
                 .last_cell_metrics
                 .map_or(8.0, |m| m.cell_width.max(1.0));
 
@@ -1628,7 +1755,7 @@ impl OmarexController {
                 .scroll_wheel_impulse(&key, delta_y_px, cell_h)
                 .is_ok()
             {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
         }
     }
@@ -1704,7 +1831,7 @@ impl OmarexController {
         if text.is_empty() {
             return;
         }
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
         match self.ui.focus.current() {
             FocusTarget::Modal(_) => {
                 let action = self.ui.handle_modal_key(ModalKey::Paste(text.to_owned()));
@@ -1749,10 +1876,30 @@ impl OmarexController {
     }
 
     pub(super) fn handle_copy_mode_key(&mut self, input: &KeyInputEvent, now: Instant) {
+        let cname = input.canonical_key.as_str();
+        // Always honor exit keys BEFORE clamping bounds so an empty/reopening pane can never
+        // trap keyboard focus permanently in Copy Mode.
+        if let Some(cm) = self.win.copy_mode.as_ref()
+            && !cm.is_search_input()
+            && cname == "q"
+            && !input.mods.ctrl
+            && !input.mods.alt
+        {
+            let key = cm.block_key.clone();
+            self.win.copy_mode = None;
+            let _ = self.pane_store.copy_mode_clear_selection(&key);
+            self.pane_store.search_close(&key);
+            return;
+        }
         let Some((cols, total_rows, sb)) = self.clamp_copy_mode_to_bounds() else {
+            // Pane disappeared or has zero grid rows: exit Copy Mode cleanly instead of trapping input.
+            if let Some(cm) = self.win.copy_mode.take() {
+                let _ = self.pane_store.copy_mode_clear_selection(&cm.block_key);
+                self.pane_store.search_close(&cm.block_key);
+            }
             return;
         };
-        let Some(mut cm) = self.copy_mode.take() else {
+        let Some(mut cm) = self.win.copy_mode.take() else {
             return;
         };
         let key = cm.block_key.clone();
@@ -1764,33 +1911,49 @@ impl OmarexController {
             .as_deref()
             .and_then(|t| t.chars().next())
             .filter(|c| !c.is_control());
-        let cname = input.canonical_key.as_str();
 
-        if cm.search_active {
+        if let CopyModeMode::SearchInput {
+            mut query,
+            prior_visual,
+        } = cm.mode
+        {
             match cname {
                 "escape" => {
-                    cm.search_active = false;
-                    cm.search_query.clear();
-                    self.copy_mode = Some(cm);
+                    cm.mode = match prior_visual {
+                        Some((mode, anchor)) => CopyModeMode::Visual {
+                            mode,
+                            anchor,
+                            pending_g: false,
+                        },
+                        None => CopyModeMode::Normal { pending_g: false },
+                    };
+                    self.win.copy_mode = Some(cm);
                     return;
                 }
                 "enter" => {
-                    cm.search_active = false;
-                    self.copy_mode = Some(cm);
+                    cm.mode = match prior_visual {
+                        Some((mode, anchor)) => CopyModeMode::Visual {
+                            mode,
+                            anchor,
+                            pending_g: false,
+                        },
+                        None => CopyModeMode::Normal { pending_g: false },
+                    };
+                    self.win.copy_mode = Some(cm);
                     return;
                 }
                 "backspace" => {
-                    cm.search_query.pop();
+                    query.pop();
                 }
                 _ => {
                     if let Some(t) = &input.text {
                         for ch in t.chars().filter(|c| !c.is_control()) {
-                            cm.search_query.push(ch);
+                            query.push(ch);
                         }
                     }
                 }
             }
-            if let Ok(summary) = self.pane_store.search_query(&key, &cm.search_query)
+            if let Ok(summary) = self.pane_store.search_query(&key, &query)
                 && summary.total_matches > 0
                 && let Ok(Some((m_start, _))) =
                     self.pane_store.search_selected_match_screen_range(&key)
@@ -1799,38 +1962,41 @@ impl OmarexController {
                     col: m_start.col.min(max_col),
                     row: m_start.row.min(max_row),
                 };
-                if let Some((mode, anchor)) = cm.visual {
+                if let Some((mode, anchor)) = prior_visual {
                     let _ = self
                         .pane_store
                         .copy_mode_select_range(&key, anchor, cm.cursor, mode);
                 }
                 self.ensure_copy_mode_cursor_visible(&key, cm.cursor.row, sb);
             }
-            self.copy_mode = Some(cm);
+            cm.mode = CopyModeMode::SearchInput {
+                query,
+                prior_visual,
+            };
+            self.win.copy_mode = Some(cm);
             return;
         }
 
-        if cname == "q" && !input.mods.ctrl && !input.mods.alt {
-            let _ = self.pane_store.copy_mode_clear_selection(&key);
-            self.pane_store.search_close(&key);
-            return;
-        }
         if cname == "escape" {
-            if cm.visual.take().is_some() {
-                let _ = self.pane_store.copy_mode_clear_selection(&key);
-                cm.pending_g = false;
-                self.copy_mode = Some(cm);
-            } else {
-                let _ = self.pane_store.copy_mode_clear_selection(&key);
-                self.pane_store.search_close(&key);
+            match cm.mode {
+                CopyModeMode::Visual { .. } => {
+                    let _ = self.pane_store.copy_mode_clear_selection(&key);
+                    cm.mode = CopyModeMode::Normal { pending_g: false };
+                    self.win.copy_mode = Some(cm);
+                }
+                CopyModeMode::Normal { .. } | CopyModeMode::SearchInput { .. } => {
+                    let _ = self.pane_store.copy_mode_clear_selection(&key);
+                    self.pane_store.search_close(&key);
+                }
             }
             return;
         }
 
+        let active_visual = cm.visual();
         if (cname == "y" && !input.mods.ctrl && !input.mods.alt)
-            || (cname == "enter" && cm.visual.is_some())
+            || (cname == "enter" && active_visual.is_some())
         {
-            if cm.visual.is_none() {
+            if active_visual.is_none() {
                 let _ = self.pane_store.copy_mode_select_range(
                     &key,
                     cm.cursor,
@@ -1865,55 +2031,72 @@ impl OmarexController {
             } else {
                 SelectionMode::Char
             };
-            cm.pending_g = false;
-            match cm.visual {
+            match active_visual {
                 Some((cur_mode, _)) if cur_mode == next_mode => {
-                    cm.visual = None;
+                    cm.mode = CopyModeMode::Normal { pending_g: false };
                     let _ = self.pane_store.copy_mode_clear_selection(&key);
                 }
                 Some((_, anchor)) => {
-                    cm.visual = Some((next_mode, anchor));
+                    cm.mode = CopyModeMode::Visual {
+                        mode: next_mode,
+                        anchor,
+                        pending_g: false,
+                    };
                     let _ = self
                         .pane_store
                         .copy_mode_select_range(&key, anchor, cm.cursor, next_mode);
                 }
                 None => {
                     let anchor = cm.cursor;
-                    cm.visual = Some((next_mode, anchor));
+                    cm.mode = CopyModeMode::Visual {
+                        mode: next_mode,
+                        anchor,
+                        pending_g: false,
+                    };
                     let _ = self
                         .pane_store
                         .copy_mode_select_range(&key, anchor, cm.cursor, next_mode);
                 }
             }
-            self.copy_mode = Some(cm);
+            self.win.copy_mode = Some(cm);
             return;
         }
 
         if text_ch == Some('/') && !input.mods.ctrl && !input.mods.alt {
-            cm.pending_g = false;
-            cm.search_active = true;
-            cm.search_query.clear();
-            self.copy_mode = Some(cm);
+            cm.mode = CopyModeMode::SearchInput {
+                query: String::new(),
+                prior_visual: active_visual,
+            };
+            self.win.copy_mode = Some(cm);
             return;
         }
 
         let mut moved = false;
         let half_page = (u32::try_from(sb.len).unwrap_or(20) / 2).max(1);
         let full_page = u32::try_from(sb.len).unwrap_or(20).max(1);
+        let pending_g_ref = match &mut cm.mode {
+            CopyModeMode::Normal { pending_g } | CopyModeMode::Visual { pending_g, .. } => {
+                pending_g
+            }
+            CopyModeMode::SearchInput { .. } => {
+                self.win.copy_mode = Some(cm);
+                return;
+            }
+        };
 
         if cname == "g" && !input.mods.shift && !input.mods.ctrl && !input.mods.alt {
-            if cm.pending_g {
-                cm.pending_g = false;
+            if *pending_g_ref {
+                *pending_g_ref = false;
                 cm.cursor = ScreenPoint { col: 0, row: 0 };
                 let _ = self.pane_store.scroll_to_top(&key);
                 moved = true;
             } else {
-                cm.pending_g = true;
-                self.copy_mode = Some(cm);
+                *pending_g_ref = true;
+                self.win.copy_mode = Some(cm);
                 return;
             }
         } else {
-            cm.pending_g = false;
+            *pending_g_ref = false;
             match (cname, text_ch, input.mods.ctrl, input.mods.shift) {
                 ("h" | "left", _, false, false) => {
                     cm.cursor.col = cm.cursor.col.saturating_sub(1);
@@ -2051,14 +2234,14 @@ impl OmarexController {
         if moved {
             cm.cursor.col = cm.cursor.col.min(max_col);
             cm.cursor.row = cm.cursor.row.min(max_row);
-            if let Some((mode, anchor)) = cm.visual {
+            if let Some((mode, anchor)) = cm.visual() {
                 let _ = self
                     .pane_store
                     .copy_mode_select_range(&key, anchor, cm.cursor, mode);
             }
             self.ensure_copy_mode_cursor_visible(&key, cm.cursor.row, sb);
         }
-        self.copy_mode = Some(cm);
+        self.win.copy_mode = Some(cm);
     }
 
     fn ensure_copy_mode_cursor_visible(
@@ -2087,18 +2270,21 @@ impl OmarexController {
     /// Updates visual drop-zone highlight while a file/media drag hovers at logical `(px, py)`.
     pub fn handle_file_hover(&mut self, px: f32, py: f32) {
         let changed = self
-            .active_dnd_hover
+            .win
+            .gesture
+            .dnd_hover_pos()
             .is_none_or(|(ox, oy)| (ox - px).abs() > 0.5 || (oy - py).abs() > 0.5);
-        self.active_dnd_hover = Some((px, py));
+        self.win.gesture = PointerGesture::ExternalDndHover { pos: (px, py) };
         if changed {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
     }
 
     /// Clears the active file drag-and-drop highlight when the drag leaves the window or aborts.
     pub fn handle_file_hover_cancelled(&mut self) {
-        if self.active_dnd_hover.take().is_some() {
-            self.needs_redraw = true;
+        if matches!(self.win.gesture, PointerGesture::ExternalDndHover { .. }) {
+            self.win.gesture = PointerGesture::Idle;
+            self.win.needs_redraw = true;
         }
     }
 
@@ -2114,8 +2300,9 @@ impl OmarexController {
     /// - Remote blocks: streams all regular files via `upload_begin` (`64 KiB` chunks) using a
     ///   single `UploadBatch` for multi-file drops so Rex pastes every path together in order.
     pub fn handle_file_drop_at(&mut self, paths: &[PathBuf], drop_pos: Option<(f32, f32)>) {
-        if self.active_dnd_hover.take().is_some() {
-            self.needs_redraw = true;
+        if matches!(self.win.gesture, PointerGesture::ExternalDndHover { .. }) {
+            self.win.gesture = PointerGesture::Idle;
+            self.win.needs_redraw = true;
         }
         if paths.is_empty() {
             return;
@@ -2132,8 +2319,9 @@ impl OmarexController {
 
     /// Handles dropped plain UTF-8 text from Wayland DnD at an optional logical `(px, py)`.
     pub fn handle_text_drop_at(&mut self, text: &str, drop_pos: Option<(f32, f32)>, now: Instant) {
-        if self.active_dnd_hover.take().is_some() {
-            self.needs_redraw = true;
+        if matches!(self.win.gesture, PointerGesture::ExternalDndHover { .. }) {
+            self.win.gesture = PointerGesture::Idle;
+            self.win.needs_redraw = true;
         }
         if text.is_empty() {
             return;
@@ -2143,7 +2331,7 @@ impl OmarexController {
         {
             self.ui.focus.focus_terminal(Some(key.block_id.clone()));
             self.paste_into_block(&key, text);
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
             return;
         }
         self.handle_paste(text, now);
@@ -2153,7 +2341,7 @@ impl OmarexController {
         if paths.is_empty() {
             return;
         }
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
         let is_local = self.is_block_local(key);
         if is_local {
             let escaped: Vec<String> = paths.iter().map(|p| shell_escape_path(p)).collect();
@@ -2258,7 +2446,7 @@ impl OmarexController {
         commit: Option<String>,
         now: Instant,
     ) {
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
         if let Some(committed) = commit {
             self.handle_paste(&committed, now);
             return;
@@ -2297,8 +2485,19 @@ impl OmarexController {
     /// Updates Wayland top-level keyboard focus state (forwarding DEC Mode 1004 reports if enabled
     /// and reclaiming block ownership / snapping dimensions when regaining focus after a split).
     pub fn handle_window_focus(&mut self, gained: bool, _now: Instant) {
-        self.window_focused = gained;
-        self.needs_redraw = true;
+        self.win.window_focused = gained;
+        self.win.needs_redraw = true;
+        if !gained {
+            // Cancel any in-progress pointer gesture when the window loses compositor focus
+            // (e.g. Alt-Tab) so the gesture never sticks on focus return.
+            if matches!(
+                self.win.gesture.active_drag(),
+                Some(ActiveDrag::TabReorder { .. })
+            ) {
+                self.ui.tab_reorder_overlay = None;
+            }
+            self.win.gesture = PointerGesture::Idle;
+        }
         if let Some(key) = self.focused_block_key()
             && let Ok(Some(bytes)) = self.pane_store.encode_focus(&key, gained)
             && let Ok(data) = String::from_utf8(bytes)
@@ -2311,10 +2510,10 @@ impl OmarexController {
             });
         }
         if gained && !self.read_only {
-            let keys = if self.visible_pane_keys.is_empty() {
+            let keys = if self.win.visible_pane_keys.is_empty() {
                 self.focused_block_key().into_iter().collect()
             } else {
-                self.visible_pane_keys.clone()
+                self.win.visible_pane_keys.clone()
             };
             for key in keys {
                 let my_client_id = self
@@ -2324,16 +2523,16 @@ impl OmarexController {
                     .map(str::to_owned);
                 let blk = self.workspace.block(&key);
                 let not_owned_by_me = blk.is_none_or(|b| b.owner != my_client_id);
-                let expected = self.last_pane_grids.get(&key).copied();
+                let expected = self.win.last_pane_grids.get(&key).copied();
                 let local_mismatch =
                     expected.is_some_and(|exp| self.pane_store.size(&key) != Some(exp));
                 let server_mismatch = expected.is_some_and(|exp| {
-                    blk.and_then(|b| b.last_server_size)
+                    blk.and_then(|b| b.last_server_size())
                         .is_some_and(|srv| srv != exp)
                 });
                 if not_owned_by_me || local_mismatch || server_mismatch {
                     self.workspace.invalidate_sent_resize(&key);
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                     self.maybe_claim_ownership(&key, OwnershipTrigger::ExplicitInteractOrFit);
                 }
             }
@@ -2367,8 +2566,11 @@ impl OmarexController {
             format: gpu_renderer::ImagePixelFormat::Encoded,
             data: encoded_bytes,
         })?;
-        self.hover_image_id = Some(image_id);
-        self.needs_redraw = true;
+        self.win.hover_image = HoverImageState::Loaded {
+            path: PathBuf::new(),
+            gpu_id: image_id,
+        };
+        self.win.needs_redraw = true;
         Ok(())
     }
 
@@ -2383,10 +2585,10 @@ impl OmarexController {
         px: f32,
         py: f32,
     ) -> Option<(String, DropZoneHit)> {
-        if px < 0.0 || py < 0.0 || px >= self.viewport_w || py >= self.viewport_h {
+        if px < 0.0 || py < 0.0 || px >= self.win.viewport_w || py >= self.win.viewport_h {
             return None;
         }
-        let out = self.last_ui_output.as_ref()?;
+        let out = self.win.last_ui_output.as_ref()?;
         if !out.chrome.workspace.contains(px, py) {
             return None;
         }
@@ -2430,10 +2632,10 @@ impl OmarexController {
         px: f32,
         py: f32,
     ) -> Option<(Option<String>, RectF, bool)> {
-        if px < 0.0 || py < 0.0 || px >= self.viewport_w || py >= self.viewport_h {
+        if px < 0.0 || py < 0.0 || px >= self.win.viewport_w || py >= self.win.viewport_h {
             return None;
         }
-        let out = self.last_ui_output.as_ref()?;
+        let out = self.win.last_ui_output.as_ref()?;
         let container_rect = if horizontal {
             out.chrome.tab_bar?
         } else {
@@ -2510,7 +2712,7 @@ impl OmarexController {
                 )
             }
         } else {
-            let (_, last_rect) = visible_tabs.last().expect("non-empty visible_tabs");
+            let (_, last_rect) = visible_tabs.last()?;
             if horizontal {
                 RectF::new(
                     (last_rect.right() + 1.0).min(container_rect.right() - 2.5),
@@ -2563,7 +2765,7 @@ impl OmarexController {
             None => view.windows.len(),
         };
         view.windows.insert(to_idx, win);
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     // =========================================================================
@@ -2572,7 +2774,7 @@ impl OmarexController {
 
     fn pane_key_at_pointer(&self, px: f32, py: f32) -> Option<BlockKey> {
         let sk = self.workspace.active_session.as_ref()?;
-        let out = self.last_ui_output.as_ref()?;
+        let out = self.win.last_ui_output.as_ref()?;
         for fgeo in out.floating_panes.iter().rev() {
             if fgeo.card_rect.contains(px, py) {
                 return Some(BlockKey::new(&sk.host_id, &sk.session_id, &fgeo.id));
@@ -2587,7 +2789,7 @@ impl OmarexController {
     }
 
     pub(super) fn pane_card_rect_at_pointer(&self, px: f32, py: f32) -> Option<RectF> {
-        let out = self.last_ui_output.as_ref()?;
+        let out = self.win.last_ui_output.as_ref()?;
         for fgeo in out.floating_panes.iter().rev() {
             if fgeo.card_rect.contains(px, py) {
                 return Some(fgeo.card_rect);
@@ -2616,9 +2818,9 @@ impl OmarexController {
         py: f32,
     ) -> Option<(BlockKey, RectF, u16, u32, f32, f32)> {
         let sk = self.workspace.active_session.as_ref()?;
-        let out = self.last_ui_output.as_ref()?;
+        let out = self.win.last_ui_output.as_ref()?;
         let (pad_x, pad_y) = self.pane_content_padding();
-        let metrics = self.last_cell_metrics?;
+        let metrics = self.win.last_cell_metrics?;
 
         // Floating panes take priority over tiled panes beneath them.
         for fgeo in out.floating_panes.iter().rev() {
@@ -2776,7 +2978,7 @@ impl OmarexController {
         let Some(cur_key) = self.focused_block_key() else {
             return;
         };
-        let Some(out) = &self.last_ui_output else {
+        let Some(out) = &self.win.last_ui_output else {
             return;
         };
         let Some(cur) = out.tiled_panes.iter().find(|p| p.id == cur_key.block_id) else {

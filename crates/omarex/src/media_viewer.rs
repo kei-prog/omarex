@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1118,11 +1119,19 @@ fn kill_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Active OS process topology for [`AudioPlayer`].
+/// Eliminates the impossible `(primary: None, secondary: Some(_))` state.
+enum AudioBackendProcess {
+    /// Single-process player (`ffplay`).
+    Single(Child),
+    /// Two-process PCM pipeline (`ffmpeg` stdout piped into `pw-cat`/`paplay` stdin).
+    Pipeline { sink: Child, decoder: Child },
+}
+
 /// RAII wrapper around an audio playback process (either `ffplay` or `ffmpeg | pw-cat/paplay`).
 /// Always kills and reaps every child process on [`AudioPlayer::stop`] and [`Drop`].
 struct AudioPlayer {
-    primary: Option<Child>,
-    secondary: Option<Child>,
+    process: Option<AudioBackendProcess>,
 }
 
 impl AudioPlayer {
@@ -1153,8 +1162,7 @@ impl AudioPlayer {
                 let _ = child.wait();
             } else {
                 return Some(Self {
-                    primary: Some(child),
-                    secondary: None,
+                    process: Some(AudioBackendProcess::Single(child)),
                 });
             }
         }
@@ -1214,8 +1222,7 @@ impl AudioPlayer {
             {
                 Ok(sink) => {
                     return Some(Self {
-                        primary: Some(sink),
-                        secondary: Some(decoder),
+                        process: Some(AudioBackendProcess::Pipeline { sink, decoder }),
                     });
                 }
                 Err(_) => {
@@ -1229,25 +1236,31 @@ impl AudioPlayer {
     }
 
     fn is_running(&mut self) -> bool {
-        if let Some(child) = self.primary.as_mut() {
-            match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) | Err(_) => {
-                    self.stop();
-                    false
-                }
+        let running = match self.process.as_mut() {
+            Some(AudioBackendProcess::Single(child)) => matches!(child.try_wait(), Ok(None)),
+            Some(AudioBackendProcess::Pipeline { sink, .. }) => {
+                matches!(sink.try_wait(), Ok(None))
             }
-        } else {
-            false
+            None => false,
+        };
+        if !running && self.process.is_some() {
+            self.stop();
         }
+        running
     }
 
     fn stop(&mut self) {
-        if let Some(mut primary) = self.primary.take() {
-            kill_and_reap(&mut primary);
-        }
-        if let Some(mut secondary) = self.secondary.take() {
-            kill_and_reap(&mut secondary);
+        if let Some(proc) = self.process.take() {
+            match proc {
+                AudioBackendProcess::Single(mut child) => kill_and_reap(&mut child),
+                AudioBackendProcess::Pipeline {
+                    mut sink,
+                    mut decoder,
+                } => {
+                    kill_and_reap(&mut sink);
+                    kill_and_reap(&mut decoder);
+                }
+            }
         }
     }
 }
@@ -1257,6 +1270,506 @@ impl Drop for AudioPlayer {
         self.stop();
     }
 }
+
+// ============================================================================
+// Explicit Playback Control FSM & `MediaPlaybackConcurrency.tla` Trace Model
+// ============================================================================
+
+/// Explicit concurrency control state machine and `MediaPlaybackConcurrency.tla` conformance
+/// trace model shared between live `ActiveVideoPlayback` workers and deterministic tests.
+pub mod playback_fsm {
+    use std::path::Path;
+
+    /// Outcome of the playback worker attempting to install a newly spawned audio player
+    /// under the unified [`PlaybackControl`] lock.
+    #[derive(Debug)]
+    pub enum WorkerAudioInstall<A> {
+        /// `stop()` fired while audio was spawning — discard `audio` and exit worker immediately.
+        AbortStopped { discard: Option<A> },
+        /// `set_muted(true)` fired while audio was spawning — discard `audio` and run silently.
+        DiscardMuted { discard: Option<A> },
+        /// UI unmute already installed an audio player concurrently — discard duplicate.
+        AlreadyPresent { discard: Option<A> },
+        /// Installed cleanly into [`PlaybackControl::audio_player`].
+        Installed { active: bool },
+    }
+
+    /// Outcome of the playback worker attempting to install a newly spawned `ffmpeg` child
+    /// under the unified [`PlaybackControl`] lock.
+    #[derive(Debug)]
+    pub enum WorkerVideoInstall<V, A> {
+        /// `stop()` fired while `ffmpeg` was spawning — kill/reap immediately and exit worker.
+        AbortStopped {
+            discard_video: V,
+            discard_audio: Option<A>,
+        },
+        /// Installed cleanly into [`PlaybackControl::video_child`].
+        Installed { replaced_video: Option<V> },
+    }
+
+    /// Outcome of the first phase of UI `set_muted(muted)` under [`PlaybackControl`].
+    #[derive(Debug)]
+    pub enum UiMuteBegin<A> {
+        NoChange,
+        Muted { stop_audio: Option<A> },
+        UnmutedSpawnNeeded,
+        UnmutedNoSpawn,
+    }
+
+    /// Outcome of installing a newly spawned audio player from UI `set_muted(false)`.
+    #[derive(Debug)]
+    pub enum UiAudioInstall<A> {
+        /// Playback stopped, worker exited at EOF, or re-muted while spawning — discard audio!
+        Discarded { discard: Option<A> },
+        /// Installed cleanly into [`PlaybackControl::audio_player`].
+        Installed { active: bool, replaced: Option<A> },
+    }
+
+    /// Single synchronized control block guarding video/audio process ownership against
+    /// `set_muted` / `stop` / EOF worker races (matching `MediaPlaybackConcurrency.tla`).
+    #[derive(Debug)]
+    pub struct PlaybackControl<V, A> {
+        pub stopped: bool,
+        pub muted: bool,
+        pub worker_exited: bool,
+        pub video_child: Option<V>,
+        pub audio_player: Option<A>,
+    }
+
+    impl<V, A> PlaybackControl<V, A> {
+        #[must_use]
+        pub fn new(muted: bool) -> Self {
+            Self {
+                stopped: false,
+                muted,
+                worker_exited: false,
+                video_child: None,
+                audio_player: None,
+            }
+        }
+
+        /// Checks whether the worker should stop or spawn audio at loop entry.
+        pub fn worker_begin_audio_check(&mut self, has_audio: bool) -> (bool, bool, Option<A>) {
+            if self.stopped {
+                (true, false, self.audio_player.take())
+            } else if has_audio && !self.muted {
+                (false, true, None)
+            } else {
+                (false, false, self.audio_player.take())
+            }
+        }
+
+        /// Atomically re-checks `stopped` and `muted` before storing a worker-spawned audio player.
+        pub fn worker_install_audio(&mut self, spawned: Option<A>) -> WorkerAudioInstall<A> {
+            if self.stopped {
+                WorkerAudioInstall::AbortStopped { discard: spawned }
+            } else if self.muted {
+                WorkerAudioInstall::DiscardMuted { discard: spawned }
+            } else if self.audio_player.is_some() {
+                WorkerAudioInstall::AlreadyPresent { discard: spawned }
+            } else {
+                let active = spawned.is_some();
+                self.audio_player = spawned;
+                WorkerAudioInstall::Installed { active }
+            }
+        }
+
+        /// Atomically re-checks `stopped` before storing a worker-spawned `ffmpeg` process.
+        pub fn worker_install_video(&mut self, child: V) -> WorkerVideoInstall<V, A> {
+            if self.stopped {
+                WorkerVideoInstall::AbortStopped {
+                    discard_video: child,
+                    discard_audio: self.audio_player.take(),
+                }
+            } else {
+                let replaced_video = self.video_child.replace(child);
+                WorkerVideoInstall::Installed { replaced_video }
+            }
+        }
+
+        /// Marks the worker exited and returns any remaining processes for reaping outside the lock.
+        pub fn worker_mark_exited(&mut self) -> (Option<V>, Option<A>, bool) {
+            self.worker_exited = true;
+            (
+                self.video_child.take(),
+                self.audio_player.take(),
+                self.stopped,
+            )
+        }
+
+        /// Updates `muted` under the lock and returns any audio to stop or whether to spawn audio.
+        pub fn ui_begin_set_muted(&mut self, muted: bool, has_audio: bool) -> UiMuteBegin<A> {
+            if self.muted == muted {
+                return UiMuteBegin::NoChange;
+            }
+            self.muted = muted;
+            if muted {
+                UiMuteBegin::Muted {
+                    stop_audio: self.audio_player.take(),
+                }
+            } else if has_audio && !self.stopped && !self.worker_exited {
+                UiMuteBegin::UnmutedSpawnNeeded
+            } else {
+                UiMuteBegin::UnmutedNoSpawn
+            }
+        }
+
+        /// Atomically re-checks `!stopped && !worker_exited && !muted` before storing UI-spawned audio.
+        pub fn ui_install_unmuted_audio(&mut self, spawned: Option<A>) -> UiAudioInstall<A> {
+            if self.stopped || self.worker_exited || self.muted {
+                UiAudioInstall::Discarded { discard: spawned }
+            } else {
+                let active = spawned.is_some();
+                let replaced = std::mem::replace(&mut self.audio_player, spawned);
+                UiAudioInstall::Installed { active, replaced }
+            }
+        }
+
+        /// Marks playback stopped and extracts any audio player for immediate termination.
+        pub fn ui_request_stop(&mut self) -> Option<A> {
+            self.stopped = true;
+            self.audio_player.take()
+        }
+    }
+
+    /// Worker lifecycle phase matching `MediaPlaybackConcurrency.tla`.
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WorkerPhase {
+        Idle,
+        SpawningAudio,
+        SpawningFfmpeg,
+        Running,
+        Exited,
+    }
+
+    #[allow(dead_code)]
+    impl WorkerPhase {
+        #[must_use]
+        pub const fn as_tla_str(self) -> &'static str {
+            match self {
+                Self::Idle => "Idle",
+                Self::SpawningAudio => "SpawningAudio",
+                Self::SpawningFfmpeg => "SpawningFfmpeg",
+                Self::Running => "Running",
+                Self::Exited => "Exited",
+            }
+        }
+    }
+
+    /// Deterministic model driving [`PlaybackControl`] and paused seek sequence filtering
+    /// with optional JSONL trace output for `everystate conform` (`MediaPlaybackConcurrency.tla`).
+    #[allow(dead_code)]
+    pub struct PlaybackConcurrencyModel {
+        worker_phase: WorkerPhase,
+        control: PlaybackControl<(), ()>,
+        ui_joined_worker: bool,
+        seek_seq: u64,
+        applied_pos: u64,
+        in_flight_seeks: Vec<u64>,
+        audio_while_muted_or_stopped: bool,
+        orphan_ffmpeg_on_stop: bool,
+        seek_rewound: bool,
+        trace: Option<Vec<serde_json::Value>>,
+    }
+
+    impl Default for PlaybackConcurrencyModel {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[allow(dead_code)]
+    impl PlaybackConcurrencyModel {
+        #[must_use]
+        pub fn new() -> Self {
+            Self {
+                worker_phase: WorkerPhase::Idle,
+                control: PlaybackControl::new(false),
+                ui_joined_worker: false,
+                seek_seq: 0,
+                applied_pos: 0,
+                in_flight_seeks: Vec::new(),
+                audio_while_muted_or_stopped: false,
+                orphan_ffmpeg_on_stop: false,
+                seek_rewound: false,
+                trace: None,
+            }
+        }
+
+        /// Creates a model with JSONL trace recording enabled and records the initial state.
+        #[must_use]
+        pub fn new_with_trace() -> Self {
+            let mut model = Self::new();
+            model.enable_trace();
+            model
+        }
+
+        /// Enables JSONL trace recording and records the current state as the initial observation.
+        pub fn enable_trace(&mut self) {
+            let init = serde_json::json!({ "state": self.snapshot_json() });
+            self.trace = Some(vec![init]);
+        }
+
+        fn snapshot_json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "workerPhase": self.worker_phase.as_tla_str(),
+                "stopRequested": self.control.stopped,
+                "muted": self.control.muted,
+                "audioRunning": self.control.audio_player.is_some(),
+                "ffmpegRunning": self.control.video_child.is_some(),
+                "uiJoinedWorker": self.ui_joined_worker,
+                "seekSeq": self.seek_seq,
+                "appliedPos": self.applied_pos,
+                "inFlightSeeks": self.in_flight_seeks,
+                "audioWhileMutedOrStopped": self.audio_while_muted_or_stopped,
+                "orphanFfmpegOnStop": self.orphan_ffmpeg_on_stop,
+                "seekRewound": self.seek_rewound,
+            })
+        }
+
+        fn record_action(&mut self, action: &str) {
+            if self.trace.is_none() {
+                return;
+            }
+            let state = self.snapshot_json();
+            if let Some(ref mut trace) = self.trace {
+                trace.push(serde_json::json!({
+                    "action": action,
+                    "state": state,
+                }));
+            }
+        }
+
+        /// Records an observation for the `\E`-quantified parameterized action
+        /// `SeekWorkerComplete(s)` in `MediaPlaybackConcurrency.tla`. `everystate conform`
+        /// validates quantified steps via `Next` against the full `state` snapshot.
+        fn record_quantified_step(&mut self, label: &str, args: serde_json::Value) {
+            if self.trace.is_none() {
+                return;
+            }
+            let state = self.snapshot_json();
+            if let Some(ref mut trace) = self.trace {
+                trace.push(serde_json::json!({
+                    "label": label,
+                    "args": args,
+                    "state": state,
+                }));
+            }
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `WorkerBeginAudioSpawn`.
+        pub fn worker_begin_audio_spawn(&mut self) -> bool {
+            if self.worker_phase != WorkerPhase::Idle {
+                return false;
+            }
+            let (stopped, spawn_audio, _) = self.control.worker_begin_audio_check(true);
+            if stopped || !spawn_audio {
+                return false;
+            }
+            self.worker_phase = WorkerPhase::SpawningAudio;
+            self.record_action("WorkerBeginAudioSpawn");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `WorkerStoreAudio`.
+        pub fn worker_store_audio(&mut self) -> bool {
+            if self.worker_phase != WorkerPhase::SpawningAudio {
+                return false;
+            }
+            match self.control.worker_install_audio(Some(())) {
+                WorkerAudioInstall::AbortStopped { .. } => {
+                    let _ = self.control.worker_mark_exited();
+                    self.worker_phase = WorkerPhase::Exited;
+                }
+                WorkerAudioInstall::DiscardMuted { .. }
+                | WorkerAudioInstall::AlreadyPresent { .. }
+                | WorkerAudioInstall::Installed { .. } => {
+                    self.worker_phase = WorkerPhase::SpawningFfmpeg;
+                }
+            }
+            self.record_action("WorkerStoreAudio");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `WorkerStoreFfmpeg`.
+        pub fn worker_store_ffmpeg(&mut self) -> bool {
+            if self.worker_phase != WorkerPhase::SpawningFfmpeg {
+                return false;
+            }
+            match self.control.worker_install_video(()) {
+                WorkerVideoInstall::AbortStopped { .. } => {
+                    let _ = self.control.worker_mark_exited();
+                    self.worker_phase = WorkerPhase::Exited;
+                }
+                WorkerVideoInstall::Installed { .. } => {
+                    self.worker_phase = WorkerPhase::Running;
+                }
+            }
+            self.record_action("WorkerStoreFfmpeg");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `WorkerExit`.
+        pub fn worker_exit(&mut self) -> bool {
+            if self.worker_phase != WorkerPhase::Running {
+                return false;
+            }
+            let _ = self.control.worker_mark_exited();
+            self.worker_phase = WorkerPhase::Exited;
+            self.record_action("WorkerExit");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `UiMute`.
+        pub fn ui_mute(&mut self) -> bool {
+            if self.control.stopped
+                || self.control.muted
+                || !matches!(
+                    self.worker_phase,
+                    WorkerPhase::SpawningAudio | WorkerPhase::SpawningFfmpeg | WorkerPhase::Running
+                )
+            {
+                return false;
+            }
+            let _ = self.control.ui_begin_set_muted(true, true);
+            self.record_action("UiMute");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `UiUnmute`.
+        pub fn ui_unmute(&mut self) -> bool {
+            if self.control.stopped
+                || !self.control.muted
+                || !matches!(
+                    self.worker_phase,
+                    WorkerPhase::SpawningAudio
+                        | WorkerPhase::SpawningFfmpeg
+                        | WorkerPhase::Running
+                        | WorkerPhase::Exited
+                )
+            {
+                return false;
+            }
+            if matches!(
+                self.control.ui_begin_set_muted(false, true),
+                UiMuteBegin::UnmutedSpawnNeeded
+            ) {
+                let _ = self.control.ui_install_unmuted_audio(Some(()));
+            }
+            self.record_action("UiUnmute");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `UiStop`.
+        pub fn ui_stop(&mut self) -> bool {
+            if self.control.stopped
+                || !matches!(
+                    self.worker_phase,
+                    WorkerPhase::SpawningAudio | WorkerPhase::SpawningFfmpeg | WorkerPhase::Running
+                )
+            {
+                return false;
+            }
+            let _ = self.control.ui_request_stop();
+            self.control.video_child = None;
+            self.record_action("UiStop");
+            true
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `UiPausedSeek`.
+        pub fn ui_paused_seek(&mut self) -> u64 {
+            self.seek_seq = self.seek_seq.saturating_add(1);
+            let next = self.seek_seq;
+            self.applied_pos = next;
+            self.in_flight_seeks.push(next);
+            self.in_flight_seeks.sort_unstable();
+            self.record_action("UiPausedSeek");
+            next
+        }
+
+        /// `MediaPlaybackConcurrency.tla` action `SeekWorkerComplete(s)`.
+        pub fn seek_worker_complete(&mut self, s: u64) -> bool {
+            let Some(pos) = self.in_flight_seeks.iter().position(|&v| v == s) else {
+                return false;
+            };
+            self.in_flight_seeks.remove(pos);
+            if s == self.seek_seq {
+                if s < self.applied_pos {
+                    self.seek_rewound = true;
+                }
+                self.applied_pos = s;
+            }
+            self.record_quantified_step("SeekWorkerComplete", serde_json::json!([s]));
+            true
+        }
+
+        #[must_use]
+        pub fn worker_phase(&self) -> WorkerPhase {
+            self.worker_phase
+        }
+
+        #[must_use]
+        pub fn is_stopped(&self) -> bool {
+            self.control.stopped
+        }
+
+        #[must_use]
+        pub fn is_muted(&self) -> bool {
+            self.control.muted
+        }
+
+        #[must_use]
+        pub fn audio_running(&self) -> bool {
+            self.control.audio_player.is_some()
+        }
+
+        #[must_use]
+        pub fn ffmpeg_running(&self) -> bool {
+            self.control.video_child.is_some()
+        }
+
+        #[must_use]
+        pub fn seek_seq(&self) -> u64 {
+            self.seek_seq
+        }
+
+        #[must_use]
+        pub fn applied_pos(&self) -> u64 {
+            self.applied_pos
+        }
+
+        #[must_use]
+        pub fn has_safety_violation(&self) -> bool {
+            self.audio_while_muted_or_stopped || self.orphan_ffmpeg_on_stop || self.seek_rewound
+        }
+
+        #[must_use]
+        pub fn trace_observations(&self) -> &[serde_json::Value] {
+            self.trace.as_deref().unwrap_or(&[])
+        }
+
+        /// Formats recorded observations as JSON Lines for `everystate conform`.
+        #[must_use]
+        pub fn to_jsonl(&self) -> String {
+            let mut out = String::new();
+            for entry in self.trace_observations() {
+                if let Ok(line) = serde_json::to_string(entry) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            out
+        }
+
+        /// Writes recorded JSONL observations to `path`.
+        pub fn write_jsonl(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::write(path, self.to_jsonl())
+        }
+    }
+}
+
+type LivePlaybackControl = playback_fsm::PlaybackControl<Child, AudioPlayer>;
 
 /// Latest-frame bounded slot shared between a video worker thread and [`MediaViewerBackend`].
 struct VideoFrameSlot {
@@ -1270,31 +1783,22 @@ struct VideoFrameSlot {
 
 /// Active background streaming `ffmpeg` playback session for one video tab.
 struct ActiveVideoPlayback {
-    stop_flag: Arc<AtomicBool>,
-    stop_cv: Arc<(Mutex<bool>, Condvar)>,
-    video_child: Arc<Mutex<Option<Child>>>,
-    audio_player: Arc<Mutex<Option<AudioPlayer>>>,
+    control: Arc<(Mutex<LivePlaybackControl>, Condvar)>,
     slot: Arc<Mutex<VideoFrameSlot>>,
     looping: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ActiveVideoPlayback {
-    #[allow(clippy::too_many_arguments)]
     fn start(
         meta: VideoMetadata,
         start_secs: f64,
         muted: bool,
         looping: bool,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
-        let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let audio_player: Arc<Mutex<Option<AudioPlayer>>> = Arc::new(Mutex::new(None));
+    ) -> io::Result<Self> {
+        let control = Arc::new((Mutex::new(LivePlaybackControl::new(muted)), Condvar::new()));
         let looping_flag = Arc::new(AtomicBool::new(looping));
-        let muted_flag = Arc::new(AtomicBool::new(muted));
 
         let slot = Arc::new(Mutex::new(VideoFrameSlot {
             latest_frame: None,
@@ -1305,13 +1809,9 @@ impl ActiveVideoPlayback {
             state_dirty: false,
         }));
 
-        let worker_stop = Arc::clone(&stop_flag);
-        let worker_cv = Arc::clone(&stop_cv);
-        let worker_vchild = Arc::clone(&video_child);
-        let worker_audio = Arc::clone(&audio_player);
+        let worker_control = Arc::clone(&control);
         let worker_slot = Arc::clone(&slot);
         let worker_loop = Arc::clone(&looping_flag);
-        let worker_muted = Arc::clone(&muted_flag);
 
         let handle = thread::Builder::new()
             .name("omarex-video-play".to_owned())
@@ -1319,28 +1819,19 @@ impl ActiveVideoPlayback {
                 run_video_playback_loop(
                     meta,
                     start_secs,
-                    worker_stop,
-                    worker_cv,
-                    worker_vchild,
-                    worker_audio,
+                    worker_control,
                     worker_slot,
                     worker_loop,
-                    worker_muted,
                     waker,
                 );
-            })
-            .ok();
+            })?;
 
-        Self {
-            stop_flag,
-            stop_cv,
-            video_child,
-            audio_player,
+        Ok(Self {
+            control,
             slot,
             looping: looping_flag,
-            muted: muted_flag,
-            handle,
-        }
+            handle: Some(handle),
+        })
     }
 
     fn set_looping(&self, looping: bool) {
@@ -1348,63 +1839,97 @@ impl ActiveVideoPlayback {
     }
 
     fn set_muted(&self, path: &Path, has_audio: bool, muted: bool) {
-        let prev = self.muted.swap(muted, Ordering::SeqCst);
-        if prev == muted {
-            return;
-        }
-        if muted {
-            if let Ok(mut guard) = self.audio_player.lock()
-                && let Some(mut player) = guard.take()
-            {
-                player.stop();
+        let begin = {
+            let (lock, _) = &*self.control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.ui_begin_set_muted(muted, has_audio)
+        };
+
+        match begin {
+            playback_fsm::UiMuteBegin::NoChange => {}
+            playback_fsm::UiMuteBegin::Muted { stop_audio } => {
+                if let Some(mut player) = stop_audio {
+                    player.stop();
+                }
+                if let Ok(mut s) = self.slot.lock() {
+                    s.audio_active = false;
+                    s.state_dirty = true;
+                }
             }
-            if let Ok(mut s) = self.slot.lock() {
-                s.audio_active = false;
-                s.state_dirty = true;
+            playback_fsm::UiMuteBegin::UnmutedNoSpawn => {
+                if let Ok(mut s) = self.slot.lock() {
+                    s.audio_active = false;
+                    s.state_dirty = true;
+                }
             }
-        } else if has_audio {
-            let pos = self.slot.lock().map(|s| s.position_secs).unwrap_or(0.0);
-            let spawned = AudioPlayer::spawn(path, pos);
-            let active = spawned.is_some();
-            if let Ok(mut guard) = self.audio_player.lock() {
-                *guard = spawned;
-            }
-            if let Ok(mut s) = self.slot.lock() {
-                s.audio_active = active;
-                s.state_dirty = true;
+            playback_fsm::UiMuteBegin::UnmutedSpawnNeeded => {
+                let pos = self.slot.lock().map(|s| s.position_secs).unwrap_or(0.0);
+                let spawned = AudioPlayer::spawn(path, pos);
+                let outcome = {
+                    let (lock, _) = &*self.control;
+                    let mut ctrl = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ctrl.ui_install_unmuted_audio(spawned)
+                };
+                let active = match outcome {
+                    playback_fsm::UiAudioInstall::Discarded { discard } => {
+                        if let Some(mut p) = discard {
+                            p.stop();
+                        }
+                        false
+                    }
+                    playback_fsm::UiAudioInstall::Installed { active, replaced } => {
+                        if let Some(mut old) = replaced {
+                            old.stop();
+                        }
+                        active
+                    }
+                };
+                if let Ok(mut s) = self.slot.lock() {
+                    s.audio_active = active;
+                    s.state_dirty = true;
+                }
             }
         }
     }
 
     /// Immediately terminates all child processes, wakes any sleep, reaps children, and joins thread.
     fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        {
-            let (lock, cv) = &*self.stop_cv;
-            if let Ok(mut stopped) = lock.lock() {
-                *stopped = true;
-                cv.notify_all();
+        let audio_to_stop = {
+            let (lock, cv) = &*self.control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let audio = ctrl.ui_request_stop();
+            // Kill active ffmpeg child immediately so any blocked stdout read returns EOF at once.
+            if let Some(child) = ctrl.video_child.as_mut() {
+                let _ = child.kill();
             }
-        }
-        // Kill active ffmpeg child immediately so any blocked stdout read returns EOF at once.
-        if let Ok(mut guard) = self.video_child.lock()
-            && let Some(child) = guard.as_mut()
-        {
-            let _ = child.kill();
-        }
-        if let Ok(mut guard) = self.audio_player.lock()
-            && let Some(mut audio) = guard.take()
-        {
+            cv.notify_all();
+            audio
+        };
+        if let Some(mut audio) = audio_to_stop {
             audio.stop();
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        // Final reap safeguard in case worker exited before taking the child.
-        if let Ok(mut guard) = self.video_child.lock()
-            && let Some(mut child) = guard.take()
-        {
+        // Final reap safeguard in case worker exited before taking any child process.
+        let (video_leftover, audio_leftover) = {
+            let (lock, _) = &*self.control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (ctrl.video_child.take(), ctrl.audio_player.take())
+        };
+        if let Some(mut child) = video_leftover {
             kill_and_reap(&mut child);
+        }
+        if let Some(mut audio) = audio_leftover {
+            audio.stop();
         }
     }
 }
@@ -1415,46 +1940,90 @@ impl Drop for ActiveVideoPlayback {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn control_is_stopped(control: &(Mutex<LivePlaybackControl>, Condvar)) -> bool {
+    control
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stopped
+}
+
 fn run_video_playback_loop(
     meta: VideoMetadata,
     initial_start_secs: f64,
-    stop_flag: Arc<AtomicBool>,
-    stop_cv: Arc<(Mutex<bool>, Condvar)>,
-    video_child: Arc<Mutex<Option<Child>>>,
-    audio_player: Arc<Mutex<Option<AudioPlayer>>>,
+    control: Arc<(Mutex<LivePlaybackControl>, Condvar)>,
     slot: Arc<Mutex<VideoFrameSlot>>,
     looping: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let target_fps = meta.fps.clamp(1.0, MAX_VIDEO_PLAYBACK_FPS);
     let frame_period = Duration::from_secs_f64(1.0 / target_fps);
     let Some(frame_bytes) = RgbaFrame::expected_len(meta.render_width, meta.render_height) else {
+        let (video, audio, _) = {
+            let (lock, _) = &*control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.worker_mark_exited()
+        };
+        if let Some(mut c) = video {
+            kill_and_reap(&mut c);
+        }
+        if let Some(mut a) = audio {
+            a.stop();
+        }
         return;
     };
 
     let mut current_start = initial_start_secs.max(0.0);
 
     loop {
-        if stop_flag.load(Ordering::SeqCst) {
+        let (should_stop, should_spawn_audio, stale_audio) = {
+            let (lock, _) = &*control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.worker_begin_audio_check(meta.has_audio)
+        };
+        if let Some(mut old) = stale_audio {
+            old.stop();
+        }
+        if should_stop {
             break;
         }
 
-        // Start audio if unmuted and video has an audio track.
-        let audio_active = if meta.has_audio && !muted.load(Ordering::SeqCst) {
+        // Start audio outside lock, then atomically re-check `stopped` and `muted` under lock.
+        let audio_active = if should_spawn_audio {
             let player = AudioPlayer::spawn(&meta.local_path, current_start);
-            let ok = player.is_some();
-            if let Ok(mut guard) = audio_player.lock() {
-                *guard = player;
+            let install = {
+                let (lock, _) = &*control;
+                let mut ctrl = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ctrl.worker_install_audio(player)
+            };
+            match install {
+                playback_fsm::WorkerAudioInstall::AbortStopped { discard } => {
+                    if let Some(mut p) = discard {
+                        p.stop();
+                    }
+                    break;
+                }
+                playback_fsm::WorkerAudioInstall::DiscardMuted { discard } => {
+                    if let Some(mut p) = discard {
+                        p.stop();
+                    }
+                    false
+                }
+                playback_fsm::WorkerAudioInstall::AlreadyPresent { discard } => {
+                    if let Some(mut p) = discard {
+                        p.stop();
+                    }
+                    true
+                }
+                playback_fsm::WorkerAudioInstall::Installed { active } => active,
             }
-            ok
         } else {
-            if let Ok(mut guard) = audio_player.lock()
-                && let Some(mut old) = guard.take()
-            {
-                old.stop();
-            }
             false
         };
 
@@ -1462,6 +2031,10 @@ fn run_video_playback_loop(
             s.audio_active = audio_active;
             s.ended = false;
             s.state_dirty = true;
+        }
+
+        if control_is_stopped(&control) {
+            break;
         }
 
         let mut cmd = Command::new("ffmpeg");
@@ -1501,8 +2074,31 @@ fn run_video_playback_loop(
             break;
         };
 
-        if let Ok(mut guard) = video_child.lock() {
-            *guard = Some(child);
+        // Atomically re-check `stopped` under `PlaybackControl` before storing `ffmpeg` child.
+        let video_install = {
+            let (lock, _) = &*control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.worker_install_video(child)
+        };
+        match video_install {
+            playback_fsm::WorkerVideoInstall::AbortStopped {
+                mut discard_video,
+                discard_audio,
+            } => {
+                drop(stdout);
+                kill_and_reap(&mut discard_video);
+                if let Some(mut a) = discard_audio {
+                    a.stop();
+                }
+                break;
+            }
+            playback_fsm::WorkerVideoInstall::Installed { replaced_video } => {
+                if let Some(mut old) = replaced_video {
+                    kill_and_reap(&mut old);
+                }
+            }
         }
 
         let mut frame_index: u64 = 0;
@@ -1510,7 +2106,7 @@ fn run_video_playback_loop(
         let mut eof_reached = false;
 
         loop {
-            if stop_flag.load(Ordering::SeqCst) {
+            if control_is_stopped(&control) {
                 break;
             }
 
@@ -1526,7 +2122,7 @@ fn run_video_playback_loop(
                 }
             }
 
-            if stop_flag.load(Ordering::SeqCst) {
+            if control_is_stopped(&control) {
                 break;
             }
 
@@ -1537,11 +2133,14 @@ fn run_video_playback_loop(
 
             if target_time > now {
                 let wait_dur = target_time.saturating_duration_since(now);
-                let (lock, cv) = &*stop_cv;
-                if let Ok(stopped) = lock.lock() {
-                    let _ = cv.wait_timeout_while(stopped, wait_dur, |s| !*s);
-                }
-                if stop_flag.load(Ordering::SeqCst) {
+                let (lock, cv) = &*control;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, wait_dur, |c| !c.stopped)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.stopped {
                     break;
                 }
             }
@@ -1552,11 +2151,15 @@ fn run_video_playback_loop(
             }
 
             // Refresh audio active flag without blocking.
-            let audio_still_running = audio_player
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.as_mut().map(AudioPlayer::is_running))
-                .unwrap_or(false);
+            let audio_still_running = {
+                let (lock, _) = &*control;
+                let mut ctrl = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ctrl.audio_player
+                    .as_mut()
+                    .is_some_and(AudioPlayer::is_running)
+            };
 
             let next_due = origin + Duration::from_secs_f64((frame_index + 1) as f64 / target_fps);
             if let Ok(mut s) = slot.lock() {
@@ -1580,20 +2183,27 @@ fn run_video_playback_loop(
             frame_index = frame_index.saturating_add(1);
         }
 
-        // Always close stdout and reap ffmpeg before looping or exiting.
+        // Always close stdout and reap ffmpeg/audio before looping or exiting.
         drop(stdout);
-        if let Ok(mut guard) = video_child.lock()
-            && let Some(mut c) = guard.take()
-        {
+        let (child_to_reap, audio_to_stop, was_stopped) = {
+            let (lock, _) = &*control;
+            let mut ctrl = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                ctrl.video_child.take(),
+                ctrl.audio_player.take(),
+                ctrl.stopped,
+            )
+        };
+        if let Some(mut c) = child_to_reap {
             kill_and_reap(&mut c);
         }
-        if let Ok(mut guard) = audio_player.lock()
-            && let Some(mut a) = guard.take()
-        {
+        if let Some(mut a) = audio_to_stop {
             a.stop();
         }
 
-        if stop_flag.load(Ordering::SeqCst) {
+        if was_stopped {
             break;
         }
 
@@ -1602,7 +2212,27 @@ fn run_video_playback_loop(
             continue;
         }
 
-        // Natural end-of-stream (not looping).
+        break;
+    }
+
+    // Atomically mark `worker_exited = true` and reap any process that `set_muted(false)` may
+    // have raced in right before exit, BEFORE publishing `slot.ended = true`.
+    let (final_video, final_audio, was_stopped) = {
+        let (lock, _) = &*control;
+        let mut ctrl = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.worker_mark_exited()
+    };
+    if let Some(mut c) = final_video {
+        kill_and_reap(&mut c);
+    }
+    if let Some(mut a) = final_audio {
+        a.stop();
+    }
+
+    if !was_stopped {
+        // Natural end-of-stream (or ffmpeg spawn failure while not stopped).
         if let Ok(mut s) = slot.lock() {
             s.ended = true;
             s.next_frame_due = None;
@@ -1615,7 +2245,6 @@ fn run_video_playback_loop(
         if let Some(ref wake) = waker {
             wake();
         }
-        break;
     }
 }
 
@@ -1630,6 +2259,11 @@ struct WatchedTabEntry {
     canonical_path: Option<PathBuf>,
     parent_dir: PathBuf,
     canonical_parent_dir: Option<PathBuf>,
+    /// Parent directory that actually succeeded in `watcher.watch(...)` (so `unwatch_tab`
+    /// never over-decrements another tab's refcount after a failed `watch()` call).
+    watched_parent_dir: Option<PathBuf>,
+    /// Canonical parent directory that actually succeeded in `watcher.watch(...)`.
+    watched_canonical_parent_dir: Option<PathBuf>,
     file_name: std::ffi::OsString,
     canonical_file_name: Option<std::ffi::OsString>,
     display_path: String,
@@ -1642,9 +2276,13 @@ struct WatchSharedState {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+struct ActiveWatcher {
+    watcher: RecommendedWatcher,
+    dir_refcounts: HashMap<PathBuf, NonZeroUsize>,
+}
+
 struct FileWatchCoordinator {
-    watcher: Option<RecommendedWatcher>,
-    dir_refcounts: HashMap<PathBuf, usize>,
+    watcher: Option<ActiveWatcher>,
     shared: Arc<Mutex<WatchSharedState>>,
 }
 
@@ -1684,13 +2322,13 @@ impl FileWatchCoordinator {
             }
         })
         .map_err(|e| warn!("failed to initialize notify watcher: {e}"))
-        .ok();
-
-        Self {
+        .ok()
+        .map(|watcher| ActiveWatcher {
             watcher,
             dir_refcounts: HashMap::new(),
-            shared,
-        }
+        });
+
+        Self { watcher, shared }
     }
 
     fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
@@ -1727,10 +2365,12 @@ impl FileWatchCoordinator {
             .and_then(|c| c.file_name())
             .map(std::ffi::OsStr::to_os_string);
 
-        self.acquire_dir_watch(&parent_dir);
-        if let Some(ref cdir) = canonical_parent_dir {
-            self.acquire_dir_watch(cdir);
-        }
+        let watched_parent_dir = self
+            .acquire_dir_watch(&parent_dir)
+            .then(|| parent_dir.clone());
+        let watched_canonical_parent_dir = canonical_parent_dir
+            .as_ref()
+            .and_then(|cdir| self.acquire_dir_watch(cdir).then(|| cdir.clone()));
 
         if let Ok(mut guard) = self.shared.lock() {
             guard.tabs.insert(
@@ -1740,6 +2380,8 @@ impl FileWatchCoordinator {
                     canonical_path,
                     parent_dir,
                     canonical_parent_dir,
+                    watched_parent_dir,
+                    watched_canonical_parent_dir,
                     file_name,
                     canonical_file_name,
                     display_path,
@@ -1757,8 +2399,10 @@ impl FileWatchCoordinator {
             .ok()
             .and_then(|mut guard| guard.tabs.remove(&tab_id));
         if let Some(entry) = removed {
-            self.release_dir_watch(&entry.parent_dir);
-            if let Some(ref cdir) = entry.canonical_parent_dir {
+            if let Some(ref pdir) = entry.watched_parent_dir {
+                self.release_dir_watch(pdir);
+            }
+            if let Some(ref cdir) = entry.watched_canonical_parent_dir {
                 self.release_dir_watch(cdir);
             }
         }
@@ -1768,13 +2412,13 @@ impl FileWatchCoordinator {
         if let Ok(mut guard) = self.shared.lock() {
             guard.tabs.clear();
         }
-        let dirs: Vec<PathBuf> = self.dir_refcounts.keys().cloned().collect();
-        if let Some(watcher) = self.watcher.as_mut() {
+        if let Some(active) = self.watcher.as_mut() {
+            let dirs: Vec<PathBuf> = active.dir_refcounts.keys().cloned().collect();
             for dir in dirs {
-                let _ = watcher.unwatch(&dir);
+                let _ = active.watcher.unwatch(&dir);
             }
+            active.dir_refcounts.clear();
         }
-        self.dir_refcounts.clear();
     }
 
     fn take_due_reloads(&self, now: Instant) -> Vec<(ViewerTabId, PathBuf, String, MediaKind)> {
@@ -1807,31 +2451,43 @@ impl FileWatchCoordinator {
 
     #[cfg(test)]
     fn watched_dir_count(&self) -> usize {
-        self.dir_refcounts.len()
+        self.watcher.as_ref().map_or(0, |a| a.dir_refcounts.len())
     }
 
-    fn acquire_dir_watch(&mut self, dir: &Path) {
-        let count = self.dir_refcounts.entry(dir.to_path_buf()).or_insert(0);
-        if *count == 0
-            && let Some(watcher) = self.watcher.as_mut()
-            && let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive)
-        {
-            debug!("notify watch failed for {}: {e}", dir.display());
+    fn acquire_dir_watch(&mut self, dir: &Path) -> bool {
+        let Some(active) = self.watcher.as_mut() else {
+            return false;
+        };
+        if let Some(count) = active.dir_refcounts.get_mut(dir) {
+            *count = count.saturating_add(1);
+            return true;
         }
-        *count += 1;
+        match active.watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                active
+                    .dir_refcounts
+                    .insert(dir.to_path_buf(), NonZeroUsize::MIN);
+                true
+            }
+            Err(e) => {
+                debug!("notify watch failed for {}: {e}", dir.display());
+                false
+            }
+        }
     }
 
     fn release_dir_watch(&mut self, dir: &Path) {
-        let Some(count) = self.dir_refcounts.get_mut(dir) else {
+        let Some(active) = self.watcher.as_mut() else {
             return;
         };
-        if *count > 1 {
-            *count -= 1;
+        let Some(count) = active.dir_refcounts.get_mut(dir) else {
+            return;
+        };
+        if let Some(dec) = NonZeroUsize::new(count.get() - 1) {
+            *count = dec;
         } else {
-            self.dir_refcounts.remove(dir);
-            if let Some(watcher) = self.watcher.as_mut() {
-                let _ = watcher.unwatch(dir);
-            }
+            active.dir_refcounts.remove(dir);
+            let _ = active.watcher.unwatch(dir);
         }
     }
 }
@@ -2200,10 +2856,10 @@ fn extract_inline_markdown_images(local_path: &Path, lines: &[String]) -> Vec<In
                 base_dir.join(candidate)
             };
 
-            if let Ok(mut decoded) = decode_image_file(&resolved)
-                && !decoded.frames.is_empty()
+            if let Ok(decoded) = decode_image_file(&resolved)
+                && let Some(first) = decoded.frames.into_iter().next()
             {
-                let frame = decoded.frames.remove(0).frame;
+                let frame = first.frame;
                 out.push(InlineMarkdownImage {
                     src: cleaned,
                     width: frame.width,
@@ -2377,6 +3033,7 @@ struct ActiveAudioPlayback {
     player: Option<AudioPlayer>,
     started_at: Instant,
     start_secs: f64,
+    last_reported_pos: f64,
 }
 
 impl ActiveAudioPlayback {
@@ -2390,11 +3047,16 @@ impl ActiveAudioPlayback {
             player,
             started_at: Instant::now(),
             start_secs,
+            last_reported_pos: start_secs,
         }
     }
 
     fn current_position(&self) -> f64 {
         self.start_secs + self.started_at.elapsed().as_secs_f64()
+    }
+
+    fn is_player_running(&mut self) -> bool {
+        self.player.as_mut().is_some_and(AudioPlayer::is_running)
     }
 
     fn stop(&mut self) {
@@ -2410,70 +3072,119 @@ impl Drop for ActiveAudioPlayback {
     }
 }
 
+/// Explicit playback transport FSM for an audio tab.
+enum AudioTransport {
+    Paused { position_secs: f64 },
+    Playing(ActiveAudioPlayback),
+    Ended,
+}
+
 struct AudioTabState {
     metadata: AudioMetadata,
-    playing: bool,
-    position_secs: f64,
     muted: bool,
     looping: bool,
-    ended: bool,
-    playback: Option<ActiveAudioPlayback>,
+    transport: AudioTransport,
 }
 
 impl AudioTabState {
+    fn new(metadata: AudioMetadata) -> Self {
+        Self {
+            metadata,
+            muted: false,
+            looping: false,
+            transport: AudioTransport::Paused { position_secs: 0.0 },
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        matches!(self.transport, AudioTransport::Playing(_))
+    }
+
+    fn clamp_pos(&self, pos: f64) -> f64 {
+        let finite = if pos.is_finite() { pos } else { 0.0 };
+        if self.metadata.duration_secs > 0.0 {
+            finite.clamp(0.0, self.metadata.duration_secs)
+        } else {
+            finite.max(0.0)
+        }
+    }
+
     fn snapshot(&self) -> AudioPlaybackState {
+        let (playing, position_secs) = match &self.transport {
+            AudioTransport::Paused { position_secs } => (false, *position_secs),
+            AudioTransport::Playing(active) => (true, self.clamp_pos(active.current_position())),
+            AudioTransport::Ended => (false, self.metadata.duration_secs),
+        };
         AudioPlaybackState {
-            playing: self.playing,
-            position_secs: self.position_secs,
+            playing,
+            position_secs,
             muted: self.muted,
             looping: self.looping,
         }
     }
 
     fn stop_playback(&mut self) {
-        if let Some(mut active) = self.playback.take() {
-            let pos = active.current_position();
-            self.position_secs = if self.metadata.duration_secs > 0.0 {
-                pos.min(self.metadata.duration_secs)
-            } else {
-                pos
-            };
-            active.stop();
-        }
-        self.playing = false;
+        let prev = std::mem::replace(
+            &mut self.transport,
+            AudioTransport::Paused { position_secs: 0.0 },
+        );
+        self.transport = match prev {
+            AudioTransport::Playing(mut active) => {
+                let pos = self.clamp_pos(active.current_position());
+                active.stop();
+                AudioTransport::Paused { position_secs: pos }
+            }
+            other => other,
+        };
     }
 
     fn tick(&mut self) -> bool {
-        if !self.playing {
-            return false;
-        }
-        let Some(active) = self.playback.as_ref() else {
-            self.playing = false;
-            return true;
-        };
-        let elapsed_pos = active.current_position();
         let dur = self.metadata.duration_secs;
-        if dur > 0.0 && elapsed_pos >= dur {
-            if self.looping {
-                self.stop_playback();
-                self.position_secs = 0.0;
-                self.ended = false;
-                self.playing = true;
-                self.playback = Some(ActiveAudioPlayback::start(
-                    &self.metadata.local_path,
-                    0.0,
-                    self.muted,
-                ));
+        let (reached_end, position_changed) = match &mut self.transport {
+            AudioTransport::Playing(active) => {
+                let elapsed_pos = active.current_position();
+                let ended = if dur > 0.0 {
+                    elapsed_pos >= dur
+                } else {
+                    // When container metadata reports `duration_secs == 0.0`, avoid playing
+                    // infinitely by checking whether the underlying audio backend is still alive.
+                    !active.is_player_running()
+                };
+                if ended {
+                    (true, true)
+                } else {
+                    let clamped = if dur > 0.0 {
+                        elapsed_pos.clamp(0.0, dur)
+                    } else {
+                        elapsed_pos.max(0.0)
+                    };
+                    let moved = (clamped - active.last_reported_pos).abs() > 1e-4;
+                    if moved {
+                        active.last_reported_pos = clamped;
+                    }
+                    (false, moved)
+                }
+            }
+            AudioTransport::Paused { .. } | AudioTransport::Ended => return false,
+        };
+
+        if reached_end {
+            self.stop_playback();
+            if self.looping && (dur > 0.0 || !self.muted) {
+                let restarted =
+                    ActiveAudioPlayback::start(&self.metadata.local_path, 0.0, self.muted);
+                if dur > 0.0 || restarted.player.is_some() {
+                    self.transport = AudioTransport::Playing(restarted);
+                } else {
+                    self.transport = AudioTransport::Ended;
+                }
             } else {
-                self.stop_playback();
-                self.position_secs = dur;
-                self.ended = true;
+                self.transport = AudioTransport::Ended;
             }
             return true;
         }
-        let prev = self.position_secs;
-        self.position_secs = elapsed_pos;
-        (self.position_secs - prev).abs() > 1e-4
+
+        position_changed
     }
 }
 
@@ -2641,6 +3352,7 @@ struct PdfTabState {
     local_path: PathBuf,
     page_count: usize,
     current_page: usize,
+    page_req_seq: u64,
 }
 
 // ============================================================================
@@ -2668,6 +3380,7 @@ enum WorkerResult {
     VideoSeekFrame {
         tab_id: ViewerTabId,
         epoch: u64,
+        seek_seq: u64,
         position_secs: f64,
         frame: RgbaFrame,
     },
@@ -2681,11 +3394,18 @@ enum WorkerResult {
         epoch: u64,
         metadata: PdfMetadata,
         page_frame: Option<RgbaFrame>,
-        is_page_turn: bool,
+    },
+    PdfPageRendered {
+        tab_id: ViewerTabId,
+        epoch: u64,
+        page_req_seq: u64,
+        metadata: PdfMetadata,
+        page_frame: Option<RgbaFrame>,
     },
     Error {
         tab_id: ViewerTabId,
         epoch: u64,
+        page_req_seq: Option<u64>,
         error: String,
         is_reload: bool,
     },
@@ -2697,36 +3417,96 @@ struct AnimatedImageState {
     next_frame_at: Instant,
 }
 
+/// Explicit playback transport FSM for a video tab.
+enum VideoTransport {
+    Paused {
+        position_secs: f64,
+        seek_seq: u64,
+    },
+    Playing {
+        active: ActiveVideoPlayback,
+        position_secs: f64,
+        audio_active: bool,
+    },
+    Ended,
+}
+
 struct VideoTabState {
     metadata: VideoMetadata,
-    playing: bool,
-    position_secs: f64,
     muted: bool,
     looping: bool,
-    ended: bool,
-    audio_active: bool,
-    playback: Option<ActiveVideoPlayback>,
+    next_seek_seq: u64,
+    transport: VideoTransport,
 }
 
 impl VideoTabState {
+    fn new(metadata: VideoMetadata) -> Self {
+        Self {
+            metadata,
+            muted: false,
+            looping: false,
+            next_seek_seq: 0,
+            transport: VideoTransport::Paused {
+                position_secs: 0.0,
+                seek_seq: 0,
+            },
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        matches!(self.transport, VideoTransport::Playing { .. })
+    }
+
+    fn bump_seek_seq(&mut self) -> u64 {
+        self.next_seek_seq = self.next_seek_seq.saturating_add(1);
+        self.next_seek_seq
+    }
+
+    fn clamp_pos(&self, pos: f64) -> f64 {
+        let finite = if pos.is_finite() { pos } else { 0.0 };
+        if self.metadata.duration_secs > 0.0 {
+            finite.clamp(0.0, self.metadata.duration_secs)
+        } else {
+            finite.max(0.0)
+        }
+    }
+
     fn snapshot(&self) -> VideoPlaybackState {
+        let (playing, position_secs) = match &self.transport {
+            VideoTransport::Paused { position_secs, .. } => (false, *position_secs),
+            VideoTransport::Playing { position_secs, .. } => (true, *position_secs),
+            VideoTransport::Ended => (false, self.metadata.duration_secs),
+        };
         VideoPlaybackState {
-            playing: self.playing,
-            position_secs: self.position_secs,
+            playing,
+            position_secs,
             muted: self.muted,
             looping: self.looping,
         }
     }
 
     fn stop_playback(&mut self) {
-        if let Some(mut active) = self.playback.take() {
-            if let Ok(s) = active.slot.lock() {
-                self.position_secs = s.position_secs;
+        let prev = std::mem::replace(&mut self.transport, VideoTransport::Ended);
+        self.transport = match prev {
+            VideoTransport::Playing {
+                mut active,
+                position_secs,
+                ..
+            } => {
+                let pos = active
+                    .slot
+                    .lock()
+                    .map(|s| s.position_secs)
+                    .unwrap_or(position_secs);
+                active.stop();
+                let seek_seq = self.bump_seek_seq();
+                VideoTransport::Paused {
+                    position_secs: pos,
+                    seek_seq,
+                }
             }
-            active.stop();
-        }
-        self.playing = false;
-        self.audio_active = false;
+            other => other,
+        };
     }
 }
 
@@ -2736,13 +3516,21 @@ impl Drop for VideoTabState {
     }
 }
 
+/// Explicit mutually-exclusive media state for an open viewer tab.
+enum TabMedia {
+    Loading,
+    Text,
+    StaticImage,
+    AnimatedImage(AnimatedImageState),
+    Video(VideoTabState),
+    Audio(AudioTabState),
+    Pdf(PdfTabState),
+}
+
 struct TabEntry {
     epoch: u64,
     generation: u64,
-    animation: Option<AnimatedImageState>,
-    video: Option<VideoTabState>,
-    audio: Option<AudioTabState>,
-    pdf: Option<PdfTabState>,
+    media: TabMedia,
 }
 
 impl TabEntry {
@@ -2750,10 +3538,7 @@ impl TabEntry {
         Self {
             epoch,
             generation: 0,
-            animation: None,
-            video: None,
-            audio: None,
-            pdf: None,
+            media: TabMedia::Loading,
         }
     }
 
@@ -2763,14 +3548,51 @@ impl TabEntry {
     }
 
     fn stop_media(&mut self) {
-        self.animation = None;
-        if let Some(mut v) = self.video.take() {
-            v.stop_playback();
+        let prev = std::mem::replace(&mut self.media, TabMedia::Loading);
+        match prev {
+            TabMedia::Video(mut v) => v.stop_playback(),
+            TabMedia::Audio(mut a) => a.stop_playback(),
+            TabMedia::Loading
+            | TabMedia::Text
+            | TabMedia::StaticImage
+            | TabMedia::AnimatedImage(_)
+            | TabMedia::Pdf(_) => {}
         }
-        if let Some(mut a) = self.audio.take() {
-            a.stop_playback();
+    }
+
+    fn video(&self) -> Option<&VideoTabState> {
+        match &self.media {
+            TabMedia::Video(v) => Some(v),
+            _ => None,
         }
-        self.pdf = None;
+    }
+
+    fn video_mut(&mut self) -> Option<&mut VideoTabState> {
+        match &mut self.media {
+            TabMedia::Video(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn audio(&self) -> Option<&AudioTabState> {
+        match &self.media {
+            TabMedia::Audio(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn audio_mut(&mut self) -> Option<&mut AudioTabState> {
+        match &mut self.media {
+            TabMedia::Audio(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn pdf_mut(&mut self) -> Option<&mut PdfTabState> {
+        match &mut self.media {
+            TabMedia::Pdf(p) => Some(p),
+            _ => None,
+        }
     }
 }
 
@@ -2898,7 +3720,8 @@ impl MediaViewerBackend {
                     content,
                     is_reload,
                 } => {
-                    if self.tab_matches_epoch(tab_id, epoch) {
+                    if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
+                        entry.media = TabMedia::Text;
                         out.push(MediaEvent::TextLoaded {
                             tab_id,
                             content,
@@ -2909,30 +3732,33 @@ impl MediaViewerBackend {
                 WorkerResult::Image {
                     tab_id,
                     epoch,
-                    mut decoded,
+                    decoded,
                 } => {
                     if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
-                        let generation = entry.next_generation();
                         let initial_frame = if decoded.frames.len() > 1 {
                             let first = decoded.frames[0].frame.clone();
                             let first_delay = decoded.frames[0].delay;
-                            entry.animation = Some(AnimatedImageState {
+                            entry.media = TabMedia::AnimatedImage(AnimatedImageState {
                                 frames: decoded.frames,
                                 current_index: 0,
                                 next_frame_at: now + first_delay,
                             });
-                            first
+                            Some(first)
                         } else {
-                            decoded.frames.remove(0).frame
+                            entry.media = TabMedia::StaticImage;
+                            decoded.frames.into_iter().next().map(|f| f.frame)
                         };
 
-                        out.push(MediaEvent::ImageLoaded {
-                            tab_id,
-                            texture_key: texture_key_for_tab(tab_id),
-                            generation,
-                            metadata: decoded.metadata,
-                            frame: initial_frame,
-                        });
+                        if let Some(frame) = initial_frame {
+                            let generation = entry.next_generation();
+                            out.push(MediaEvent::ImageLoaded {
+                                tab_id,
+                                texture_key: texture_key_for_tab(tab_id),
+                                generation,
+                                metadata: decoded.metadata,
+                                frame,
+                            });
+                        }
                     }
                 }
                 WorkerResult::Video {
@@ -2947,18 +3773,9 @@ impl MediaViewerBackend {
                         } else {
                             entry.generation
                         };
-                        let video_state = VideoTabState {
-                            metadata: metadata.clone(),
-                            playing: false,
-                            position_secs: 0.0,
-                            muted: false,
-                            looping: false,
-                            ended: false,
-                            audio_active: false,
-                            playback: None,
-                        };
+                        let video_state = VideoTabState::new(metadata.clone());
                         let state = video_state.snapshot();
-                        entry.video = Some(video_state);
+                        entry.media = TabMedia::Video(video_state);
 
                         out.push(MediaEvent::VideoLoaded {
                             tab_id,
@@ -2973,25 +3790,37 @@ impl MediaViewerBackend {
                 WorkerResult::VideoSeekFrame {
                     tab_id,
                     epoch,
+                    seek_seq,
                     position_secs,
                     frame,
                 } => {
                     if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
-                        let generation = entry.next_generation();
-                        if let Some(video) = entry.video.as_mut() {
-                            // Ignore stale paused-seek preview if playback already started.
-                            if !video.playing {
-                                video.position_secs = position_secs;
-                                let state = video.snapshot();
-                                out.push(MediaEvent::VideoFrame {
-                                    tab_id,
-                                    texture_key: texture_key_for_tab(tab_id),
-                                    generation,
-                                    position_secs,
-                                    frame,
-                                    state,
-                                });
+                        let accepted = if let TabMedia::Video(video) = &mut entry.media {
+                            // Accept ONLY if still Paused at the exact matching `seek_seq`,
+                            // discarding out-of-order stale seek frames and frames arriving after Play.
+                            match &mut video.transport {
+                                VideoTransport::Paused {
+                                    position_secs: cur_pos,
+                                    seek_seq: expected_seq,
+                                } if *expected_seq == seek_seq => {
+                                    *cur_pos = position_secs;
+                                    Some(video.snapshot())
+                                }
+                                _ => None,
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(state) = accepted {
+                            let generation = entry.next_generation();
+                            out.push(MediaEvent::VideoFrame {
+                                tab_id,
+                                texture_key: texture_key_for_tab(tab_id),
+                                generation,
+                                position_secs,
+                                frame,
+                                state,
+                            });
                         }
                     }
                 }
@@ -3001,17 +3830,9 @@ impl MediaViewerBackend {
                     metadata,
                 } => {
                     if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
-                        let audio_state = AudioTabState {
-                            metadata: metadata.clone(),
-                            playing: false,
-                            position_secs: 0.0,
-                            muted: false,
-                            looping: false,
-                            ended: false,
-                            playback: None,
-                        };
+                        let audio_state = AudioTabState::new(metadata.clone());
                         let state = audio_state.snapshot();
-                        entry.audio = Some(audio_state);
+                        entry.media = TabMedia::Audio(audio_state);
                         out.push(MediaEvent::AudioLoaded {
                             tab_id,
                             metadata,
@@ -3024,7 +3845,6 @@ impl MediaViewerBackend {
                     epoch,
                     metadata,
                     page_frame,
-                    is_page_turn,
                 } => {
                     if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
                         let generation = if page_frame.is_some() {
@@ -3032,22 +3852,48 @@ impl MediaViewerBackend {
                         } else {
                             entry.generation
                         };
-                        entry.pdf = Some(PdfTabState {
+                        entry.media = TabMedia::Pdf(PdfTabState {
                             display_path: metadata.display_path.clone(),
                             local_path: metadata.local_path.clone(),
                             page_count: metadata.page_count,
                             current_page: metadata.current_page,
+                            page_req_seq: 0,
                         });
-                        if is_page_turn {
-                            out.push(MediaEvent::PdfPageLoaded {
-                                tab_id,
-                                texture_key: texture_key_for_tab(tab_id),
-                                generation,
-                                metadata,
-                                page_frame,
-                            });
+                        out.push(MediaEvent::PdfLoaded {
+                            tab_id,
+                            texture_key: texture_key_for_tab(tab_id),
+                            generation,
+                            metadata,
+                            page_frame,
+                        });
+                    }
+                }
+                WorkerResult::PdfPageRendered {
+                    tab_id,
+                    epoch,
+                    page_req_seq,
+                    metadata,
+                    page_frame,
+                } => {
+                    if let Some(entry) = self.tab_mut_if_epoch(tab_id, epoch) {
+                        let matched = if let TabMedia::Pdf(pdf) = &mut entry.media
+                            && pdf.page_req_seq == page_req_seq
+                        {
+                            pdf.display_path = metadata.display_path.clone();
+                            pdf.local_path = metadata.local_path.clone();
+                            pdf.page_count = metadata.page_count;
+                            pdf.current_page = metadata.current_page;
+                            true
                         } else {
-                            out.push(MediaEvent::PdfLoaded {
+                            false
+                        };
+                        if matched {
+                            let generation = if page_frame.is_some() {
+                                entry.next_generation()
+                            } else {
+                                entry.generation
+                            };
+                            out.push(MediaEvent::PdfPageLoaded {
                                 tab_id,
                                 texture_key: texture_key_for_tab(tab_id),
                                 generation,
@@ -3060,33 +3906,98 @@ impl MediaViewerBackend {
                 WorkerResult::Error {
                     tab_id,
                     epoch,
+                    page_req_seq,
                     error,
                     is_reload,
                 } => {
-                    if self.tab_matches_epoch(tab_id, epoch) {
-                        out.push(MediaEvent::LoadError {
-                            tab_id,
-                            error,
-                            is_reload,
+                    if let Some(entry) = self.tabs.get(&tab_id)
+                        && entry.epoch == epoch
+                    {
+                        let stale_page_turn = page_req_seq.is_some_and(|req_seq| {
+                            !matches!(&entry.media, TabMedia::Pdf(pdf) if pdf.page_req_seq == req_seq)
                         });
+                        if !stale_page_turn {
+                            out.push(MediaEvent::LoadError {
+                                tab_id,
+                                error,
+                                is_reload,
+                            });
+                        }
                     }
                 }
             }
         }
 
-        // 2. Advance animated GIF/WebP frames whose presentation deadline has elapsed.
+        // 2. Advance animated GIF/WebP frames, drain latest video frames & EOF/state changes,
+        // and advance active audio playheads.
         for (&tab_id, entry) in &mut self.tabs {
-            let mut next_frame: Option<RgbaFrame> = None;
-            if let Some(anim) = entry.animation.as_mut()
-                && now >= anim.next_frame_at
-                && anim.frames.len() > 1
-            {
-                anim.current_index = (anim.current_index + 1) % anim.frames.len();
-                let current = &anim.frames[anim.current_index];
-                anim.next_frame_at = now + current.delay;
-                next_frame = Some(current.frame.clone());
+            let mut emit_anim_frame: Option<RgbaFrame> = None;
+            let mut emit_video_frame: Option<(RgbaFrame, f64, VideoPlaybackState)> = None;
+            let mut emit_video_state: Option<VideoPlaybackState> = None;
+            let mut emit_audio_state: Option<AudioPlaybackState> = None;
+
+            match &mut entry.media {
+                TabMedia::AnimatedImage(anim) => {
+                    if now >= anim.next_frame_at && anim.frames.len() > 1 {
+                        anim.current_index = (anim.current_index + 1) % anim.frames.len();
+                        let current = &anim.frames[anim.current_index];
+                        anim.next_frame_at = now + current.delay;
+                        emit_anim_frame = Some(current.frame.clone());
+                    }
+                }
+                TabMedia::Video(video) => {
+                    let mut final_frame_opt: Option<(RgbaFrame, f64)> = None;
+                    let mut ended_now = false;
+                    let mut state_dirty_now = false;
+
+                    if let VideoTransport::Playing {
+                        active,
+                        position_secs,
+                        audio_active,
+                    } = &mut video.transport
+                        && let Ok(mut slot) = active.slot.lock()
+                    {
+                        *position_secs = slot.position_secs;
+                        *audio_active = slot.audio_active;
+                        final_frame_opt = slot.latest_frame.take();
+                        if let Some((_, pos)) = &final_frame_opt {
+                            *position_secs = *pos;
+                        }
+                        if slot.ended {
+                            ended_now = true;
+                            slot.state_dirty = false;
+                        } else if slot.state_dirty {
+                            state_dirty_now = true;
+                            slot.state_dirty = false;
+                        }
+                    }
+
+                    // Check `slot.ended` BEFORE snapshotting `playing` state so a final frame
+                    // arriving in the same poll tick as EOF carries `playing: false`!
+                    if ended_now {
+                        let prev = std::mem::replace(&mut video.transport, VideoTransport::Ended);
+                        if let VideoTransport::Playing { mut active, .. } = prev {
+                            active.stop();
+                        }
+                    }
+
+                    let snap = video.snapshot();
+                    if let Some((frame, pos)) = final_frame_opt {
+                        emit_video_frame = Some((frame, pos, snap));
+                    }
+                    if ended_now || (state_dirty_now && emit_video_frame.is_none()) {
+                        emit_video_state = Some(snap);
+                    }
+                }
+                TabMedia::Audio(audio) => {
+                    if audio.tick() {
+                        emit_audio_state = Some(audio.snapshot());
+                    }
+                }
+                TabMedia::Loading | TabMedia::Text | TabMedia::StaticImage | TabMedia::Pdf(_) => {}
             }
-            if let Some(frame) = next_frame {
+
+            if let Some(frame) = emit_anim_frame {
                 let generation = entry.next_generation();
                 out.push(MediaEvent::AnimationFrame {
                     texture_key: texture_key_for_tab(tab_id),
@@ -3094,47 +4005,7 @@ impl MediaViewerBackend {
                     frame,
                 });
             }
-        }
-
-        // 3. Drain latest video frames & EOF/state changes from active playback slots,
-        // and advance active audio playheads.
-        for (&tab_id, entry) in &mut self.tabs {
-            let mut emit_frame: Option<(RgbaFrame, f64, VideoPlaybackState)> = None;
-            let mut emit_state_change: Option<VideoPlaybackState> = None;
-
-            if let Some(video) = entry.video.as_mut() {
-                let mut should_stop_finished = false;
-                if let Some(active) = video.playback.as_ref()
-                    && let Ok(mut slot) = active.slot.lock()
-                {
-                    video.position_secs = slot.position_secs;
-                    video.audio_active = slot.audio_active;
-
-                    if let Some((frame, pos)) = slot.latest_frame.take() {
-                        video.position_secs = pos;
-                        emit_frame = Some((frame, pos, video.snapshot()));
-                    }
-
-                    if slot.ended {
-                        video.playing = false;
-                        video.ended = true;
-                        video.audio_active = false;
-                        should_stop_finished = true;
-                        slot.state_dirty = false;
-                        emit_state_change = Some(video.snapshot());
-                    } else if slot.state_dirty {
-                        slot.state_dirty = false;
-                        if emit_frame.is_none() {
-                            emit_state_change = Some(video.snapshot());
-                        }
-                    }
-                }
-                if should_stop_finished {
-                    video.stop_playback();
-                }
-            }
-
-            if let Some((frame, position_secs, state)) = emit_frame {
+            if let Some((frame, position_secs, state)) = emit_video_frame {
                 let generation = entry.next_generation();
                 out.push(MediaEvent::VideoFrame {
                     tab_id,
@@ -3145,17 +4016,11 @@ impl MediaViewerBackend {
                     state,
                 });
             }
-            if let Some(state) = emit_state_change {
+            if let Some(state) = emit_video_state {
                 out.push(MediaEvent::VideoStateChanged { tab_id, state });
             }
-
-            if let Some(audio) = entry.audio.as_mut()
-                && audio.tick()
-            {
-                out.push(MediaEvent::AudioStateChanged {
-                    tab_id,
-                    state: audio.snapshot(),
-                });
+            if let Some(state) = emit_audio_state {
+                out.push(MediaEvent::AudioStateChanged { tab_id, state });
             }
         }
 
@@ -3167,30 +4032,45 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(video) = entry.video.as_mut() else {
+        let Some(video) = entry.video_mut() else {
             return false;
         };
-        if video.playing {
-            return true;
-        }
-        if video.ended {
-            video.position_secs = 0.0;
-            video.ended = false;
-        }
-        let start_secs = video.position_secs;
-        let playback = ActiveVideoPlayback::start(
+        let start_secs = match &video.transport {
+            VideoTransport::Playing { .. } => return true,
+            VideoTransport::Paused { position_secs, .. } => *position_secs,
+            VideoTransport::Ended => 0.0,
+        };
+        match ActiveVideoPlayback::start(
             video.metadata.clone(),
             start_secs,
             video.muted,
             video.looping,
             self.waker.clone(),
-        );
-        video.playing = true;
-        video.playback = Some(playback);
-        let state = video.snapshot();
-        self.pending_events
-            .push(MediaEvent::VideoStateChanged { tab_id, state });
-        true
+        ) {
+            Ok(active) => {
+                video.transport = VideoTransport::Playing {
+                    active,
+                    position_secs: start_secs,
+                    audio_active: false,
+                };
+                let state = video.snapshot();
+                self.pending_events
+                    .push(MediaEvent::VideoStateChanged { tab_id, state });
+                true
+            }
+            Err(err) => {
+                warn!("failed to spawn video playback thread: {err}");
+                let seek_seq = video.bump_seek_seq();
+                video.transport = VideoTransport::Paused {
+                    position_secs: start_secs,
+                    seek_seq,
+                };
+                let state = video.snapshot();
+                self.pending_events
+                    .push(MediaEvent::VideoStateChanged { tab_id, state });
+                false
+            }
+        }
     }
 
     /// Pauses video playback for `tab_id`, immediately killing and reaping decoder/audio children.
@@ -3198,10 +4078,10 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(video) = entry.video.as_mut() else {
+        let Some(video) = entry.video_mut() else {
             return false;
         };
-        if !video.playing && video.playback.is_none() {
+        if !video.is_playing() {
             return true;
         }
         video.stop_playback();
@@ -3216,8 +4096,8 @@ impl MediaViewerBackend {
         let is_playing = self
             .tabs
             .get(&tab_id)
-            .and_then(|e| e.video.as_ref())
-            .is_some_and(|v| v.playing);
+            .and_then(TabEntry::video)
+            .is_some_and(VideoTabState::is_playing);
         if is_playing {
             self.video_pause(tab_id)
         } else {
@@ -3231,42 +4111,55 @@ impl MediaViewerBackend {
             return false;
         };
         let epoch = entry.epoch;
-        let Some(video) = entry.video.as_mut() else {
+        let Some(video) = entry.video_mut() else {
             return false;
         };
 
-        let clamped = if video.metadata.duration_secs > 0.0 {
-            position_secs.clamp(0.0, video.metadata.duration_secs)
-        } else {
-            position_secs.max(0.0)
-        };
-
-        let was_playing = video.playing;
+        let clamped = video.clamp_pos(position_secs);
+        let was_playing = video.is_playing();
         video.stop_playback();
-        video.position_secs = clamped;
-        video.ended = false;
 
         if was_playing {
-            let playback = ActiveVideoPlayback::start(
+            match ActiveVideoPlayback::start(
                 video.metadata.clone(),
                 clamped,
                 video.muted,
                 video.looping,
                 self.waker.clone(),
-            );
-            video.playing = true;
-            video.playback = Some(playback);
+            ) {
+                Ok(active) => {
+                    video.transport = VideoTransport::Playing {
+                        active,
+                        position_secs: clamped,
+                        audio_active: false,
+                    };
+                }
+                Err(err) => {
+                    warn!("failed to spawn video playback thread on seek: {err}");
+                    let seek_seq = video.bump_seek_seq();
+                    video.transport = VideoTransport::Paused {
+                        position_secs: clamped,
+                        seek_seq,
+                    };
+                }
+            }
         } else {
+            let seek_seq = video.bump_seek_seq();
+            video.transport = VideoTransport::Paused {
+                position_secs: clamped,
+                seek_seq,
+            };
             let path = video.metadata.local_path.clone();
             let rw = video.metadata.render_width;
             let rh = video.metadata.render_height;
             let duration = video.metadata.duration_secs;
             let tx = self.tx.clone();
             let pending = Arc::clone(&self.pending_loads);
+            let pending_worker = Arc::clone(&self.pending_loads);
             let waker = self.waker.clone();
-            pending.fetch_add(1, Ordering::SeqCst);
 
-            let _ = thread::Builder::new()
+            pending.fetch_add(1, Ordering::SeqCst);
+            let spawn_res = thread::Builder::new()
                 .name("omarex-video-seek".to_owned())
                 .spawn(move || {
                     let frame_res =
@@ -3274,11 +4167,12 @@ impl MediaViewerBackend {
                             let fallback = (duration - 0.1).max(0.0);
                             extract_video_frame_rgba(&path, fallback, rw, rh)
                         });
-                    pending.fetch_sub(1, Ordering::SeqCst);
+                    pending_worker.fetch_sub(1, Ordering::SeqCst);
                     if let Ok(frame) = frame_res {
                         let _ = tx.send(WorkerResult::VideoSeekFrame {
                             tab_id,
                             epoch,
+                            seek_seq,
                             position_secs: clamped,
                             frame,
                         });
@@ -3287,6 +4181,10 @@ impl MediaViewerBackend {
                         }
                     }
                 });
+            if let Err(err) = spawn_res {
+                pending.fetch_sub(1, Ordering::SeqCst);
+                warn!("failed to spawn video seek thread: {err}");
+            }
         }
 
         let state = video.snapshot();
@@ -3300,14 +4198,19 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(video) = entry.video.as_mut() else {
+        let Some(video) = entry.video_mut() else {
             return false;
         };
         video.muted = muted;
-        if let Some(active) = video.playback.as_ref() {
+        if let VideoTransport::Playing {
+            active,
+            audio_active,
+            ..
+        } = &mut video.transport
+        {
             active.set_muted(&video.metadata.local_path, video.metadata.has_audio, muted);
             if muted {
-                video.audio_active = false;
+                *audio_active = false;
             }
         }
         let state = video.snapshot();
@@ -3321,11 +4224,11 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(video) = entry.video.as_mut() else {
+        let Some(video) = entry.video_mut() else {
             return false;
         };
         video.looping = looping;
-        if let Some(active) = video.playback.as_ref() {
+        if let VideoTransport::Playing { active, .. } = &video.transport {
             active.set_looping(looping);
         }
         let state = video.snapshot();
@@ -3338,7 +4241,7 @@ impl MediaViewerBackend {
     pub fn video_state(&self, tab_id: ViewerTabId) -> Option<VideoPlaybackState> {
         self.tabs
             .get(&tab_id)
-            .and_then(|e| e.video.as_ref())
+            .and_then(TabEntry::video)
             .map(VideoTabState::snapshot)
     }
 
@@ -3347,22 +4250,19 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(audio) = entry.audio.as_mut() else {
+        let Some(audio) = entry.audio_mut() else {
             return false;
         };
-        if audio.playing {
-            return true;
-        }
-        if audio.ended {
-            audio.position_secs = 0.0;
-            audio.ended = false;
-        }
-        audio.playback = Some(ActiveAudioPlayback::start(
+        let start_secs = match &audio.transport {
+            AudioTransport::Playing(_) => return true,
+            AudioTransport::Paused { position_secs } => audio.clamp_pos(*position_secs),
+            AudioTransport::Ended => 0.0,
+        };
+        audio.transport = AudioTransport::Playing(ActiveAudioPlayback::start(
             &audio.metadata.local_path,
-            audio.position_secs,
+            start_secs,
             audio.muted,
         ));
-        audio.playing = true;
         let state = audio.snapshot();
         self.pending_events
             .push(MediaEvent::AudioStateChanged { tab_id, state });
@@ -3374,10 +4274,10 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(audio) = entry.audio.as_mut() else {
+        let Some(audio) = entry.audio_mut() else {
             return false;
         };
-        if !audio.playing && audio.playback.is_none() {
+        if !audio.is_playing() {
             return true;
         }
         audio.stop_playback();
@@ -3392,8 +4292,8 @@ impl MediaViewerBackend {
         let is_playing = self
             .tabs
             .get(&tab_id)
-            .and_then(|e| e.audio.as_ref())
-            .is_some_and(|a| a.playing);
+            .and_then(TabEntry::audio)
+            .is_some_and(AudioTabState::is_playing);
         if is_playing {
             self.audio_pause(tab_id)
         } else {
@@ -3406,25 +4306,22 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(audio) = entry.audio.as_mut() else {
+        let Some(audio) = entry.audio_mut() else {
             return false;
         };
-        let clamped = if audio.metadata.duration_secs > 0.0 {
-            position_secs.clamp(0.0, audio.metadata.duration_secs)
-        } else {
-            position_secs.max(0.0)
-        };
-        let was_playing = audio.playing;
+        let clamped = audio.clamp_pos(position_secs);
+        let was_playing = audio.is_playing();
         audio.stop_playback();
-        audio.position_secs = clamped;
-        audio.ended = false;
         if was_playing {
-            audio.playback = Some(ActiveAudioPlayback::start(
+            audio.transport = AudioTransport::Playing(ActiveAudioPlayback::start(
                 &audio.metadata.local_path,
                 clamped,
                 audio.muted,
             ));
-            audio.playing = true;
+        } else {
+            audio.transport = AudioTransport::Paused {
+                position_secs: clamped,
+            };
         }
         let state = audio.snapshot();
         self.pending_events
@@ -3437,23 +4334,21 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(audio) = entry.audio.as_mut() else {
+        let Some(audio) = entry.audio_mut() else {
             return false;
         };
         audio.muted = muted;
-        if audio.playing {
-            let pos = audio
-                .playback
-                .as_ref()
-                .map_or(audio.position_secs, ActiveAudioPlayback::current_position);
+        if audio.is_playing() {
             audio.stop_playback();
-            audio.position_secs = pos;
-            audio.playback = Some(ActiveAudioPlayback::start(
+            let pos = match &audio.transport {
+                AudioTransport::Paused { position_secs } => audio.clamp_pos(*position_secs),
+                AudioTransport::Ended | AudioTransport::Playing(_) => 0.0,
+            };
+            audio.transport = AudioTransport::Playing(ActiveAudioPlayback::start(
                 &audio.metadata.local_path,
                 pos,
                 muted,
             ));
-            audio.playing = true;
         }
         let state = audio.snapshot();
         self.pending_events
@@ -3466,7 +4361,7 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(audio) = entry.audio.as_mut() else {
+        let Some(audio) = entry.audio_mut() else {
             return false;
         };
         audio.looping = looping;
@@ -3480,7 +4375,7 @@ impl MediaViewerBackend {
     pub fn audio_state(&self, tab_id: ViewerTabId) -> Option<AudioPlaybackState> {
         self.tabs
             .get(&tab_id)
-            .and_then(|e| e.audio.as_ref())
+            .and_then(TabEntry::audio)
             .map(AudioTabState::snapshot)
     }
 
@@ -3489,46 +4384,59 @@ impl MediaViewerBackend {
         let Some(entry) = self.tabs.get_mut(&tab_id) else {
             return false;
         };
-        let Some(pdf) = entry.pdf.as_mut() else {
+        let epoch = entry.epoch;
+        let Some(pdf) = entry.pdf_mut() else {
             return false;
         };
         let target = page.clamp(1, pdf.page_count.max(1));
         if target == pdf.current_page {
             return false;
         }
+        let prev_page = pdf.current_page;
+        let prev_req_seq = pdf.page_req_seq;
         pdf.current_page = target;
+        pdf.page_req_seq = pdf.page_req_seq.saturating_add(1);
+        let req_seq = pdf.page_req_seq;
         let path = pdf.local_path.clone();
         let display_path = pdf.display_path.clone();
-        let epoch = entry.epoch;
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_loads);
+        let pending_worker = Arc::clone(&self.pending_loads);
         let waker = self.waker.clone();
-        pending.fetch_add(1, Ordering::SeqCst);
 
-        let _ = thread::Builder::new()
+        pending.fetch_add(1, Ordering::SeqCst);
+        let spawn_res = thread::Builder::new()
             .name("omarex-pdf-page".to_owned())
             .spawn(move || {
                 let res = match load_pdf_document_page(&path, Some(&display_path), target) {
-                    Ok((metadata, page_frame)) => WorkerResult::Pdf {
+                    Ok((metadata, page_frame)) => WorkerResult::PdfPageRendered {
                         tab_id,
                         epoch,
+                        page_req_seq: req_seq,
                         metadata,
                         page_frame,
-                        is_page_turn: true,
                     },
                     Err(error) => WorkerResult::Error {
                         tab_id,
                         epoch,
+                        page_req_seq: Some(req_seq),
                         error,
                         is_reload: false,
                     },
                 };
-                pending.fetch_sub(1, Ordering::SeqCst);
+                pending_worker.fetch_sub(1, Ordering::SeqCst);
                 let _ = tx.send(res);
                 if let Some(wake) = waker {
                     wake();
                 }
             });
+        if let Err(err) = spawn_res {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            warn!("failed to spawn PDF page render thread: {err}");
+            pdf.current_page = prev_page;
+            pdf.page_req_seq = prev_req_seq;
+            return false;
+        }
         true
     }
 
@@ -3570,37 +4478,41 @@ impl MediaViewerBackend {
         }
 
         for entry in self.tabs.values() {
-            if let Some(anim) = entry.animation.as_ref()
-                && anim.frames.len() > 1
-            {
-                earliest = Some(match earliest {
-                    Some(prev) => prev.min(anim.next_frame_at),
-                    None => anim.next_frame_at,
-                });
-            }
-            if let Some(audio) = entry.audio.as_ref()
-                && audio.playing
-            {
-                let due = Instant::now() + AUDIO_PLAYBACK_WAKEUP_INTERVAL;
-                earliest = Some(match earliest {
-                    Some(prev) => prev.min(due),
-                    None => due,
-                });
-            }
-            if let Some(video) = entry.video.as_ref()
-                && video.playing
-                && let Some(active) = video.playback.as_ref()
-                && let Ok(slot) = active.slot.lock()
-            {
-                if slot.latest_frame.is_some() || slot.ended || slot.state_dirty {
-                    return Some(Instant::now());
+            match &entry.media {
+                TabMedia::AnimatedImage(anim) if anim.frames.len() > 1 => {
+                    earliest = Some(match earliest {
+                        Some(prev) => prev.min(anim.next_frame_at),
+                        None => anim.next_frame_at,
+                    });
                 }
-                if let Some(due) = slot.next_frame_due {
+                TabMedia::Audio(audio) if audio.is_playing() => {
+                    let due = Instant::now() + AUDIO_PLAYBACK_WAKEUP_INTERVAL;
                     earliest = Some(match earliest {
                         Some(prev) => prev.min(due),
                         None => due,
                     });
                 }
+                TabMedia::Video(video) => {
+                    if let VideoTransport::Playing { active, .. } = &video.transport
+                        && let Ok(slot) = active.slot.lock()
+                    {
+                        if slot.latest_frame.is_some() || slot.ended || slot.state_dirty {
+                            return Some(Instant::now());
+                        }
+                        if let Some(due) = slot.next_frame_due {
+                            earliest = Some(match earliest {
+                                Some(prev) => prev.min(due),
+                                None => due,
+                            });
+                        }
+                    }
+                }
+                TabMedia::Loading
+                | TabMedia::Text
+                | TabMedia::StaticImage
+                | TabMedia::AnimatedImage(_)
+                | TabMedia::Audio(_)
+                | TabMedia::Pdf(_) => {}
             }
         }
 
@@ -3610,10 +4522,11 @@ impl MediaViewerBackend {
     /// Returns `true` if any tab has active video/audio playback or an animated image running.
     #[cfg(test)]
     pub fn has_active_playback(&self) -> bool {
-        self.tabs.values().any(|entry| {
-            entry.animation.as_ref().is_some_and(|a| a.frames.len() > 1)
-                || entry.video.as_ref().is_some_and(|v| v.playing)
-                || entry.audio.as_ref().is_some_and(|a| a.playing)
+        self.tabs.values().any(|entry| match &entry.media {
+            TabMedia::AnimatedImage(anim) => anim.frames.len() > 1,
+            TabMedia::Video(video) => video.is_playing(),
+            TabMedia::Audio(audio) => audio.is_playing(),
+            TabMedia::Loading | TabMedia::Text | TabMedia::StaticImage | TabMedia::Pdf(_) => false,
         })
     }
 
@@ -3641,10 +4554,6 @@ impl MediaViewerBackend {
         epoch
     }
 
-    fn tab_matches_epoch(&self, tab_id: ViewerTabId, epoch: u64) -> bool {
-        self.tabs.get(&tab_id).is_some_and(|e| e.epoch == epoch)
-    }
-
     fn tab_mut_if_epoch(&mut self, tab_id: ViewerTabId, epoch: u64) -> Option<&mut TabEntry> {
         let entry = self.tabs.get_mut(&tab_id)?;
         (entry.epoch == epoch).then_some(entry)
@@ -3662,10 +4571,11 @@ impl MediaViewerBackend {
         let epoch = self.reset_tab_epoch(tab_id);
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_loads);
+        let pending_worker = Arc::clone(&self.pending_loads);
         let waker = self.waker.clone();
-        pending.fetch_add(1, Ordering::SeqCst);
 
-        let _ = thread::Builder::new()
+        pending.fetch_add(1, Ordering::SeqCst);
+        let spawn_res = thread::Builder::new()
             .name("omarex-media-load".to_owned())
             .spawn(move || {
                 let res = execute_load(
@@ -3677,12 +4587,21 @@ impl MediaViewerBackend {
                     initial_page,
                     is_reload,
                 );
-                pending.fetch_sub(1, Ordering::SeqCst);
+                pending_worker.fetch_sub(1, Ordering::SeqCst);
                 let _ = tx.send(res);
                 if let Some(wake) = waker {
                     wake();
                 }
             });
+        if let Err(err) = spawn_res {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            warn!("failed to spawn media loader thread: {err}");
+            self.pending_events.push(MediaEvent::LoadError {
+                tab_id,
+                error: format!("failed to spawn media loader thread: {err}"),
+                is_reload,
+            });
+        }
     }
 }
 
@@ -3721,6 +4640,7 @@ fn execute_load(
             Err(error) => WorkerResult::Error {
                 tab_id,
                 epoch,
+                page_req_seq: None,
                 error,
                 is_reload,
             },
@@ -3734,6 +4654,7 @@ fn execute_load(
             Err(error) => WorkerResult::Error {
                 tab_id,
                 epoch,
+                page_req_seq: None,
                 error,
                 is_reload,
             },
@@ -3757,6 +4678,7 @@ fn execute_load(
             Err(error) => WorkerResult::Error {
                 tab_id,
                 epoch,
+                page_req_seq: None,
                 error,
                 is_reload,
             },
@@ -3771,6 +4693,7 @@ fn execute_load(
                 Err(error) => WorkerResult::Error {
                     tab_id,
                     epoch,
+                    page_req_seq: None,
                     error,
                     is_reload,
                 },
@@ -3783,11 +4706,11 @@ fn execute_load(
                     epoch,
                     metadata,
                     page_frame,
-                    is_page_turn: false,
                 },
                 Err(error) => WorkerResult::Error {
                     tab_id,
                     epoch,
+                    page_req_seq: None,
                     error,
                     is_reload,
                 },
@@ -4759,5 +5682,373 @@ mod tests {
             other => panic!("expected TextLoaded after recreate, got {other:?}"),
         }
         backend.close_tab(42);
+    }
+
+    #[test]
+    fn playback_fsm_prevents_audio_when_muted_or_stopped_orphan_ffmpeg_and_seek_rewind() {
+        use playback_fsm::{PlaybackConcurrencyModel, WorkerPhase};
+
+        // Scenario A: Mute during audio spawn + unmute after worker EOF exit.
+        let mut model_a = PlaybackConcurrencyModel::new_with_trace();
+        assert!(model_a.worker_begin_audio_spawn());
+        assert!(model_a.ui_mute());
+        assert!(model_a.worker_store_audio());
+        assert!(!model_a.audio_running());
+        assert_eq!(model_a.worker_phase(), WorkerPhase::SpawningFfmpeg);
+        assert!(model_a.worker_store_ffmpeg());
+        assert!(model_a.ffmpeg_running());
+        assert!(model_a.worker_exit());
+        assert_eq!(model_a.worker_phase(), WorkerPhase::Exited);
+        assert!(model_a.ui_unmute());
+        assert!(
+            !model_a.audio_running(),
+            "unmute after worker EOF exit must never start audio"
+        );
+        assert!(!model_a.has_safety_violation());
+        assert!(!model_a.to_jsonl().is_empty());
+
+        // Scenario B: Stop during ffmpeg spawn discards ffmpeg and exits cleanly.
+        let mut model_b = PlaybackConcurrencyModel::new_with_trace();
+        assert!(model_b.worker_begin_audio_spawn());
+        assert!(model_b.worker_store_audio());
+        assert!(model_b.audio_running());
+        assert!(model_b.ui_stop());
+        assert!(!model_b.audio_running());
+        assert!(model_b.worker_store_ffmpeg());
+        assert!(!model_b.ffmpeg_running());
+        assert!(!model_b.audio_running());
+        assert_eq!(model_b.worker_phase(), WorkerPhase::Exited);
+        assert!(!model_b.has_safety_violation());
+
+        // Scenario C: Out-of-order paused seeks never rewind displayed position.
+        let mut model_c = PlaybackConcurrencyModel::new_with_trace();
+        assert_eq!(model_c.ui_paused_seek(), 1);
+        assert_eq!(model_c.ui_paused_seek(), 2);
+        assert!(model_c.seek_worker_complete(2));
+        assert_eq!(model_c.applied_pos(), 2);
+        assert!(model_c.seek_worker_complete(1));
+        assert_eq!(model_c.applied_pos(), 2);
+        assert!(!model_c.has_safety_violation());
+    }
+
+    #[test]
+    fn backend_discards_out_of_order_paused_video_seek_frames() {
+        let mut backend = MediaViewerBackend::new();
+        let tab_id = 77;
+        let epoch = backend.reset_tab_epoch(tab_id);
+        let meta = VideoMetadata {
+            display_path: "/tmp/demo.mp4".to_owned(),
+            local_path: PathBuf::from("/tmp/demo.mp4"),
+            duration_secs: 10.0,
+            width: 16,
+            height: 16,
+            render_width: 16,
+            render_height: 16,
+            fps: 30.0,
+            video_codec: "H.264".to_owned(),
+            has_audio: false,
+            file_size_bytes: 1024,
+        };
+        let mut vstate = VideoTabState::new(meta);
+        let _seq1 = vstate.bump_seek_seq();
+        let seq2 = vstate.bump_seek_seq();
+        vstate.transport = VideoTransport::Paused {
+            position_secs: 5.0,
+            seek_seq: seq2,
+        };
+        if let Some(entry) = backend.tabs.get_mut(&tab_id) {
+            entry.media = TabMedia::Video(vstate);
+        }
+
+        let dummy_frame = RgbaFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        };
+        // Send stale seek #1 and current seek #2, plus another stale #1 after #2.
+        backend
+            .tx
+            .send(WorkerResult::VideoSeekFrame {
+                tab_id,
+                epoch,
+                seek_seq: 1,
+                position_secs: 1.0,
+                frame: dummy_frame.clone(),
+            })
+            .expect("send stale seek");
+        backend
+            .tx
+            .send(WorkerResult::VideoSeekFrame {
+                tab_id,
+                epoch,
+                seek_seq: seq2,
+                position_secs: 5.0,
+                frame: dummy_frame.clone(),
+            })
+            .expect("send current seek");
+        backend
+            .tx
+            .send(WorkerResult::VideoSeekFrame {
+                tab_id,
+                epoch,
+                seek_seq: 1,
+                position_secs: 1.0,
+                frame: dummy_frame,
+            })
+            .expect("send late stale seek");
+
+        let events = backend.poll_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            MediaEvent::VideoFrame {
+                position_secs,
+                state,
+                ..
+            } => {
+                assert!((position_secs - 5.0).abs() < 1e-6);
+                assert!(!state.playing);
+                assert!((state.position_secs - 5.0).abs() < 1e-6);
+            }
+            other => panic!("expected single current VideoFrame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backend_discards_out_of_order_pdf_page_renders_and_stale_page_errors() {
+        let mut backend = MediaViewerBackend::new();
+        let tab_id = 88;
+        let epoch = backend.reset_tab_epoch(tab_id);
+        if let Some(entry) = backend.tabs.get_mut(&tab_id) {
+            entry.media = TabMedia::Pdf(PdfTabState {
+                display_path: "/tmp/doc.pdf".to_owned(),
+                local_path: PathBuf::from("/tmp/doc.pdf"),
+                page_count: 5,
+                current_page: 3,
+                page_req_seq: 2,
+            });
+        }
+
+        let mk_meta = |page: usize| PdfMetadata {
+            display_path: "/tmp/doc.pdf".to_owned(),
+            local_path: PathBuf::from("/tmp/doc.pdf"),
+            page_count: 5,
+            current_page: page,
+            page_width: 100,
+            page_height: 100,
+            file_size_bytes: 512,
+            page_text: None,
+            fallback_notice: None,
+        };
+
+        backend
+            .tx
+            .send(WorkerResult::PdfPageRendered {
+                tab_id,
+                epoch,
+                page_req_seq: 1,
+                metadata: mk_meta(2),
+                page_frame: None,
+            })
+            .expect("send stale pdf page");
+        backend
+            .tx
+            .send(WorkerResult::Error {
+                tab_id,
+                epoch,
+                page_req_seq: Some(1),
+                error: "stale page error".to_owned(),
+                is_reload: false,
+            })
+            .expect("send stale pdf error");
+        backend
+            .tx
+            .send(WorkerResult::PdfPageRendered {
+                tab_id,
+                epoch,
+                page_req_seq: 2,
+                metadata: mk_meta(3),
+                page_frame: None,
+            })
+            .expect("send current pdf page");
+
+        let events = backend.poll_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            MediaEvent::PdfPageLoaded { metadata, .. } => {
+                assert_eq!(metadata.current_page, 3);
+            }
+            other => panic!("expected PdfPageLoaded for page 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_final_frame_and_ended_in_same_poll_snapshot_reports_not_playing() {
+        let mut backend = MediaViewerBackend::new();
+        let tab_id = 91;
+        let _epoch = backend.reset_tab_epoch(tab_id);
+        let meta = VideoMetadata {
+            display_path: "/tmp/eof.mp4".to_owned(),
+            local_path: PathBuf::from("/tmp/eof.mp4"),
+            duration_secs: 2.0,
+            width: 4,
+            height: 4,
+            render_width: 4,
+            render_height: 4,
+            fps: 30.0,
+            video_codec: "H.264".to_owned(),
+            has_audio: false,
+            file_size_bytes: 256,
+        };
+
+        let control = Arc::new((Mutex::new(LivePlaybackControl::new(true)), Condvar::new()));
+        let slot = Arc::new(Mutex::new(VideoFrameSlot {
+            latest_frame: Some((
+                RgbaFrame {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![42; 64],
+                },
+                1.95,
+            )),
+            next_frame_due: None,
+            position_secs: 2.0,
+            ended: true,
+            audio_active: false,
+            state_dirty: true,
+        }));
+        let active = ActiveVideoPlayback {
+            control,
+            slot,
+            looping: Arc::new(AtomicBool::new(false)),
+            handle: Some(thread::spawn(|| {})),
+        };
+        let mut vstate = VideoTabState::new(meta);
+        vstate.transport = VideoTransport::Playing {
+            active,
+            position_secs: 1.9,
+            audio_active: false,
+        };
+        if let Some(entry) = backend.tabs.get_mut(&tab_id) {
+            entry.media = TabMedia::Video(vstate);
+        }
+
+        let events = backend.poll_events();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            MediaEvent::VideoFrame { state, .. } => {
+                assert!(
+                    !state.playing,
+                    "final VideoFrame arriving with slot.ended must snapshot playing == false"
+                );
+            }
+            other => panic!("expected VideoFrame first, got {other:?}"),
+        }
+        match &events[1] {
+            MediaEvent::VideoStateChanged { state, .. } => {
+                assert!(!state.playing);
+                assert!((state.position_secs - 2.0).abs() < 1e-6);
+            }
+            other => panic!("expected VideoStateChanged second, got {other:?}"),
+        }
+        assert!(!backend.has_active_playback());
+    }
+
+    #[test]
+    fn audio_zero_duration_ends_cleanly_and_set_muted_clamps_position() {
+        let zero_meta = AudioMetadata {
+            display_path: "/tmp/stream.ogg".to_owned(),
+            local_path: PathBuf::from("/tmp/stream.ogg"),
+            duration_secs: 0.0,
+            codec: "opus".to_owned(),
+            sample_rate_hz: Some(48_000),
+            channels: Some(2),
+            bitrate_kbps: None,
+            file_size_bytes: 128,
+            waveform_peaks: vec![0.0; 96],
+            warning_banner: None,
+        };
+        let mut audio = AudioTabState::new(zero_meta);
+        audio.transport = AudioTransport::Playing(ActiveAudioPlayback {
+            player: None,
+            started_at: Instant::now(),
+            start_secs: 0.0,
+            last_reported_pos: 0.0,
+        });
+        assert!(audio.tick());
+        assert!(
+            !audio.is_playing(),
+            "zero-duration audio without running player must end instead of playing forever"
+        );
+        assert!(matches!(audio.transport, AudioTransport::Ended));
+
+        // Verify `audio_set_muted` clamps playhead position to `duration_secs`.
+        let mut backend = MediaViewerBackend::new();
+        let tab_id = 95;
+        let _epoch = backend.reset_tab_epoch(tab_id);
+        let bounded_meta = AudioMetadata {
+            display_path: "/tmp/bounded.wav".to_owned(),
+            local_path: PathBuf::from("/tmp/bounded.wav"),
+            duration_secs: 2.0,
+            codec: "pcm".to_owned(),
+            sample_rate_hz: Some(48_000),
+            channels: Some(1),
+            bitrate_kbps: None,
+            file_size_bytes: 128,
+            waveform_peaks: vec![0.0; 96],
+            warning_banner: None,
+        };
+        let mut bounded = AudioTabState::new(bounded_meta);
+        bounded.transport = AudioTransport::Playing(ActiveAudioPlayback {
+            player: None,
+            started_at: Instant::now(),
+            start_secs: 5.0,
+            last_reported_pos: 5.0,
+        });
+        if let Some(entry) = backend.tabs.get_mut(&tab_id) {
+            entry.media = TabMedia::Audio(bounded);
+        }
+        assert!(backend.audio_set_muted(tab_id, true));
+        let snap = backend.audio_state(tab_id).expect("audio state");
+        assert!(snap.muted);
+        assert!(snap.position_secs <= 2.0);
+        backend.close_tab(tab_id);
+    }
+
+    #[test]
+    fn file_watch_coordinator_never_increments_refcount_on_watch_error() {
+        let tmp = TempDirGuard::new("watch_err_refcount");
+        let missing_dir = tmp.path.join("does_not_exist_yet");
+        let missing_file = missing_dir.join("a.txt");
+
+        let mut coord = FileWatchCoordinator::new(None);
+        coord.watch_tab(
+            1,
+            &missing_file,
+            missing_file.display().to_string(),
+            MediaKind::Text,
+        );
+        assert_eq!(
+            coord.watched_dir_count(),
+            0,
+            "failed watcher.watch() must never increment dir_refcounts"
+        );
+
+        fs::create_dir_all(&missing_dir).expect("create dir");
+        let real_file = missing_dir.join("b.txt");
+        fs::write(&real_file, "ok").expect("write real file");
+        coord.watch_tab(
+            2,
+            &real_file,
+            real_file.display().to_string(),
+            MediaKind::Text,
+        );
+        assert_eq!(coord.watched_dir_count(), 1);
+
+        // Unwatching tab 1 (whose watch failed) must NOT decrement tab 2's refcount!
+        coord.unwatch_tab(1);
+        assert_eq!(coord.watched_dir_count(), 1);
+
+        coord.unwatch_tab(2);
+        assert_eq!(coord.watched_dir_count(), 0);
     }
 }

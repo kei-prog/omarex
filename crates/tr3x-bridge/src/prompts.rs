@@ -156,6 +156,16 @@ pub struct ClientReplyError {
     pub message: String,
 }
 
+/// Maximum server-specified prompt timeout (24 hours) so `Instant + Duration` can never overflow.
+pub const MAX_PROMPT_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Validated mutually-exclusive body of a [`ClientReplyPayload`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientReplyBody {
+    Ok(serde_json::Value),
+    Err(ClientReplyError),
+}
+
 /// Exact Rex API rev 24 `client.reply` payload.
 ///
 /// **CRITICAL:** `client.reply` is strictly **unordered** on the Rex control connection
@@ -176,6 +186,26 @@ impl ClientReplyPayload {
 
     pub const fn is_unordered(&self) -> bool {
         Self::UNORDERED
+    }
+
+    pub fn from_body(call_id: impl Into<String>, body: ClientReplyBody) -> Self {
+        match body {
+            ClientReplyBody::Ok(val) => Self::ok_value(call_id, val),
+            ClientReplyBody::Err(err) => Self {
+                call_id: call_id.into(),
+                result: None,
+                error: Some(err),
+            },
+        }
+    }
+
+    pub fn body(&self) -> Result<ClientReplyBody, &'static str> {
+        match (&self.result, &self.error) {
+            (Some(_), Some(_)) => Err("client.reply cannot contain both result and error"),
+            (None, None) => Err("client.reply must contain either result or error"),
+            (Some(v), None) => Ok(ClientReplyBody::Ok(v.clone())),
+            (None, Some(e)) => Ok(ClientReplyBody::Err(e.clone())),
+        }
     }
 
     pub fn ok_value(call_id: impl Into<String>, result: serde_json::Value) -> Self {
@@ -241,28 +271,47 @@ pub struct FilteredPromptRow {
     pub checked: bool,
 }
 
-/// Active interactive `rex.ui` modal state.
+/// Explicit prompt body state machine making illegal flag combinations
+/// (`Input` + `multiple`/`allow_other`, `Pick` + `multiple && allow_other`) unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptBody {
+    Input {
+        text: String,
+    },
+    PickSingle {
+        filter_text: String,
+        items: Vec<PromptItem>,
+        allow_other: bool,
+        filtered: Vec<FilteredPromptRow>,
+        focused_row: usize,
+    },
+    PickMultiple {
+        filter_text: String,
+        items: Vec<PromptItem>,
+        checked_ids: HashSet<String>,
+        filtered: Vec<FilteredPromptRow>,
+        focused_row: usize,
+    },
+}
+
+/// Active interactive `rex.ui` modal state backed by explicit [`PromptBody`].
 #[derive(Debug, Clone)]
 pub struct PromptSession {
     pub call_id: String,
     pub action: Option<String>,
-    pub kind: PromptKind,
     pub title: String,
     pub placeholder: String,
     pub confirm_label: String,
-    pub multiple: bool,
-    pub allow_other: bool,
-    pub input_text: String,
-    pub items: Vec<PromptItem>,
-    pub checked_ids: HashSet<String>,
-    pub focused_row: usize,
     pub deadline: Instant,
     pub timeout_ms: u64,
-    filtered: Vec<FilteredPromptRow>,
+    body: PromptBody,
 }
 
 impl PromptSession {
     /// Creates a live [`PromptSession`] from a validated `client_prompt_requested`.
+    ///
+    /// Bounds `timeout_ms` to [`MAX_PROMPT_TIMEOUT_MS`] and uses `checked_add` so huge wire
+    /// timeouts can never panic `Instant::add`.
     pub fn from_request(req: PromptRequest, now: Instant) -> Result<Self, ClientReplyPayload> {
         let kind = match req.prompt.kind.as_str() {
             "input" => PromptKind::Input,
@@ -276,43 +325,72 @@ impl PromptSession {
         };
 
         let items = req.prompt.items.unwrap_or_default();
-        let multiple = kind == PromptKind::Pick && req.prompt.multiple;
-        // Per Rex spec, allow_other applies only to single-select pick.
-        let allow_other = kind == PromptKind::Pick && !multiple && req.prompt.allow_other;
-
-        let mut checked_ids = HashSet::new();
-        if multiple {
-            for item in &items {
-                if item.selected {
-                    checked_ids.insert(item.id.clone());
-                }
-            }
-        }
-
         let input_text = req.prompt.value.unwrap_or_default();
         let placeholder = req.prompt.placeholder.unwrap_or_default();
         let confirm_label = req.prompt.confirm.unwrap_or_else(|| "OK".to_owned());
-        let deadline = now + Duration::from_millis(req.timeout_ms);
+        let clamped_timeout_ms = req.timeout_ms.min(MAX_PROMPT_TIMEOUT_MS);
+        let deadline = now
+            .checked_add(Duration::from_millis(clamped_timeout_ms))
+            .unwrap_or(now);
 
-        let mut session = Self {
+        let body = match kind {
+            PromptKind::Input => PromptBody::Input { text: input_text },
+            PromptKind::Pick if req.prompt.multiple => {
+                let checked_ids: HashSet<String> = items
+                    .iter()
+                    .filter(|item| item.selected)
+                    .map(|item| item.id.clone())
+                    .collect();
+                let filtered = compute_filtered_rows(&items, &input_text, &checked_ids);
+                PromptBody::PickMultiple {
+                    filter_text: input_text,
+                    items,
+                    checked_ids,
+                    filtered,
+                    focused_row: 0,
+                }
+            }
+            PromptKind::Pick => {
+                let empty_checked = HashSet::new();
+                let filtered = compute_filtered_rows(&items, &input_text, &empty_checked);
+                PromptBody::PickSingle {
+                    filter_text: input_text,
+                    items,
+                    allow_other: req.prompt.allow_other,
+                    filtered,
+                    focused_row: 0,
+                }
+            }
+        };
+
+        Ok(Self {
             call_id: req.call_id,
             action: req.action,
-            kind,
             title: req.prompt.title,
             placeholder,
             confirm_label,
-            multiple,
-            allow_other,
-            input_text,
-            items,
-            checked_ids,
-            focused_row: 0,
             deadline,
-            timeout_ms: req.timeout_ms,
-            filtered: Vec::new(),
-        };
-        session.refilter();
-        Ok(session)
+            timeout_ms: clamped_timeout_ms,
+            body,
+        })
+    }
+
+    /// Returns the explicit illegal-state-free [`PromptBody`].
+    pub fn body(&self) -> &PromptBody {
+        &self.body
+    }
+
+    /// Returns the clamped focus index within `0..visible_row_count()`.
+    fn effective_focused_row(&self) -> usize {
+        let count = self.visible_row_count();
+        if count == 0 {
+            return 0;
+        }
+        match &self.body {
+            PromptBody::Input { .. } => 0,
+            PromptBody::PickSingle { focused_row, .. }
+            | PromptBody::PickMultiple { focused_row, .. } => (*focused_row).min(count - 1),
+        }
     }
 
     /// Remaining milliseconds until server prompt timeout.
@@ -327,85 +405,151 @@ impl PromptSession {
         now >= self.deadline
     }
 
+    /// Sets focus to `row` clamped within `0..visible_row_count()`.
+    pub fn set_focused_row(&mut self, row: usize) {
+        let count = self.visible_row_count();
+        let clamped = if count == 0 { 0 } else { row.min(count - 1) };
+        match &mut self.body {
+            PromptBody::Input { .. } => {}
+            PromptBody::PickSingle { focused_row, .. }
+            | PromptBody::PickMultiple { focused_row, .. } => {
+                *focused_row = clamped;
+            }
+        }
+    }
+
     /// Updates input/filter text and re-runs fuzzy filtering for `pick` prompts.
     pub fn set_input_text(&mut self, text: impl Into<String>) {
-        self.input_text = text.into();
-        if self.kind == PromptKind::Pick {
-            self.refilter();
-            self.focused_row = 0;
+        let next = text.into();
+        match &mut self.body {
+            PromptBody::Input { text } => {
+                *text = next;
+            }
+            PromptBody::PickSingle {
+                filter_text,
+                items,
+                filtered,
+                focused_row,
+                ..
+            } => {
+                *filter_text = next;
+                let empty = HashSet::new();
+                *filtered = compute_filtered_rows(items, filter_text, &empty);
+                *focused_row = 0;
+            }
+            PromptBody::PickMultiple {
+                filter_text,
+                items,
+                checked_ids,
+                filtered,
+                focused_row,
+            } => {
+                *filter_text = next;
+                *filtered = compute_filtered_rows(items, filter_text, checked_ids);
+                *focused_row = 0;
+            }
         }
     }
 
     /// Filtered rows for `pick` mode (in exact server order when filter is empty).
     pub fn filtered_rows(&self) -> &[FilteredPromptRow] {
-        &self.filtered
+        match &self.body {
+            PromptBody::Input { .. } => &[],
+            PromptBody::PickSingle { filtered, .. } | PromptBody::PickMultiple { filtered, .. } => {
+                filtered
+            }
+        }
     }
 
     /// Moves focus down/up within visible rows (including optional `allow_other` row).
     pub fn move_focus(&mut self, delta: isize) {
         let count = self.visible_row_count();
         if count == 0 {
-            self.focused_row = 0;
+            self.set_focused_row(0);
             return;
         }
-        let next = (self.focused_row as isize + delta).rem_euclid(count as isize) as usize;
-        self.focused_row = next;
+        let current = self.effective_focused_row();
+        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
+        self.set_focused_row(next);
     }
 
     /// Returns `true` when the dedicated `allow_other` custom-text row should be displayed.
     pub fn has_other_row(&self) -> bool {
-        self.allow_other && !self.input_text.is_empty()
+        match &self.body {
+            PromptBody::PickSingle {
+                allow_other,
+                filter_text,
+                ..
+            } => *allow_other && !filter_text.is_empty(),
+            PromptBody::Input { .. } | PromptBody::PickMultiple { .. } => false,
+        }
     }
 
     pub fn visible_row_count(&self) -> usize {
-        self.filtered.len() + usize::from(self.has_other_row())
+        self.filtered_rows().len() + usize::from(self.has_other_row())
     }
 
     /// Toggles checkbox selection of the focused item in `multiple` pick mode (`Space`).
     pub fn toggle_focused_selection(&mut self) -> bool {
-        if !self.multiple {
-            return false;
+        let idx = self.effective_focused_row();
+        match &mut self.body {
+            PromptBody::PickMultiple {
+                items,
+                checked_ids,
+                filtered,
+                focused_row,
+                ..
+            } => {
+                *focused_row = idx;
+                let Some(row) = filtered.get_mut(idx) else {
+                    return false;
+                };
+                let id = items[row.original_index].id.clone();
+                if !checked_ids.remove(&id) {
+                    checked_ids.insert(id);
+                    row.checked = true;
+                } else {
+                    row.checked = false;
+                }
+                true
+            }
+            PromptBody::Input { .. } | PromptBody::PickSingle { .. } => false,
         }
-        let Some(row) = self.filtered.get_mut(self.focused_row) else {
-            return false;
-        };
-        let id = self.items[row.original_index].id.clone();
-        if !self.checked_ids.remove(&id) {
-            self.checked_ids.insert(id);
-            row.checked = true;
-        } else {
-            row.checked = false;
-        }
-        true
     }
 
-    /// Handles `Enter` in the modal:
-    /// - `input`: submits exact `input_text` (preserving whitespace / empty string).
-    /// - `pick` single-select: submits focused item `ids: [id]` or `allow_other` `text`.
-    /// - `pick` multi-select: toggles the focused item (returns `None`); use [`Self::submit_multiple`]
-    ///   for `Ctrl+Enter` or clicking the Confirm button!
-    pub fn submit_enter(&mut self) -> Option<ClientReplyPayload> {
-        match self.kind {
-            PromptKind::Input => Some(ClientReplyPayload::input_text(
+    /// Handles `Enter` in the modal with explicit expiry checking (`PromptAndProxyLifecycle.tla`).
+    pub fn submit_enter_at(&mut self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.is_expired(now) {
+            return None;
+        }
+        let idx = self.effective_focused_row();
+        match &self.body {
+            PromptBody::Input { text } => Some(ClientReplyPayload::input_text(
                 self.call_id.clone(),
-                self.input_text.clone(),
+                text.clone(),
             )),
-            PromptKind::Pick if self.multiple => {
+            PromptBody::PickMultiple { .. } => {
                 self.toggle_focused_selection();
                 None
             }
-            PromptKind::Pick => {
-                if let Some(row) = self.filtered.get(self.focused_row) {
-                    let id = self.items[row.original_index].id.clone();
+            PromptBody::PickSingle {
+                filter_text,
+                items,
+                allow_other,
+                filtered,
+                ..
+            } => {
+                if let Some(row) = filtered.get(idx) {
+                    let id = items[row.original_index].id.clone();
                     return Some(ClientReplyPayload::picked_ids(
                         self.call_id.clone(),
                         vec![id],
                     ));
                 }
-                if self.has_other_row() {
+                if *allow_other && !filter_text.is_empty() {
                     return Some(ClientReplyPayload::input_text(
                         self.call_id.clone(),
-                        self.input_text.clone(),
+                        filter_text.clone(),
                     ));
                 }
                 None
@@ -413,35 +557,45 @@ impl PromptSession {
         }
     }
 
-    /// Handles `Ctrl+Enter` / Confirm button for `multiple = true` pick mode (or submits
-    /// `input`/single-select). Returns checked IDs in original server `items` order.
-    pub fn submit_confirm(&self) -> Option<ClientReplyPayload> {
-        match self.kind {
-            PromptKind::Input => Some(ClientReplyPayload::input_text(
+    /// Handles `Ctrl+Enter` / Confirm button with explicit expiry checking.
+    pub fn submit_confirm_at(&self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.is_expired(now) {
+            return None;
+        }
+        let idx = self.effective_focused_row();
+        match &self.body {
+            PromptBody::Input { text } => Some(ClientReplyPayload::input_text(
                 self.call_id.clone(),
-                self.input_text.clone(),
+                text.clone(),
             )),
-            PromptKind::Pick if self.multiple => {
-                let ids = self
-                    .items
+            PromptBody::PickMultiple {
+                items, checked_ids, ..
+            } => {
+                let ids = items
                     .iter()
-                    .filter(|item| self.checked_ids.contains(&item.id))
+                    .filter(|item| checked_ids.contains(&item.id))
                     .map(|item| item.id.clone())
                     .collect();
                 Some(ClientReplyPayload::picked_ids(self.call_id.clone(), ids))
             }
-            PromptKind::Pick => {
-                if let Some(row) = self.filtered.get(self.focused_row) {
-                    let id = self.items[row.original_index].id.clone();
+            PromptBody::PickSingle {
+                filter_text,
+                items,
+                allow_other,
+                filtered,
+                ..
+            } => {
+                if let Some(row) = filtered.get(idx) {
+                    let id = items[row.original_index].id.clone();
                     return Some(ClientReplyPayload::picked_ids(
                         self.call_id.clone(),
                         vec![id],
                     ));
                 }
-                if self.has_other_row() {
+                if *allow_other && !filter_text.is_empty() {
                     return Some(ClientReplyPayload::input_text(
                         self.call_id.clone(),
-                        self.input_text.clone(),
+                        filter_text.clone(),
                     ));
                 }
                 None
@@ -449,85 +603,95 @@ impl PromptSession {
         }
     }
 
-    /// Explicitly submits custom typed text when `allow_other == true`.
-    pub fn submit_other_text(&self) -> Option<ClientReplyPayload> {
-        if self.allow_other {
-            Some(ClientReplyPayload::input_text(
+    /// Explicitly submits custom typed text when `allow_other == true` and not expired.
+    pub fn submit_other_text_at(&self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.is_expired(now) {
+            return None;
+        }
+        match &self.body {
+            PromptBody::PickSingle {
+                allow_other: true,
+                filter_text,
+                ..
+            } => Some(ClientReplyPayload::input_text(
                 self.call_id.clone(),
-                self.input_text.clone(),
-            ))
-        } else {
+                filter_text.clone(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Handles `Esc` / backdrop dismiss with explicit expiry checking.
+    pub fn cancel_at(&self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.is_expired(now) {
             None
+        } else {
+            Some(ClientReplyPayload::cancelled(self.call_id.clone()))
+        }
+    }
+}
+
+fn compute_filtered_rows(
+    items: &[PromptItem],
+    input_text: &str,
+    checked_ids: &HashSet<String>,
+) -> Vec<FilteredPromptRow> {
+    let query = input_text.trim();
+    if query.is_empty() {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| FilteredPromptRow {
+                original_index: idx,
+                score: 0,
+                checked: checked_ids.contains(&item.id),
+            })
+            .collect();
+    }
+
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let mut haystack = String::with_capacity(
+            item.display_title().len()
+                + item.subtitle.as_deref().map_or(0, str::len)
+                + item.detail.as_deref().map_or(0, str::len)
+                + item.id.len()
+                + 4,
+        );
+        haystack.push_str(item.display_title());
+        if let Some(sub) = &item.subtitle {
+            haystack.push(' ');
+            haystack.push_str(sub);
+        }
+        if let Some(det) = &item.detail {
+            haystack.push(' ');
+            haystack.push_str(det);
+        }
+        if !item.title.is_empty() {
+            haystack.push(' ');
+            haystack.push_str(&item.id);
+        }
+        buf.clear();
+        if let Some(score) = pattern.score(Utf32Str::new(&haystack, &mut buf), &mut matcher) {
+            scored.push(FilteredPromptRow {
+                original_index: idx,
+                score,
+                checked: checked_ids.contains(&item.id),
+            });
         }
     }
 
-    /// Handles `Esc` / backdrop dismiss, returning `{ "cancelled": true }`.
-    pub fn cancel(&self) -> ClientReplyPayload {
-        ClientReplyPayload::cancelled(self.call_id.clone())
-    }
-
-    fn refilter(&mut self) {
-        self.filtered.clear();
-        if self.kind != PromptKind::Pick {
-            return;
-        }
-
-        let query = self.input_text.trim();
-        if query.is_empty() {
-            for (idx, item) in self.items.iter().enumerate() {
-                self.filtered.push(FilteredPromptRow {
-                    original_index: idx,
-                    score: 0,
-                    checked: self.checked_ids.contains(&item.id),
-                });
-            }
-            return;
-        }
-
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-        let mut buf = Vec::new();
-        let mut scored = Vec::new();
-
-        for (idx, item) in self.items.iter().enumerate() {
-            let mut haystack = String::with_capacity(
-                item.display_title().len()
-                    + item.subtitle.as_deref().map_or(0, str::len)
-                    + item.detail.as_deref().map_or(0, str::len)
-                    + item.id.len()
-                    + 4,
-            );
-            haystack.push_str(item.display_title());
-            if let Some(sub) = &item.subtitle {
-                haystack.push(' ');
-                haystack.push_str(sub);
-            }
-            if let Some(det) = &item.detail {
-                haystack.push(' ');
-                haystack.push_str(det);
-            }
-            if !item.title.is_empty() {
-                haystack.push(' ');
-                haystack.push_str(&item.id);
-            }
-            buf.clear();
-            if let Some(score) = pattern.score(Utf32Str::new(&haystack, &mut buf), &mut matcher) {
-                scored.push(FilteredPromptRow {
-                    original_index: idx,
-                    score,
-                    checked: self.checked_ids.contains(&item.id),
-                });
-            }
-        }
-
-        // Highest fuzzy score first; break ties preserving original server order.
-        scored.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.original_index.cmp(&b.original_index))
-        });
-        self.filtered = scored;
-    }
+    // Highest fuzzy score first; break ties preserving original server order.
+    scored.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.original_index.cmp(&b.original_index))
+    });
+    scored
 }
 
 /// Outcome of handling an incoming `client_prompt_requested` event.
@@ -539,37 +703,62 @@ pub enum PromptOpenOutcome {
     ImmediateReply(ClientReplyPayload),
 }
 
-/// Coordinates at most one active `rex.ui` modal prompt with multi-client dismissal and timeouts.
+/// Explicit state of [`PromptManager`] (`PromptAndProxyLifecycle.tla`).
+#[derive(Debug, Default)]
+pub enum PromptManagerState {
+    #[default]
+    Idle,
+    Open(Box<PromptSession>),
+}
+
+/// Coordinates at most one active `rex.ui` modal prompt with multi-client dismissal,
+/// automatic expiry on incoming requests/submissions, and at-most-once reply guarantees.
 #[derive(Debug, Default)]
 pub struct PromptManager {
-    active: Option<PromptSession>,
+    state: PromptManagerState,
 }
 
 impl PromptManager {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            state: PromptManagerState::Idle,
+        }
+    }
+
+    pub fn state(&self) -> &PromptManagerState {
+        &self.state
     }
 
     pub fn active(&self) -> Option<&PromptSession> {
-        self.active.as_ref()
+        match &self.state {
+            PromptManagerState::Open(s) => Some(s),
+            PromptManagerState::Idle => None,
+        }
     }
 
     pub fn active_mut(&mut self) -> Option<&mut PromptSession> {
-        self.active.as_mut()
+        match &mut self.state {
+            PromptManagerState::Open(s) => Some(s),
+            PromptManagerState::Idle => None,
+        }
     }
 
     pub fn is_open(&self) -> bool {
-        self.active.is_some()
+        matches!(self.state, PromptManagerState::Open(_))
     }
 
     /// Accepts an incoming `client_prompt_requested` event.
+    ///
+    /// Automatically expires any stale active prompt whose deadline has already passed (`now`)
+    /// before checking busy state (`PromptAndProxyLifecycle.tla`: `ExpiredPromptNeverBlocksNewPrompt`).
     pub fn on_prompt_requested(&mut self, req: PromptRequest, now: Instant) -> PromptOpenOutcome {
-        if self.active.is_some() {
+        let _ = self.check_timeout(now);
+        if matches!(self.state, PromptManagerState::Open(_)) {
             return PromptOpenOutcome::ImmediateReply(ClientReplyPayload::busy(req.call_id));
         }
         match PromptSession::from_request(req, now) {
             Ok(session) => {
-                self.active = Some(session);
+                self.state = PromptManagerState::Open(Box::new(session));
                 PromptOpenOutcome::Opened
             }
             Err(reply) => PromptOpenOutcome::ImmediateReply(reply),
@@ -579,12 +768,8 @@ impl PromptManager {
     /// Handles `client_prompt_ended` (another client answered, cancelled, or timed out).
     /// Closes the modal cleanly **without** sending `client.reply`.
     pub fn on_prompt_ended(&mut self, event: &PromptEndedEvent) -> bool {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|s| s.call_id == event.call_id)
-        {
-            self.active = None;
+        if matches!(&self.state, PromptManagerState::Open(s) if s.call_id == event.call_id) {
+            self.state = PromptManagerState::Idle;
             true
         } else {
             false
@@ -593,31 +778,66 @@ impl PromptManager {
 
     /// Auto-dismisses the active prompt if `timeout_ms` has elapsed (no reply needed after server timeout).
     pub fn check_timeout(&mut self, now: Instant) -> bool {
-        if self.active.as_ref().is_some_and(|s| s.is_expired(now)) {
-            self.active = None;
+        if matches!(&self.state, PromptManagerState::Open(s) if s.is_expired(now)) {
+            self.state = PromptManagerState::Idle;
             true
         } else {
             false
         }
     }
 
-    /// Completes the active prompt on `Enter` (closes modal if a reply is produced).
-    pub fn submit_enter(&mut self) -> Option<ClientReplyPayload> {
-        let reply = self.active.as_mut()?.submit_enter()?;
-        self.active = None;
+    /// Completes the active prompt on `Enter` at `now`:
+    /// - If expired, auto-dismisses without emitting a reply (`NoReplyAfterExpiry`).
+    /// - If a reply is produced, atomically transitions `Open -> Idle` (`AtMostOneReplyPerPrompt`).
+    pub fn submit_enter_at(&mut self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.check_timeout(now) {
+            return None;
+        }
+        let reply = match &mut self.state {
+            PromptManagerState::Open(s) => s.submit_enter_at(now)?,
+            PromptManagerState::Idle => return None,
+        };
+        self.state = PromptManagerState::Idle;
         Some(reply)
     }
 
-    /// Completes the active prompt on `Ctrl+Enter` / Confirm button.
-    pub fn submit_confirm(&mut self) -> Option<ClientReplyPayload> {
-        let reply = self.active.as_ref()?.submit_confirm()?;
-        self.active = None;
+    /// Completes the active prompt on `Ctrl+Enter` / Confirm button at `now`.
+    pub fn submit_confirm_at(&mut self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.check_timeout(now) {
+            return None;
+        }
+        let reply = match &self.state {
+            PromptManagerState::Open(s) => s.submit_confirm_at(now)?,
+            PromptManagerState::Idle => return None,
+        };
+        self.state = PromptManagerState::Idle;
         Some(reply)
     }
 
-    /// Cancels the active prompt (`Esc` / backdrop click) and returns the `cancelled` reply.
-    pub fn cancel(&mut self) -> Option<ClientReplyPayload> {
-        let session = self.active.take()?;
-        Some(session.cancel())
+    /// Submits custom `allow_other` text at `now`, atomically closing the active prompt so
+    /// a second reply can never be produced (`AtMostOneReplyPerPrompt`).
+    pub fn submit_other_text_at(&mut self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.check_timeout(now) {
+            return None;
+        }
+        let reply = match &self.state {
+            PromptManagerState::Open(s) => s.submit_other_text_at(now)?,
+            PromptManagerState::Idle => return None,
+        };
+        self.state = PromptManagerState::Idle;
+        Some(reply)
+    }
+
+    /// Cancels the active prompt (`Esc` / backdrop click) at `now`:
+    /// auto-dismisses without replying if already expired, else consumes `Open -> Idle` and returns `cancelled`.
+    pub fn cancel_at(&mut self, now: Instant) -> Option<ClientReplyPayload> {
+        if self.check_timeout(now) {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.state, PromptManagerState::Idle);
+        match prev {
+            PromptManagerState::Open(s) => s.cancel_at(now),
+            PromptManagerState::Idle => None,
+        }
     }
 }

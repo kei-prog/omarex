@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 use std::ptr;
-use std::sync::Weak;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -52,19 +52,53 @@ impl SelectionGeometry {
     }
 }
 
+/// Explicit lifecycle phase of a [`SelectionGesture`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum GesturePhase {
+    /// No active mouse button press / drag gesture.
+    #[default]
+    Idle,
+    /// Pointer button is pressed; tracks whether dragging started and current edge autoscroll.
+    Pressed {
+        dragged: bool,
+        autoscroll: SelectionAutoscroll,
+    },
+}
+
+/// RAII guard clearing `GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF` to `NULL` before returning or
+/// unwinding so reusable C event handles never retain dangling untracked `GhosttyGridRef`s.
+struct EventRefClearGuard(ffi::GhosttySelectionGestureEvent);
+
+impl Drop for EventRefClearGuard {
+    fn drop(&mut self) {
+        // SAFETY: Clears the temporary untracked `GhosttyGridRef` pointer on this event handle.
+        unsafe {
+            let _ = ffi::ghostty_selection_gesture_event_set(
+                self.0,
+                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
+                ptr::null(),
+            );
+        }
+    }
+}
+
 /// Safe RAII wrapper around `GhosttySelectionGesture` supporting single/double/triple-click
 /// (char/word/line/output), drag, rectangular Alt+drag, and edge autoscroll.
+///
+/// Holds a strong `Arc<Mutex<TerminalInner>>` so `ghostty_selection_gesture_free` always runs
+/// strictly BEFORE `ghostty_terminal_free`, eliminating concurrent teardown races.
 pub struct SelectionGesture {
     gesture: ffi::GhosttySelectionGesture,
     ev_press: ffi::GhosttySelectionGestureEvent,
     ev_drag: ffi::GhosttySelectionGestureEvent,
     ev_release: ffi::GhosttySelectionGestureEvent,
     ev_autoscroll: ffi::GhosttySelectionGestureEvent,
-    terminal: Weak<Mutex<TerminalInner>>,
+    phase: GesturePhase,
+    terminal: Arc<Mutex<TerminalInner>>,
 }
 
 // SAFETY: `SelectionGesture` exclusively owns its opaque C gesture/event handles and
-// serializes all terminal accesses via the `Weak<Mutex<TerminalInner>>`.
+// serializes all terminal accesses via the strong `Arc<Mutex<TerminalInner>>`.
 unsafe impl Send for SelectionGesture {}
 
 impl SelectionGesture {
@@ -137,7 +171,38 @@ impl SelectionGesture {
             ev_drag,
             ev_release,
             ev_autoscroll,
-            terminal: Weak::clone(&std::sync::Arc::downgrade(&terminal.inner)),
+            phase: GesturePhase::Idle,
+            terminal: Arc::clone(&terminal.inner),
+        })
+    }
+
+    /// Returns the explicit lifecycle phase of this gesture.
+    pub const fn phase(&self) -> GesturePhase {
+        self.phase
+    }
+
+    fn query_autoscroll_locked(
+        gesture: ffi::GhosttySelectionGesture,
+        raw_term: ffi::GhosttyTerminal,
+    ) -> Result<SelectionAutoscroll, VtError> {
+        let mut raw: ffi::GhosttySelectionGestureAutoscroll =
+            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+        // SAFETY: `raw` matches `GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL`.
+        let rc = unsafe {
+            ffi::ghostty_selection_gesture_get(
+                gesture,
+                raw_term,
+                ffi::GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL,
+                (&raw mut raw).cast(),
+            )
+        };
+        if rc != ffi::GHOSTTY_SUCCESS {
+            return Err(VtError::Ffi(rc));
+        }
+        Ok(match raw {
+            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_UP => SelectionAutoscroll::Up,
+            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_DOWN => SelectionAutoscroll::Down,
+            _ => SelectionAutoscroll::None,
         })
     }
 
@@ -153,10 +218,7 @@ impl SelectionGesture {
         px_y: f64,
         time_ns: u64,
     ) -> Result<bool, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let guard = arc.lock();
+        let guard = self.terminal.lock();
 
         let mut grid_ref = ffi::GhosttyGridRef::default();
         // SAFETY: `guard.raw` is locked; `grid_ref` has initialized `size`.
@@ -180,38 +242,46 @@ impl SelectionGesture {
         let repeat_interval_ns: u64 = 500_000_000;
         let repeat_distance: f64 = 6.0;
 
+        let _clear_ref = EventRefClearGuard(self.ev_press);
+
         // SAFETY: All pointers match documented option types in `selection.h`.
         unsafe {
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
-                (&raw const grid_ref).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
-                (&raw const pos).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS,
-                (&raw const time_ns).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
-                (&raw const repeat_interval_ns).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
-                (&raw const repeat_distance).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_press,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_BEHAVIORS,
-                (&raw const behaviors).cast(),
-            );
+            for rc in [
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
+                    (&raw const grid_ref).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
+                    (&raw const pos).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS,
+                    (&raw const time_ns).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
+                    (&raw const repeat_interval_ns).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
+                    (&raw const repeat_distance).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_press,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_BEHAVIORS,
+                    (&raw const behaviors).cast(),
+                ),
+            ] {
+                if rc != ffi::GHOSTTY_SUCCESS {
+                    return Err(VtError::Ffi(rc));
+                }
+            }
         }
 
         let mut selection = ffi::GhosttySelection::default();
@@ -235,18 +305,33 @@ impl SelectionGesture {
                     )
                 };
                 if rc2 != ffi::GHOSTTY_SUCCESS {
+                    unsafe { ffi::ghostty_selection_gesture_reset(self.gesture, guard.raw) };
+                    self.phase = GesturePhase::Idle;
                     return Err(VtError::Ffi(rc2));
                 }
+                self.phase = GesturePhase::Pressed {
+                    dragged: false,
+                    autoscroll: SelectionAutoscroll::None,
+                };
                 Ok(true)
             }
             ffi::GHOSTTY_NO_VALUE => {
                 // SAFETY: Passing NULL clears the terminal's active selection.
-                let _ = unsafe {
+                let rc2 = unsafe {
                     ffi::ghostty_terminal_set(
                         guard.raw,
                         ffi::GHOSTTY_TERMINAL_OPT_SELECTION,
                         ptr::null(),
                     )
+                };
+                if rc2 != ffi::GHOSTTY_SUCCESS {
+                    unsafe { ffi::ghostty_selection_gesture_reset(self.gesture, guard.raw) };
+                    self.phase = GesturePhase::Idle;
+                    return Err(VtError::Ffi(rc2));
+                }
+                self.phase = GesturePhase::Pressed {
+                    dragged: false,
+                    autoscroll: SelectionAutoscroll::None,
                 };
                 Ok(false)
             }
@@ -264,10 +349,10 @@ impl SelectionGesture {
         geometry: SelectionGeometry,
         rectangle: bool,
     ) -> Result<bool, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let guard = arc.lock();
+        if matches!(self.phase, GesturePhase::Idle) {
+            return Ok(false);
+        }
+        let guard = self.terminal.lock();
 
         let mut grid_ref = ffi::GhosttyGridRef::default();
         // SAFETY: `guard.raw` is locked.
@@ -284,29 +369,36 @@ impl SelectionGesture {
 
         let pos = ffi::GhosttySurfacePosition { x: px_x, y: px_y };
         let geom = geometry.to_ffi();
+        let _clear_ref = EventRefClearGuard(self.ev_drag);
 
         // SAFETY: Option pointers match `selection.h` types.
         unsafe {
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_drag,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
-                (&raw const grid_ref).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_drag,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
-                (&raw const pos).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_drag,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
-                (&raw const geom).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_drag,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE,
-                (&raw const rectangle).cast(),
-            );
+            for rc in [
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_drag,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
+                    (&raw const grid_ref).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_drag,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
+                    (&raw const pos).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_drag,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
+                    (&raw const geom).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_drag,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE,
+                    (&raw const rectangle).cast(),
+                ),
+            ] {
+                if rc != ffi::GHOSTTY_SUCCESS {
+                    return Err(VtError::Ffi(rc));
+                }
+            }
         }
 
         let mut selection = ffi::GhosttySelection::default();
@@ -319,6 +411,8 @@ impl SelectionGesture {
                 &raw mut selection,
             )
         };
+        let autoscroll = Self::query_autoscroll_locked(self.gesture, guard.raw)
+            .unwrap_or(SelectionAutoscroll::None);
         match rc {
             ffi::GHOSTTY_SUCCESS => {
                 // SAFETY: Installing fresh snapshot selection on the same locked terminal.
@@ -332,22 +426,39 @@ impl SelectionGesture {
                 if rc2 != ffi::GHOSTTY_SUCCESS {
                     return Err(VtError::Ffi(rc2));
                 }
+                self.phase = GesturePhase::Pressed {
+                    dragged: true,
+                    autoscroll,
+                };
                 Ok(true)
             }
-            ffi::GHOSTTY_NO_VALUE => Ok(false),
+            ffi::GHOSTTY_NO_VALUE => {
+                // Clear stale terminal selection if drag collapsed below threshold.
+                let _ = unsafe {
+                    ffi::ghostty_terminal_set(
+                        guard.raw,
+                        ffi::GHOSTTY_TERMINAL_OPT_SELECTION,
+                        ptr::null(),
+                    )
+                };
+                self.phase = GesturePhase::Pressed {
+                    dragged: true,
+                    autoscroll,
+                };
+                Ok(false)
+            }
             other => Err(VtError::Ffi(other)),
         }
     }
 
     /// Handles pointer release, finalizing gesture click tracking.
     pub fn release(&mut self, cell: Option<(u16, u32)>) -> Result<(), VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let guard = arc.lock();
+        let guard = self.terminal.lock();
 
         let mut grid_ref = ffi::GhosttyGridRef::default();
-        // SAFETY: Sets or clears `OPT_REF` on `self.ev_release`.
+        let _clear_ref = EventRefClearGuard(self.ev_release);
+
+        // SAFETY: Sets or clears `OPT_REF` on `self.ev_release`; `_clear_ref` clears it on exit.
         unsafe {
             if let Some((col, row)) = cell {
                 let rc = ffi::ghostty_terminal_grid_ref(
@@ -356,20 +467,24 @@ impl SelectionGesture {
                     &raw mut grid_ref,
                 );
                 if rc == ffi::GHOSTTY_SUCCESS {
-                    ffi::ghostty_selection_gesture_event_set(
+                    let rc_set = ffi::ghostty_selection_gesture_event_set(
                         self.ev_release,
                         ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
                         (&raw const grid_ref).cast(),
                     );
+                    if rc_set != ffi::GHOSTTY_SUCCESS {
+                        self.phase = GesturePhase::Idle;
+                        return Err(VtError::Ffi(rc_set));
+                    }
                 } else {
-                    ffi::ghostty_selection_gesture_event_set(
+                    let _ = ffi::ghostty_selection_gesture_event_set(
                         self.ev_release,
                         ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
                         ptr::null(),
                     );
                 }
             } else {
-                ffi::ghostty_selection_gesture_event_set(
+                let _ = ffi::ghostty_selection_gesture_event_set(
                     self.ev_release,
                     ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
                     ptr::null(),
@@ -381,6 +496,7 @@ impl SelectionGesture {
                 self.ev_release,
                 ptr::null_mut(),
             );
+            self.phase = GesturePhase::Idle;
             if rc != ffi::GHOSTTY_SUCCESS && rc != ffi::GHOSTTY_NO_VALUE {
                 return Err(VtError::Ffi(rc));
             }
@@ -398,10 +514,10 @@ impl SelectionGesture {
         geometry: SelectionGeometry,
         rectangle: bool,
     ) -> Result<bool, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let guard = arc.lock();
+        if matches!(self.phase, GesturePhase::Idle) {
+            return Ok(false);
+        }
+        let guard = self.terminal.lock();
 
         let vp = ffi::GhosttyPointCoordinate { x: col, y: row };
         let pos = ffi::GhosttySurfacePosition { x: px_x, y: px_y };
@@ -409,26 +525,32 @@ impl SelectionGesture {
 
         // SAFETY: All option pointers match documented types in `selection.h`.
         unsafe {
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_autoscroll,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT,
-                (&raw const vp).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_autoscroll,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
-                (&raw const pos).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_autoscroll,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
-                (&raw const geom).cast(),
-            );
-            ffi::ghostty_selection_gesture_event_set(
-                self.ev_autoscroll,
-                ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE,
-                (&raw const rectangle).cast(),
-            );
+            for rc in [
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_autoscroll,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT,
+                    (&raw const vp).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_autoscroll,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
+                    (&raw const pos).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_autoscroll,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
+                    (&raw const geom).cast(),
+                ),
+                ffi::ghostty_selection_gesture_event_set(
+                    self.ev_autoscroll,
+                    ffi::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE,
+                    (&raw const rectangle).cast(),
+                ),
+            ] {
+                if rc != ffi::GHOSTTY_SUCCESS {
+                    return Err(VtError::Ffi(rc));
+                }
+            }
         }
 
         let mut selection = ffi::GhosttySelection::default();
@@ -441,6 +563,8 @@ impl SelectionGesture {
                 &raw mut selection,
             )
         };
+        let autoscroll = Self::query_autoscroll_locked(self.gesture, guard.raw)
+            .unwrap_or(SelectionAutoscroll::None);
         match rc {
             ffi::GHOSTTY_SUCCESS => {
                 // SAFETY: Installing fresh snapshot selection on `guard.raw`.
@@ -454,59 +578,52 @@ impl SelectionGesture {
                 if rc2 != ffi::GHOSTTY_SUCCESS {
                     return Err(VtError::Ffi(rc2));
                 }
+                self.phase = GesturePhase::Pressed {
+                    dragged: true,
+                    autoscroll,
+                };
                 Ok(true)
             }
-            ffi::GHOSTTY_NO_VALUE => Ok(false),
+            ffi::GHOSTTY_NO_VALUE => {
+                let _ = unsafe {
+                    ffi::ghostty_terminal_set(
+                        guard.raw,
+                        ffi::GHOSTTY_TERMINAL_OPT_SELECTION,
+                        ptr::null(),
+                    )
+                };
+                self.phase = GesturePhase::Pressed {
+                    dragged: true,
+                    autoscroll,
+                };
+                Ok(false)
+            }
             other => Err(VtError::Ffi(other)),
         }
     }
 
     /// Queries the current autoscroll direction requested by the gesture.
     pub fn autoscroll_direction(&self) -> Result<SelectionAutoscroll, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Ok(SelectionAutoscroll::None);
-        };
-        let guard = arc.lock();
-        let mut raw: ffi::GhosttySelectionGestureAutoscroll =
-            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
-        // SAFETY: `raw` matches `GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL`.
-        let rc = unsafe {
-            ffi::ghostty_selection_gesture_get(
-                self.gesture,
-                guard.raw,
-                ffi::GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL,
-                (&raw mut raw).cast(),
-            )
-        };
-        if rc != ffi::GHOSTTY_SUCCESS {
-            return Err(VtError::Ffi(rc));
-        }
-        Ok(match raw {
-            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_UP => SelectionAutoscroll::Up,
-            ffi::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_DOWN => SelectionAutoscroll::Down,
-            _ => SelectionAutoscroll::None,
-        })
+        let guard = self.terminal.lock();
+        Self::query_autoscroll_locked(self.gesture, guard.raw)
     }
 
     /// Resets any active click sequence and releases tracked gesture anchors.
     pub fn reset(&mut self) {
-        if let Some(arc) = self.terminal.upgrade() {
-            let guard = arc.lock();
-            // SAFETY: `guard.raw` is alive and locked.
-            unsafe { ffi::ghostty_selection_gesture_reset(self.gesture, guard.raw) };
-        }
+        let guard = self.terminal.lock();
+        // SAFETY: `guard.raw` is guaranteed alive and locked by strong `Arc`.
+        unsafe { ffi::ghostty_selection_gesture_reset(self.gesture, guard.raw) };
+        self.phase = GesturePhase::Idle;
     }
 }
 
 impl Drop for SelectionGesture {
     fn drop(&mut self) {
-        // SAFETY: Per `selection.h:667-673`, pass the live terminal if still alive so tracked
-        // refs are released cleanly, or NULL if the terminal has already been freed.
-        if let Some(arc) = self.terminal.upgrade() {
-            let guard = arc.lock();
+        // SAFETY: Strong `Arc<Mutex<TerminalInner>>` guarantees `guard.raw` is alive and
+        // exclusively locked while `ghostty_selection_gesture_free` unregisters tracked refs.
+        {
+            let guard = self.terminal.lock();
             unsafe { ffi::ghostty_selection_gesture_free(self.gesture, guard.raw) };
-        } else {
-            unsafe { ffi::ghostty_selection_gesture_free(self.gesture, ptr::null_mut()) };
         }
         unsafe {
             ffi::ghostty_selection_gesture_event_free(self.ev_autoscroll);
@@ -1365,7 +1482,8 @@ pub fn logical_line_at(
         rectangle: false,
     };
     let prefix = format_explicit_selection(guard.raw, &prefix_sel, true, false)?;
-    let hover_char_col = prefix.chars().count().saturating_sub(1);
+    let max_idx = line_text.chars().count().saturating_sub(1);
+    let hover_char_col = prefix.chars().count().saturating_sub(1).min(max_idx);
     Ok(Some((line_text, hover_char_col)))
 }
 
@@ -1398,6 +1516,36 @@ pub struct UnwrappedLine {
 }
 
 impl UnwrappedLine {
+    /// Constructs a validated [`UnwrappedLine`], returning `None` if `text` is empty,
+    /// `char_cells.len() != text.chars().count()`, or `hover_char_col >= char_cells.len()`.
+    pub fn try_new(
+        text: String,
+        hover_char_col: usize,
+        char_cells: Vec<CharCellOrigin>,
+    ) -> Option<Self> {
+        let char_count = text.chars().count();
+        if char_count == 0 || char_cells.len() != char_count || hover_char_col >= char_count {
+            return None;
+        }
+        Some(Self {
+            text,
+            hover_char_col,
+            char_cells,
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub const fn hover_char_col(&self) -> usize {
+        self.hover_char_col
+    }
+
+    pub fn char_cells(&self) -> &[CharCellOrigin] {
+        &self.char_cells
+    }
+
     /// Converts a Unicode character range (such as `DetectedFilePath::char_span`) into one or
     /// more per-row [`RowCellSpan`]s suitable for rendering hover underlines across wrapped rows.
     #[must_use]
@@ -1426,31 +1574,56 @@ impl UnwrappedLine {
     }
 }
 
+/// Mutually exclusive leading prefix on a non-blank viewport row.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum RowPrefix {
+    Guttered { glyph: char, col: u16 },
+    Indented { cols: u16 },
+}
+
+/// Explicit content classification for a parsed viewport row, eliminating mutually exclusive
+/// `gutter` / `indent_cols` and unchecked `content_start_idx..trimmed_end_idx` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowBody {
+    Blank,
+    Content {
+        prefix: RowPrefix,
+        range: Range<usize>,
+        trimmed_end_col: u16,
+    },
+}
+
 /// Internal parsed representation of a single viewport row for TUI gutter stitching.
 struct RawViewportRow {
     row: u32,
     chars: Vec<(char, u16, u8)>,
     vt_wraps_next: bool,
-    gutter: Option<(char, u16)>,
-    /// Leading space count before content (used when `gutter` is `None`).
-    indent_cols: u16,
-    /// Index into `chars` where non-gutter, non-indent content begins.
-    content_start_idx: usize,
-    /// Index into `chars` one past the last non-whitespace character.
-    trimmed_end_idx: usize,
-    /// 1-past-end column of the last non-whitespace character (0 if blank).
-    trimmed_end_col: u16,
+    body: RowBody,
 }
 
 impl RawViewportRow {
     fn content_str(&self) -> String {
-        if self.content_start_idx >= self.trimmed_end_idx {
-            return String::new();
+        match &self.body {
+            RowBody::Blank => String::new(),
+            RowBody::Content { range, .. } => self.chars[range.clone()]
+                .iter()
+                .map(|(ch, _, _)| *ch)
+                .collect(),
         }
-        self.chars[self.content_start_idx..self.trimmed_end_idx]
-            .iter()
-            .map(|(ch, _, _)| *ch)
-            .collect()
+    }
+
+    fn content_start_idx(&self) -> usize {
+        match &self.body {
+            RowBody::Blank => self.chars.len(),
+            RowBody::Content { range, .. } => range.start,
+        }
+    }
+
+    fn trimmed_end_idx(&self) -> usize {
+        match &self.body {
+            RowBody::Blank => 0,
+            RowBody::Content { range, .. } => range.end,
+        }
     }
 
     fn full_str(&self) -> String {
@@ -1588,30 +1761,45 @@ fn read_viewport_row(
     }
     let indent_cols = chars.get(i).map_or(0, |&(_, c, _)| c);
 
-    let (gutter, content_start_idx) = if i < trimmed_end_idx
+    let body = if trimmed_end_idx == 0 {
+        RowBody::Blank
+    } else if i < trimmed_end_idx
         && indent_cols <= 16
         && is_tui_gutter_char(chars[i].0)
         && chars.get(i + 1).is_some_and(|&(next, _, _)| next == ' ')
     {
-        let g = (chars[i].0, chars[i].1);
+        let prefix = RowPrefix::Guttered {
+            glyph: chars[i].0,
+            col: chars[i].1,
+        };
         let mut j = i + 1;
         while j < trimmed_end_idx && chars[j].0 == ' ' {
             j += 1;
         }
-        (Some(g), j)
+        if j < trimmed_end_idx {
+            RowBody::Content {
+                prefix,
+                range: j..trimmed_end_idx,
+                trimmed_end_col,
+            }
+        } else {
+            RowBody::Blank
+        }
+    } else if i < trimmed_end_idx {
+        RowBody::Content {
+            prefix: RowPrefix::Indented { cols: indent_cols },
+            range: i..trimmed_end_idx,
+            trimmed_end_col,
+        }
     } else {
-        (None, i)
+        RowBody::Blank
     };
 
     Ok(Some(RawViewportRow {
         row,
         chars,
         vt_wraps_next,
-        gutter,
-        indent_cols,
-        content_start_idx,
-        trimmed_end_idx,
-        trimmed_end_col,
+        body,
     }))
 }
 
@@ -1630,26 +1818,37 @@ fn should_stitch_tui_rows(prev: &RawViewportRow, next: &RawViewportRow, cols: u1
     if prev.vt_wraps_next {
         return true;
     }
-    if prev.content_start_idx >= prev.trimmed_end_idx
-        || next.content_start_idx >= next.trimmed_end_idx
-    {
+    let (
+        RowBody::Content {
+            prefix: prev_prefix,
+            trimmed_end_col: prev_trimmed_end_col,
+            ..
+        },
+        RowBody::Content {
+            prefix: next_prefix,
+            ..
+        },
+    ) = (&prev.body, &next.body)
+    else {
         return false;
-    }
+    };
 
     // Must share the same TUI gutter (e.g. `│` at same column), or both be unguttered with
     // compatible indentation.
-    match (prev.gutter, next.gutter) {
-        (Some(g1), Some(g2)) if g1 == g2 => {}
-        (None, None)
-            if next.indent_cols >= prev.indent_cols
-                && next.indent_cols <= prev.indent_cols.saturating_add(6) => {}
+    match (*prev_prefix, *next_prefix) {
+        (
+            RowPrefix::Guttered { glyph: g1, col: c1 },
+            RowPrefix::Guttered { glyph: g2, col: c2 },
+        ) if g1 == g2 && c1 == c2 => {}
+        (RowPrefix::Indented { cols: i1 }, RowPrefix::Indented { cols: i2 })
+            if i2 >= i1 && i2 <= i1.saturating_add(6) => {}
         _ => return false,
     }
 
     // Require `prev` to reach a plausible wrap boundary so two consecutive short path lines
     // (e.g. `│ /tmp/a.png` followed by `│ /tmp/b.png`) are never falsely concatenated.
-    let near_wrap_edge = prev.trimmed_end_col.saturating_add(16) >= cols
-        || u32::from(prev.trimmed_end_col) * 100 >= u32::from(cols.max(1)) * 55;
+    let near_wrap_edge = prev_trimmed_end_col.saturating_add(16) >= cols
+        || u32::from(*prev_trimmed_end_col) * 100 >= u32::from(cols.max(1)) * 55;
     if !near_wrap_edge {
         return false;
     }
@@ -1696,7 +1895,7 @@ fn should_stitch_tui_rows(prev: &RawViewportRow, next: &RawViewportRow, cols: u1
     {
         return false;
     }
-    if first_ch == '/' && prev.trimmed_end_col.saturating_add(8) < cols {
+    if first_ch == '/' && prev_trimmed_end_col.saturating_add(8) < cols {
         return false;
     }
 
@@ -1718,12 +1917,12 @@ fn stitch_row_group(
         let start_idx = if idx == 0 || rows[idx - 1].vt_wraps_next {
             0
         } else {
-            r.content_start_idx
+            r.content_start_idx()
         };
         let end_idx = if r.vt_wraps_next {
             r.chars.len()
         } else {
-            r.trimmed_end_idx
+            r.trimmed_end_idx()
         };
         if start_idx >= end_idx {
             continue;
@@ -1789,7 +1988,7 @@ pub fn logical_line_with_tui_unwrap_at(
     let Some(center) = read_viewport_row(guard.raw, cols, rows, row)? else {
         return Ok(None);
     };
-    if center.trimmed_end_idx == 0 && !center.vt_wraps_next {
+    if matches!(center.body, RowBody::Blank) && !center.vt_wraps_next {
         return Ok(None);
     }
 
@@ -1838,11 +2037,7 @@ pub fn logical_line_with_tui_unwrap_at(
         return Ok(None);
     };
 
-    Ok(Some(UnwrappedLine {
-        text,
-        hover_char_col,
-        char_cells,
-    }))
+    Ok(UnwrappedLine::try_new(text, hover_char_col, char_cells))
 }
 
 /// Returns all non-empty visible viewport lines with VT soft-wraps and TUI gutter continuations
@@ -2058,16 +2253,35 @@ pub struct ViewportMatch {
     pub end_row: u32,
 }
 
+/// Explicit lifecycle phase of [`TerminalSearch`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SearchPhase {
+    /// No active search needle configured.
+    #[default]
+    Idle,
+    /// Active search needle with its latest observed incremental status.
+    Active {
+        needle: String,
+        status: SearchStatus,
+    },
+}
+
 /// Safe RAII wrapper around `GhosttySearch` supporting lock-free background `tick()`
 /// and short-lock `feed()` over primary + alternate screens and compressed scrollback.
+///
+/// Holds a strong `Arc<Mutex<TerminalInner>>` so `ghostty_search_free` always completes
+/// strictly BEFORE `ghostty_terminal_free`, eliminating the `Weak::upgrade()==None` drop race.
 pub struct TerminalSearch {
     raw: ffi::GhosttySearch,
-    terminal: Weak<Mutex<TerminalInner>>,
+    terminal: Arc<Mutex<TerminalInner>>,
+    phase: SearchPhase,
     scratch: Vec<ffi::GhosttySelection>,
+    #[cfg(test)]
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 // SAFETY: `TerminalSearch` owns `raw` exclusively and serializes terminal-touching
-// operations through `Weak<Mutex<TerminalInner>>`.
+// operations through its strong `Arc<Mutex<TerminalInner>>`.
 unsafe impl Send for TerminalSearch {}
 
 impl TerminalSearch {
@@ -2081,17 +2295,27 @@ impl TerminalSearch {
         }
         Ok(Self {
             raw,
-            terminal: std::sync::Arc::downgrade(&terminal.inner),
+            terminal: Arc::clone(&terminal.inner),
+            phase: SearchPhase::Idle,
             scratch: Vec::new(),
+            #[cfg(test)]
+            on_drop: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_drop<F: FnOnce() + Send + 'static>(&mut self, f: F) {
+        self.on_drop = Some(Box::new(f));
+    }
+
+    /// Returns the explicit lifecycle phase of this search session.
+    pub fn phase(&self) -> &SearchPhase {
+        &self.phase
     }
 
     /// Sets (or clears if empty) the ASCII case-insensitive search needle.
     pub fn set_needle(&mut self, needle: &str) -> Result<(), VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let _guard = arc.lock();
+        let _guard = self.terminal.lock();
         let rc = if needle.is_empty() {
             // SAFETY: Passing NULL clears the needle while terminal access is serialized.
             unsafe {
@@ -2113,6 +2337,15 @@ impl TerminalSearch {
         };
         if rc != ffi::GHOSTTY_SUCCESS {
             return Err(VtError::Ffi(rc));
+        }
+        if needle.is_empty() {
+            self.phase = SearchPhase::Idle;
+        } else {
+            let status = self.status().unwrap_or(SearchStatus::FeedRequired);
+            self.phase = SearchPhase::Active {
+                needle: needle.to_owned(),
+                status,
+            };
         }
         Ok(())
     }
@@ -2141,43 +2374,48 @@ impl TerminalSearch {
         if rc != ffi::GHOSTTY_SUCCESS {
             return Err(VtError::Ffi(rc));
         }
-        Ok(SearchStatus::from_ffi(status))
+        let next = SearchStatus::from_ffi(status);
+        if let SearchPhase::Active { status: st, .. } = &mut self.phase {
+            *st = next;
+        }
+        Ok(next)
     }
 
     /// Briefly locks the terminal to copy the next bounded chunk of data into the searcher.
     pub fn feed(&mut self) -> Result<(), VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let _guard = arc.lock();
+        let _guard = self.terminal.lock();
         // SAFETY: Terminal lock is held for `ghostty_search_feed`.
         let rc = unsafe { ffi::ghostty_search_feed(self.raw) };
         if rc != ffi::GHOSTTY_SUCCESS {
             return Err(VtError::Ffi(rc));
+        }
+        let next = self.status().unwrap_or(SearchStatus::Running);
+        if let SearchPhase::Active { status, .. } = &mut self.phase {
+            *status = next;
         }
         Ok(())
     }
 
     /// Blocking convenience that feeds and ticks until caught up with the terminal.
     pub fn run(&mut self) -> Result<(), VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let _guard = arc.lock();
-        // SAFETY: Terminal lock is held for `ghostty_search_run`.
-        let rc = unsafe { ffi::ghostty_search_run(self.raw) };
-        if rc != ffi::GHOSTTY_SUCCESS {
-            return Err(VtError::Ffi(rc));
+        {
+            let _guard = self.terminal.lock();
+            // SAFETY: Terminal lock is held for `ghostty_search_run`.
+            let rc = unsafe { ffi::ghostty_search_run(self.raw) };
+            if rc != ffi::GHOSTTY_SUCCESS {
+                return Err(VtError::Ffi(rc));
+            }
+        }
+        let next = self.status().unwrap_or(SearchStatus::Complete);
+        if let SearchPhase::Active { status, .. } = &mut self.phase {
+            *status = next;
         }
         Ok(())
     }
 
     /// Moves selection to the next match (toward older history). Returns `Ok(false)` if no matches.
     pub fn select_next(&mut self) -> Result<bool, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let _guard = arc.lock();
+        let _guard = self.terminal.lock();
         // SAFETY: Terminal lock is held across `ghostty_search_select_next`.
         let rc = unsafe { ffi::ghostty_search_select_next(self.raw) };
         match rc {
@@ -2189,10 +2427,7 @@ impl TerminalSearch {
 
     /// Moves selection to the previous match (toward newer output). Returns `Ok(false)` if no matches.
     pub fn select_prev(&mut self) -> Result<bool, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Err(VtError::TerminalDropped);
-        };
-        let _guard = arc.lock();
+        let _guard = self.terminal.lock();
         // SAFETY: Terminal lock is held across `ghostty_search_select_prev`.
         let rc = unsafe { ffi::ghostty_search_select_prev(self.raw) };
         match rc {
@@ -2252,15 +2487,12 @@ impl TerminalSearch {
         }
     }
 
-    /// Returns the currently selected match as `(start, end)` screen coordinates, or `None` if
-    /// nothing is selected.
-    pub fn selected_match_screen_range(
-        &self,
-        terminal: &Terminal,
-    ) -> Result<Option<(ScreenPoint, ScreenPoint)>, VtError> {
-        let guard = terminal.inner.lock();
+    /// Returns the currently selected match as `(start, end)` screen coordinates on this search's
+    /// own terminal, or `None` if nothing is selected.
+    pub fn selected_match_range(&self) -> Result<Option<(ScreenPoint, ScreenPoint)>, VtError> {
+        let guard = self.terminal.lock();
         let mut sel = ffi::GhosttySelection::default();
-        // SAFETY: `GHOSTTY_SEARCH_DATA_SELECTED_MATCH` writes `GhosttySelection`.
+        // SAFETY: `self.terminal` is locked, matching the terminal registered with `self.raw`.
         let rc = unsafe {
             ffi::ghostty_search_get(
                 self.raw,
@@ -2275,7 +2507,7 @@ impl TerminalSearch {
         }
         let mut start_pt = ffi::GhosttyPointCoordinate::default();
         let mut end_pt = ffi::GhosttyPointCoordinate::default();
-        // SAFETY: `sel.start`/`sel.end` are valid snapshots under `guard.raw`.
+        // SAFETY: `sel.start`/`sel.end` are valid snapshots belonging to `guard.raw`.
         let rc_s = unsafe {
             ffi::ghostty_terminal_point_from_grid_ref(
                 guard.raw,
@@ -2309,20 +2541,20 @@ impl TerminalSearch {
 
     /// Returns all currently visible viewport search matches projected to `(col, row)` coordinates.
     pub fn viewport_matches(&mut self) -> Result<Vec<ViewportMatch>, VtError> {
-        let Some(arc) = self.terminal.upgrade() else {
-            return Ok(Vec::new());
-        };
-        let guard = arc.lock();
+        let guard = self.terminal.lock();
 
         let mut rows: u16 = 0;
         // SAFETY: `guard.raw` is locked.
-        let _ = unsafe {
+        let rc_rows = unsafe {
             ffi::ghostty_terminal_get(
                 guard.raw,
                 ffi::GHOSTTY_TERMINAL_DATA_ROWS,
                 (&raw mut rows).cast(),
             )
         };
+        if rc_rows != ffi::GHOSTTY_SUCCESS {
+            return Err(VtError::Ffi(rc_rows));
+        }
 
         let mut buf = ffi::GhosttySelectionBuffer {
             ptr: ptr::null_mut(),
@@ -2361,6 +2593,7 @@ impl TerminalSearch {
             )
         };
         if rc2 != ffi::GHOSTTY_SUCCESS {
+            self.scratch.clear();
             return Err(VtError::Ffi(rc2));
         }
 
@@ -2397,19 +2630,21 @@ impl TerminalSearch {
                 });
             }
         }
+        // Never retain stale untracked `GhosttyGridRef`s after dropping the terminal lock.
+        self.scratch.clear();
         Ok(out)
     }
 }
 
 impl Drop for TerminalSearch {
     fn drop(&mut self) {
-        // SAFETY: Per `search.h:334-339`, serialize `ghostty_search_free` with the terminal
-        // if still alive; if the terminal was already freed, freeing search memory is still safe.
-        if let Some(arc) = self.terminal.upgrade() {
-            let _guard = arc.lock();
-            unsafe { ffi::ghostty_search_free(self.raw) };
-        } else {
-            unsafe { ffi::ghostty_search_free(self.raw) };
+        // SAFETY: Strong `Arc<Mutex<TerminalInner>>` guarantees `ghostty_search_free` completes
+        // under lock strictly BEFORE `TerminalInner::drop` can ever invoke `ghostty_terminal_free`.
+        let _guard = self.terminal.lock();
+        unsafe { ffi::ghostty_search_free(self.raw) };
+        #[cfg(test)]
+        if let Some(cb) = self.on_drop.take() {
+            cb();
         }
     }
 }

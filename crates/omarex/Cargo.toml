@@ -37,3 +37,6 @@ rustix = { version = "1", features = ["event", "pipe"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 zbus.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

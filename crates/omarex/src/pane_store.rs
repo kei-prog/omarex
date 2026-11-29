@@ -3,7 +3,7 @@
 //!
 //! Connects [`crate::host_manager::DataStreamEvent`] streams directly to `vt-engine` (`libghostty-vt`)
 //! and `gpu-renderer` (`TerminalPaneCache` + `ImageTextureCache`) with:
-//! - Microsecond-locked `RenderState::begin_update` + lock-free `end_update`
+//! - Microsecond-locked `RenderState::start_update` + RAII `PendingRenderUpdate::finish`
 //! - Bounded background snapshot stepping (`<= 2 ms` per UI tick) with `COMPRESS_HISTORY = true`
 //! - Collision-free per-pane Kitty Graphics texture keys (`(pane_uid << 32) | image_id`)
 //! - DEC 2026 synchronized output hold handling (no mid-frame tearing)
@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use gpu_renderer::{
-    CellMetrics, ClipRect, Color, DrawList, GlyphAtlas, GpuRenderer, ImageLayer, ImagePixelFormat,
-    ImageTextureCache, ImageUpload, KittyPlacement as GpuKittyPlacement, Rect, RenderError,
-    TerminalBuildStats, TerminalCursor, TerminalPaneCache, TerminalViewport,
+    CellMetrics, ClipRect, Color, CursorOverride, DrawList, GlyphAtlas, GpuRenderer, ImageLayer,
+    ImagePixelFormat, ImageTextureCache, ImageUpload, KittyPlacement as GpuKittyPlacement, Rect,
+    RenderError, TerminalBuildStats, TerminalPaneCache, TerminalViewport,
 };
 use omarchy_theme::{AppearanceMode, ThemePalette};
 use rex_proto::types::{TerminalResizeArgs, ThemeScheme};
@@ -284,46 +284,129 @@ pub struct SearchSummary {
     pub viewport_matches: Vec<ViewportMatch>,
 }
 
+/// Minimum inertia velocity (logical `px/s`) below which smooth-scroll coasting snaps to `Idle`.
+const SCROLL_INERTIA_STOP_THRESHOLD_PX_PER_SEC: f32 = 12.0;
+
+/// Explicit progressive `GHOSTSNP` snapshot and live VT lifecycle for a pane.
+///
+/// Matches `formal/app/PaneLifecycleAndBridge.tla`: makes the dead `(decoder=None, terminal=None)`
+/// zombie state unrepresentable at compile time and guarantees strict in-order VT delivery
+/// (`trailing_bytes` before `deferred_live_chunks`) while background history decodes.
+pub enum PaneLifecycle {
+    /// Receiving Phase 1 `GHOSTSNP` records prior to `READY`.
+    DecodingPreReady {
+        channel_nonce: Option<u64>,
+        decoder: SnapshotDecoder,
+        deferred_live_chunks: Vec<Bytes>,
+        deferred_apcs: Vec<RexControlApc>,
+    },
+    /// `READY` reached (`terminal` and `selection_gesture` are live for rendering/input), while
+    /// background scrollback/image history continues decoding. Incoming `LiveVtChunk`s stay
+    /// buffered in `deferred_live_chunks` until background decoding finishes and flushes
+    /// post-`FINISH` `trailing_bytes` first.
+    DecodingBackground {
+        channel_nonce: Option<u64>,
+        decoder: SnapshotDecoder,
+        terminal: Terminal,
+        selection_gesture: SelectionGesture,
+        snapshot_complete: bool,
+        deferred_live_chunks: Vec<Bytes>,
+    },
+    /// Snapshot completely decoded; live VT bytes stream directly into `terminal`.
+    Live {
+        channel_nonce: Option<u64>,
+        terminal: Terminal,
+        selection_gesture: SelectionGesture,
+    },
+}
+
+struct ActiveSearch {
+    searcher: TerminalSearch,
+    query: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScrollInertia {
+    Idle,
+    Coasting { velocity_px_per_sec: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgramBgCache {
+    Clean(Option<vt_engine::Rgb>),
+    Dirty { last: Option<vt_engine::Rgb> },
+}
+
+impl ProgramBgCache {
+    #[inline]
+    fn value(self) -> Option<vt_engine::Rgb> {
+        match self {
+            Self::Clean(bg) | Self::Dirty { last: bg } => bg,
+        }
+    }
+
+    #[inline]
+    fn is_dirty(self) -> bool {
+        matches!(self, Self::Dirty { .. })
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        *self = Self::Dirty { last: self.value() };
+    }
+
+    #[inline]
+    fn update_clean(&mut self, next: Option<vt_engine::Rgb>) -> bool {
+        let prev = self.value();
+        *self = Self::Clean(next);
+        next != prev
+    }
+
+    #[inline]
+    fn mark_clean_keep(&mut self) {
+        *self = Self::Clean(self.value());
+    }
+}
+
 /// Per-block terminal emulation, render cache, selection, search, and scroll runtime.
 pub struct PaneRuntime {
     pane_uid: u32,
     key: BlockKey,
-    channel_nonce: Option<u64>,
-    decoder: Option<SnapshotDecoder>,
-    terminal: Option<Terminal>,
+    lifecycle: PaneLifecycle,
     render_state: RenderState,
     pane_cache: TerminalPaneCache,
     mouse_encoder: MouseEncoder,
-    selection_gesture: Option<SelectionGesture>,
-    search: Option<TerminalSearch>,
-    search_query: String,
+    search: Option<ActiveSearch>,
     scroll_accum_px: f32,
-    scroll_velocity_px_per_sec: f32,
+    scroll_inertia: ScrollInertia,
     scroll_cell_height_px: f32,
     unread_output_while_scrolled_up: bool,
-    program_bg: Option<vt_engine::Rgb>,
-    program_bg_dirty: bool,
+    program_bg: ProgramBgCache,
     dirty: bool,
-    snapshot_complete: bool,
     has_rendered_once: bool,
     last_update_snapshot: UpdateSnapshot,
     last_exited_code: Option<i32>,
     bytes_received: u64,
-    deferred_live_chunks: Vec<Bytes>,
-    deferred_apcs: Vec<RexControlApc>,
     kitty_placements_scratch: Vec<VtKittyPlacement>,
     gpu_placements_scratch: Vec<GpuKittyPlacement>,
 }
 
 impl fmt::Debug for PaneRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snapshot_complete = match &self.lifecycle {
+            PaneLifecycle::DecodingPreReady { .. } => false,
+            PaneLifecycle::DecodingBackground {
+                snapshot_complete, ..
+            } => *snapshot_complete,
+            PaneLifecycle::Live { .. } => true,
+        };
         f.debug_struct("PaneRuntime")
             .field("pane_uid", &self.pane_uid)
             .field("key", &self.key)
-            .field("ready", &self.terminal.is_some())
-            .field("decoding_bg", &self.decoder.is_some())
+            .field("ready", &self.is_ready())
+            .field("decoding_bg", &self.is_decoding_background())
             .field("dirty", &self.dirty)
-            .field("snapshot_complete", &self.snapshot_complete)
+            .field("snapshot_complete", &snapshot_complete)
             .field("scroll_accum_px", &self.scroll_accum_px)
             .field("bytes_received", &self.bytes_received)
             .finish_non_exhaustive()
@@ -340,29 +423,26 @@ impl PaneRuntime {
         Ok(Self {
             pane_uid,
             key,
-            channel_nonce,
-            decoder: Some(decoder),
-            terminal: None,
+            lifecycle: PaneLifecycle::DecodingPreReady {
+                channel_nonce,
+                decoder,
+                deferred_live_chunks: Vec::new(),
+                deferred_apcs: Vec::new(),
+            },
             render_state,
             pane_cache: TerminalPaneCache::new(),
             mouse_encoder,
-            selection_gesture: None,
             search: None,
-            search_query: String::new(),
             scroll_accum_px: 0.0,
-            scroll_velocity_px_per_sec: 0.0,
+            scroll_inertia: ScrollInertia::Idle,
             scroll_cell_height_px: 19.0,
             unread_output_while_scrolled_up: false,
-            program_bg: None,
-            program_bg_dirty: true,
+            program_bg: ProgramBgCache::Dirty { last: None },
             dirty: false,
-            snapshot_complete: false,
             has_rendered_once: false,
             last_update_snapshot: UpdateSnapshot::default(),
             last_exited_code: None,
             bytes_received: 0,
-            deferred_live_chunks: Vec::new(),
-            deferred_apcs: Vec::new(),
             kitty_placements_scratch: Vec::new(),
             gpu_placements_scratch: Vec::new(),
         })
@@ -380,58 +460,171 @@ impl PaneRuntime {
         Ok(Self {
             pane_uid,
             key,
-            channel_nonce: None,
-            decoder: None,
-            terminal: Some(terminal),
+            lifecycle: PaneLifecycle::Live {
+                channel_nonce: None,
+                terminal,
+                selection_gesture,
+            },
             render_state,
             pane_cache: TerminalPaneCache::new(),
             mouse_encoder,
-            selection_gesture: Some(selection_gesture),
             search: None,
-            search_query: String::new(),
             scroll_accum_px: 0.0,
-            scroll_velocity_px_per_sec: 0.0,
+            scroll_inertia: ScrollInertia::Idle,
             scroll_cell_height_px: 19.0,
             unread_output_while_scrolled_up: false,
-            program_bg: None,
-            program_bg_dirty: true,
+            program_bg: ProgramBgCache::Dirty { last: None },
             dirty: true,
-            snapshot_complete: true,
             has_rendered_once: false,
             last_update_snapshot: UpdateSnapshot::default(),
             last_exited_code: None,
             bytes_received: 0,
-            deferred_live_chunks: Vec::new(),
-            deferred_apcs: Vec::new(),
             kitty_placements_scratch: Vec::new(),
             gpu_placements_scratch: Vec::new(),
         })
     }
 
-    fn reset_for_fresh_snapshot(&mut self, config: TerminalConfig) -> Result<(), PaneStoreError> {
-        self.channel_nonce = config.channel_nonce;
-        self.decoder = Some(SnapshotDecoder::new(config)?);
-        self.terminal = None;
+    /// Resets the pane for a fresh `GHOSTSNP` snapshot stream, rotating `pane_uid` so cached
+    /// Kitty GPU textures from prior epochs never collide, and clearing stale `last_exited_code`.
+    fn reset_for_fresh_snapshot(
+        &mut self,
+        fresh_pane_uid: u32,
+        config: TerminalConfig,
+    ) -> Result<(), PaneStoreError> {
+        let channel_nonce = config.channel_nonce;
+        let decoder = SnapshotDecoder::new(config)?;
+        self.pane_uid = fresh_pane_uid;
+        self.lifecycle = PaneLifecycle::DecodingPreReady {
+            channel_nonce,
+            decoder,
+            deferred_live_chunks: Vec::new(),
+            deferred_apcs: Vec::new(),
+        };
         self.pane_cache.clear();
         self.mouse_encoder.reset();
-        self.selection_gesture = None;
         self.search = None;
-        self.search_query.clear();
         self.scroll_accum_px = 0.0;
-        self.scroll_velocity_px_per_sec = 0.0;
+        self.scroll_inertia = ScrollInertia::Idle;
         self.unread_output_while_scrolled_up = false;
-        self.program_bg = None;
-        self.program_bg_dirty = true;
+        self.program_bg = ProgramBgCache::Dirty { last: None };
         self.dirty = false;
-        self.snapshot_complete = false;
         self.has_rendered_once = false;
         self.last_update_snapshot = UpdateSnapshot::default();
+        self.last_exited_code = None;
         self.bytes_received = 0;
-        self.deferred_live_chunks.clear();
-        self.deferred_apcs.clear();
         self.kitty_placements_scratch.clear();
         self.gpu_placements_scratch.clear();
         Ok(())
+    }
+
+    fn into_background_from_pre_ready(
+        mut self,
+        key: &BlockKey,
+        terminal: Terminal,
+        selection_gesture: SelectionGesture,
+        active_theme: &TerminalTheme,
+        workspace: &mut WorkspaceState,
+        out_events: &mut Vec<TerminalEvent>,
+    ) -> Self {
+        let (channel_nonce, decoder, deferred_live_chunks, deferred_apcs) = match self.lifecycle {
+            PaneLifecycle::DecodingPreReady {
+                channel_nonce,
+                decoder,
+                deferred_live_chunks,
+                deferred_apcs,
+            } => (channel_nonce, decoder, deferred_live_chunks, deferred_apcs),
+            other => {
+                self.lifecycle = other;
+                return self;
+            }
+        };
+
+        terminal.set_rex_apc_auth(vt_engine::RexApcAuth::from_channel_nonce(channel_nonce));
+        if let Err(err) = terminal.set_theme(active_theme) {
+            tracing::warn!(?err, block = %key.block_id, "failed to apply initial theme on READY");
+        }
+        if let Some(scheme) = active_theme.scheme {
+            terminal.set_color_scheme(scheme);
+        }
+
+        // Apply any Rex APCs that raced ahead of READY.
+        // `deferred_live_chunks` remain buffered in `DecodingBackground` until background
+        // decoding finishes and flushes post-`FINISH` `trailing_bytes` first.
+        for apc in deferred_apcs {
+            if let Err(err) = terminal.apply_rex_apc(&apc) {
+                tracing::warn!(?err, block = %key.block_id, "failed to apply deferred rex1 APC");
+            }
+        }
+
+        let events = terminal.drain_events();
+
+        // Sync initial title/pwd from decoded snapshot into workspace metadata.
+        sync_initial_metadata_to_workspace(key, &terminal, workspace);
+
+        self.lifecycle = PaneLifecycle::DecodingBackground {
+            channel_nonce,
+            decoder,
+            terminal,
+            selection_gesture,
+            snapshot_complete: false,
+            deferred_live_chunks,
+        };
+        sync_terminal_events_to_workspace(key, &events, workspace, &mut self);
+        out_events.extend(events);
+        self.program_bg.mark_dirty();
+        self.dirty = true;
+        self
+    }
+
+    fn into_live_from_background(
+        mut self,
+        key: &BlockKey,
+        trailing_bytes: &[u8],
+        workspace: &mut WorkspaceState,
+        out_events: &mut Vec<TerminalEvent>,
+    ) -> (Self, bool) {
+        let (deferred_live_chunks, transitioned) = match self.lifecycle {
+            PaneLifecycle::DecodingBackground {
+                channel_nonce,
+                decoder: _dropped_decoder,
+                terminal,
+                selection_gesture,
+                snapshot_complete: _,
+                deferred_live_chunks,
+            } => {
+                self.lifecycle = PaneLifecycle::Live {
+                    channel_nonce,
+                    terminal,
+                    selection_gesture,
+                };
+                (deferred_live_chunks, true)
+            }
+            other => {
+                self.lifecycle = other;
+                return (self, false);
+            }
+        };
+
+        let had_writes = !trailing_bytes.is_empty() || !deferred_live_chunks.is_empty();
+        if let Some(term) = self.terminal().cloned() {
+            // Strict VT delivery order: post-FINISH `trailing_bytes` FIRST, then buffered live chunks!
+            if !trailing_bytes.is_empty() {
+                term.write(trailing_bytes);
+            }
+            for queued in deferred_live_chunks {
+                term.write(&queued);
+            }
+            let events = term.drain_events();
+            if !events.is_empty() {
+                sync_terminal_events_to_workspace(key, &events, workspace, &mut self);
+                out_events.extend(events);
+            }
+            if had_writes {
+                update_unread_on_write(&mut self, true);
+                self.program_bg.mark_dirty();
+            }
+        }
+        (self, transitioned)
     }
 
     #[inline]
@@ -445,8 +638,35 @@ impl PaneRuntime {
     }
 
     #[inline]
+    pub fn lifecycle(&self) -> &PaneLifecycle {
+        &self.lifecycle
+    }
+
+    #[inline]
+    pub fn channel_nonce(&self) -> Option<u64> {
+        match &self.lifecycle {
+            PaneLifecycle::DecodingPreReady { channel_nonce, .. }
+            | PaneLifecycle::DecodingBackground { channel_nonce, .. }
+            | PaneLifecycle::Live { channel_nonce, .. } => *channel_nonce,
+        }
+    }
+
+    #[inline]
     pub fn is_ready(&self) -> bool {
-        self.terminal.is_some()
+        self.terminal().is_some()
+    }
+
+    #[inline]
+    pub fn has_decoder(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            PaneLifecycle::DecodingPreReady { .. } | PaneLifecycle::DecodingBackground { .. }
+        )
+    }
+
+    #[inline]
+    pub fn is_decoding_background(&self) -> bool {
+        matches!(self.lifecycle, PaneLifecycle::DecodingBackground { .. })
     }
 
     #[inline]
@@ -461,7 +681,41 @@ impl PaneRuntime {
 
     #[inline]
     pub fn terminal(&self) -> Option<&Terminal> {
-        self.terminal.as_ref()
+        match &self.lifecycle {
+            PaneLifecycle::DecodingPreReady { .. } => None,
+            PaneLifecycle::DecodingBackground { terminal, .. }
+            | PaneLifecycle::Live { terminal, .. } => Some(terminal),
+        }
+    }
+
+    #[inline]
+    fn selection_gesture_mut(&mut self) -> Option<&mut SelectionGesture> {
+        match &mut self.lifecycle {
+            PaneLifecycle::DecodingPreReady { .. } => None,
+            PaneLifecycle::DecodingBackground {
+                selection_gesture, ..
+            }
+            | PaneLifecycle::Live {
+                selection_gesture, ..
+            } => Some(selection_gesture),
+        }
+    }
+
+    #[inline]
+    fn terminal_and_gesture_mut(&mut self) -> Option<(&Terminal, &mut SelectionGesture)> {
+        match &mut self.lifecycle {
+            PaneLifecycle::DecodingPreReady { .. } => None,
+            PaneLifecycle::DecodingBackground {
+                terminal,
+                selection_gesture,
+                ..
+            }
+            | PaneLifecycle::Live {
+                terminal,
+                selection_gesture,
+                ..
+            } => Some((terminal, selection_gesture)),
+        }
     }
 
     #[inline]
@@ -544,6 +798,13 @@ impl PaneStore {
     /// Moves a live [`PaneRuntime`] (keeping terminal, scrollback, `pane_uid`, and render cache
     /// intact) from `old_key` to `new_key` after `session.transfer_window`.
     pub fn rekey_block(&mut self, old_key: &BlockKey, new_key: BlockKey) -> bool {
+        if old_key == &new_key {
+            if let Some(pane) = self.panes.get_mut(old_key) {
+                pane.dirty = true;
+                return true;
+            }
+            return false;
+        }
         let Some(mut pane) = self.panes.remove(old_key) else {
             return false;
         };
@@ -574,19 +835,19 @@ impl PaneStore {
         keys.into_iter().any(|k| self.is_dirty(k))
     }
 
-    /// Returns `true` if any pane still has an active progressive `GHOSTSNP` background decoder.
+    /// Returns `true` if any ready pane still has an active progressive `GHOSTSNP` background decoder.
     pub fn has_pending_snapshots(&self) -> bool {
-        self.panes.values().any(|p| p.decoder.is_some())
+        self.panes.values().any(PaneRuntime::is_decoding_background)
     }
 
     /// Returns the terminal grid `(cols, rows)` of a ready pane.
     pub fn size(&self, key: &BlockKey) -> Option<(u16, u16)> {
-        self.panes.get(key)?.terminal.as_ref()?.size().ok()
+        self.panes.get(key)?.terminal()?.size().ok()
     }
 
     /// Returns the scrollbar state of a ready pane.
     pub fn scrollbar(&self, key: &BlockKey) -> Option<Scrollbar> {
-        self.panes.get(key)?.terminal.as_ref()?.scrollbar().ok()
+        self.panes.get(key)?.terminal()?.scrollbar().ok()
     }
 
     /// Returns the current smooth-scroll fractional Y offset in logical pixels for `key`.
@@ -603,7 +864,7 @@ impl PaneStore {
 
     /// Returns `true` if `key` is currently scrolled up above the live bottom row.
     pub fn is_scrolled_up(&self, key: &BlockKey) -> bool {
-        let Some(term) = self.panes.get(key).and_then(|p| p.terminal.as_ref()) else {
+        let Some(term) = self.panes.get(key).and_then(PaneRuntime::terminal) else {
             return false;
         };
         let Ok(sb) = term.scrollbar() else {
@@ -614,7 +875,7 @@ impl PaneStore {
 
     /// Returns the last sampled fullscreen TUI background color for `key`, if any.
     pub fn program_bg(&self, key: &BlockKey) -> Option<vt_engine::Rgb> {
-        self.panes.get(key).and_then(|p| p.program_bg)
+        self.panes.get(key).and_then(|p| p.program_bg.value())
     }
 
     /// Ensures `program_bg` is up-to-date for `key` before `build_ui_frame_input` (e.g. frame 1
@@ -627,43 +888,38 @@ impl PaneStore {
     /// `render_pane*` pass rebuilds all modified rows before calling `clean()`.
     pub fn refresh_program_bg(&mut self, key: &BlockKey) -> Option<vt_engine::Rgb> {
         let pane = self.panes.get_mut(key)?;
-        if pane.program_bg_dirty
-            && let Some(term) = pane.terminal.as_ref()
+        if pane.program_bg.is_dirty()
+            && let Some(term) = pane.terminal().cloned()
             && (!term.is_render_held() || !pane.has_rendered_once)
-            && let Ok(snap) = pane.render_state.begin_update(term, Overscan::default())
-            && pane.render_state.end_update().is_ok()
         {
-            pane.last_update_snapshot = snap;
-            pane.has_rendered_once = true;
-            if let Ok(bg) = pane
+            let snap_res = pane
                 .render_state
-                .sample_program_bg(term.is_alternate_screen())
-            {
-                pane.program_bg = bg;
+                .start_update(&term, Overscan::default())
+                .and_then(|pending| pending.finish());
+            if let Ok(snap) = snap_res {
+                pane.last_update_snapshot = snap;
+                pane.has_rendered_once = true;
+                if let Ok(bg) = pane
+                    .render_state
+                    .sample_program_bg(term.is_alternate_screen())
+                {
+                    let _ = pane.program_bg.update_clean(bg);
+                } else {
+                    pane.program_bg.mark_clean_keep();
+                }
             }
-            pane.program_bg_dirty = false;
         }
-        pane.program_bg
+        pane.program_bg.value()
     }
 
     /// Returns the live Kitty keyboard flags of a ready pane.
     pub fn kitty_keyboard_flags(&self, key: &BlockKey) -> Option<KittyKeyboardFlags> {
-        self.panes
-            .get(key)?
-            .terminal
-            .as_ref()?
-            .kitty_keyboard_flags()
-            .ok()
+        self.panes.get(key)?.terminal()?.kitty_keyboard_flags().ok()
     }
 
     /// Returns the active mouse tracking mode of a ready pane.
     pub fn mouse_tracking_mode(&self, key: &BlockKey) -> Option<MouseTrackingMode> {
-        self.panes
-            .get(key)?
-            .terminal
-            .as_ref()?
-            .mouse_tracking_mode()
-            .ok()
+        self.panes.get(key)?.terminal()?.mouse_tracking_mode().ok()
     }
 
     /// Returns all currently tracked pane keys.
@@ -674,6 +930,25 @@ impl PaneStore {
     // -----------------------------------------------------------------------
     // DataStreamEvent ingestion & progressive GHOSTSNP decoding
     // -----------------------------------------------------------------------
+
+    /// Processes a [`DataStreamEvent`] only when the stream is live/transferring (or the event is
+    /// terminal `Closed`/`Error`), dropping stale post-close events before they can resurrect a
+    /// closed pane (`formal/app/PaneLifecycleAndBridge.tla`).
+    pub fn handle_data_stream_event_if_live(
+        &mut self,
+        event: DataStreamEvent,
+        workspace: &mut WorkspaceState,
+        stream_is_active: bool,
+    ) -> Result<PaneStreamOutcome, PaneStoreError> {
+        let is_terminal = matches!(
+            event.kind,
+            DataStreamEventKind::Closed { .. } | DataStreamEventKind::Error { .. }
+        );
+        if !stream_is_active && !is_terminal {
+            return Ok(PaneStreamOutcome::default());
+        }
+        self.handle_data_stream_event(event, workspace)
+    }
 
     /// Processes a single [`DataStreamEvent`] emitted by [`crate::host_manager::HostManager`].
     pub fn handle_data_stream_event(
@@ -688,11 +963,11 @@ impl PaneStore {
             DataStreamEventKind::Opened { welcome }
             | DataStreamEventKind::ReopenedFreshSnapshot { welcome } => {
                 let cfg = self.terminal_config(&key, Some(welcome.channel_nonce));
+                let fresh_uid = self.alloc_pane_uid();
                 if let Some(existing) = self.panes.get_mut(&key) {
-                    existing.reset_for_fresh_snapshot(cfg)?;
+                    existing.reset_for_fresh_snapshot(fresh_uid, cfg)?;
                 } else {
-                    let uid = self.alloc_pane_uid();
-                    let pane = PaneRuntime::new(uid, key.clone(), cfg)?;
+                    let pane = PaneRuntime::new(fresh_uid, key.clone(), cfg)?;
                     self.panes.insert(key.clone(), pane);
                 }
                 if let Some(session) = workspace.session_mut(&crate::workspace::SessionKey::new(
@@ -700,9 +975,7 @@ impl PaneStore {
                     key.session_id.clone(),
                 )) && let Some(blk) = session.blocks.get_mut(&key.block_id)
                 {
-                    blk.snapshot_ready = false;
-                    blk.last_sent_resize = None;
-                    blk.last_server_size = None;
+                    blk.reset_for_fresh_snapshot();
                 }
             }
 
@@ -710,116 +983,116 @@ impl PaneStore {
                 bytes,
                 bytes_received,
             } => {
+                // Never resurrect a zombie pane for an already-closed block.
+                if !self.panes.contains_key(&key) && workspace.block(&key).is_none() {
+                    return Ok(outcome);
+                }
                 let active_theme = self.active_theme.clone();
                 let pane = self.ensure_pane_mut(&key, None)?;
                 pane.bytes_received = bytes_received;
 
-                let feed_status = if let Some(decoder) = pane.decoder.as_mut() {
-                    decoder.feed(&bytes)?
-                } else {
-                    // Fallback: snapshot already finished; treat late bytes as live VT.
-                    if let Some(term) = pane.terminal.as_ref() {
-                        term.write(&bytes);
-                        let events = term.drain_events();
+                enum ChunkAction {
+                    None,
+                    BecomeReady(Terminal),
+                    LiveFallback(Vec<TerminalEvent>),
+                }
+
+                let action = match &mut pane.lifecycle {
+                    PaneLifecycle::DecodingPreReady { decoder, .. } => {
+                        match decoder.feed(&bytes)? {
+                            SnapshotFeedStatus::Ready(terminal) => {
+                                ChunkAction::BecomeReady(terminal)
+                            }
+                            SnapshotFeedStatus::NeedMoreData | SnapshotFeedStatus::Buffered => {
+                                ChunkAction::None
+                            }
+                        }
+                    }
+                    PaneLifecycle::DecodingBackground { decoder, .. } => {
+                        let _ = decoder.feed(&bytes)?;
+                        ChunkAction::None
+                    }
+                    PaneLifecycle::Live { terminal, .. } => {
+                        // Late chunk after snapshot already finished; treat as live VT.
+                        terminal.write(&bytes);
+                        ChunkAction::LiveFallback(terminal.drain_events())
+                    }
+                };
+
+                match action {
+                    ChunkAction::None => {}
+                    ChunkAction::LiveFallback(events) => {
                         sync_terminal_events_to_workspace(&key, &events, workspace, pane);
                         outcome.terminal_events.extend(events);
                         pane.dirty = true;
                         outcome.dirty = true;
                     }
-                    return Ok(outcome);
-                };
-
-                if let SnapshotFeedStatus::Ready(terminal) = feed_status {
-                    terminal.set_channel_nonce(pane.channel_nonce);
-                    if let Err(err) = terminal.set_theme(&active_theme) {
-                        tracing::warn!(?err, block = %key.block_id, "failed to apply initial theme on READY");
-                    }
-                    if let Some(scheme) = active_theme.scheme {
-                        terminal.set_color_scheme(scheme);
-                    }
-
-                    // Apply any Rex APCs or live chunks that raced ahead of READY.
-                    for apc in pane.deferred_apcs.drain(..) {
-                        if let Err(err) = terminal.apply_rex_apc(&apc) {
-                            tracing::warn!(?err, block = %key.block_id, "failed to apply deferred rex1 APC");
+                    ChunkAction::BecomeReady(terminal) => {
+                        let selection_gesture = SelectionGesture::new(&terminal)?;
+                        if let Some(pane) = self.panes.remove(&key) {
+                            let pane = pane.into_background_from_pre_ready(
+                                &key,
+                                terminal,
+                                selection_gesture,
+                                &active_theme,
+                                workspace,
+                                &mut outcome.terminal_events,
+                            );
+                            self.panes.insert(key.clone(), pane);
+                            outcome.dirty = true;
+                            outcome.became_ready = true;
+                            outcome.pending_resize = workspace.mark_snapshot_ready(&key);
                         }
                     }
-                    for chunk in pane.deferred_live_chunks.drain(..) {
-                        terminal.write(&chunk);
-                    }
-
-                    let events = terminal.drain_events();
-                    sync_terminal_events_to_workspace(&key, &events, workspace, pane);
-                    outcome.terminal_events.extend(events);
-
-                    // Sync initial title/pwd from decoded snapshot into workspace metadata.
-                    sync_initial_metadata_to_workspace(&key, &terminal, workspace);
-
-                    pane.selection_gesture = Some(SelectionGesture::new(&terminal)?);
-                    pane.terminal = Some(terminal);
-                    pane.program_bg_dirty = true;
-                    pane.dirty = true;
-                    outcome.dirty = true;
-                    outcome.became_ready = true;
-                    outcome.pending_resize = workspace.mark_snapshot_ready(&key);
                 }
             }
 
             DataStreamEventKind::SnapshotComplete { .. } => {
                 outcome.snapshot_complete = true;
-                if let Some(pane) = self.panes.get_mut(&key) {
-                    pane.snapshot_complete = true;
-                    // Run one bounded background slice immediately so compact panes complete on
-                    // the spot while huge scrollback panes yield cleanly to `step_background_snapshots`.
-                    if pane.decoder.is_some() {
-                        let mut finished = false;
-                        let mut trailing = Vec::new();
-                        let mut changed = false;
+                // Run one bounded background slice immediately so compact panes complete on the
+                // spot while huge scrollback panes yield cleanly to `step_background_snapshots`.
+                let step_res = if let Some(pane) = self.panes.get_mut(&key)
+                    && let PaneLifecycle::DecodingBackground {
+                        decoder,
+                        snapshot_complete,
+                        ..
+                    } = &mut pane.lifecycle
+                {
+                    *snapshot_complete = true;
+                    Some(decoder.step_background(DEFAULT_BACKGROUND_SNAPSHOT_BUDGET)?)
+                } else {
+                    None
+                };
 
-                        if let Some(decoder) = pane.decoder.as_mut() {
-                            match decoder.step_background(DEFAULT_BACKGROUND_SNAPSHOT_BUDGET)? {
-                                BackgroundStep::Finished {
-                                    trailing_bytes,
-                                    pages_decoded,
-                                    rows_prepended,
-                                    images_decoded,
-                                    ..
-                                } => {
-                                    finished = true;
-                                    trailing = trailing_bytes;
-                                    changed = pages_decoded > 0
-                                        || rows_prepended > 0
-                                        || images_decoded > 0
-                                        || !trailing.is_empty();
-                                }
-                                BackgroundStep::Progress {
-                                    pages_decoded,
-                                    rows_prepended,
-                                    images_decoded,
-                                    ..
-                                } => {
-                                    changed = pages_decoded > 0
-                                        || rows_prepended > 0
-                                        || images_decoded > 0;
-                                }
-                                BackgroundStep::NeedMoreData => {}
+                if let Some(step) = step_res {
+                    match step {
+                        BackgroundStep::Finished { trailing_bytes, .. } => {
+                            if let Some(pane) = self.panes.remove(&key) {
+                                let (mut pane, _) = pane.into_live_from_background(
+                                    &key,
+                                    &trailing_bytes,
+                                    workspace,
+                                    &mut outcome.terminal_events,
+                                );
+                                pane.dirty = true;
+                                self.panes.insert(key, pane);
+                                outcome.dirty = true;
                             }
                         }
-
-                        if finished {
-                            pane.decoder = None;
-                            flush_post_finish_bytes(
-                                &key,
-                                pane,
-                                &trailing,
-                                workspace,
-                                &mut outcome.terminal_events,
-                            );
+                        BackgroundStep::Progress {
+                            pages_decoded,
+                            rows_prepended,
+                            images_decoded,
+                            ..
+                        } => {
+                            if (pages_decoded > 0 || rows_prepended > 0 || images_decoded > 0)
+                                && let Some(pane) = self.panes.get_mut(&key)
+                            {
+                                pane.dirty = true;
+                                outcome.dirty = true;
+                            }
                         }
-                        if changed || finished {
-                            pane.dirty = true;
-                            outcome.dirty = true;
-                        }
+                        BackgroundStep::NeedMoreData => {}
                     }
                 }
             }
@@ -828,29 +1101,48 @@ impl PaneStore {
                 bytes,
                 bytes_received,
             } => {
+                // Never resurrect a zombie pane for an already-closed block.
+                if !self.panes.contains_key(&key) && workspace.block(&key).is_none() {
+                    return Ok(outcome);
+                }
                 let pane = self.ensure_pane_mut(&key, None)?;
                 pane.bytes_received = bytes_received;
 
-                if let Some(term) = pane.terminal.as_ref() {
-                    if !pane.deferred_live_chunks.is_empty() {
-                        for queued in pane.deferred_live_chunks.drain(..) {
-                            term.write(&queued);
-                        }
+                // Buffer live chunks during BOTH `DecodingPreReady` AND `DecodingBackground` so
+                // post-`FINISH` `trailing_bytes` are ALWAYS written ahead of live VT bytes upon
+                // transitioning `DecodingBackground -> Live` (`InOrderVtDelivery`).
+                let live_events = match &mut pane.lifecycle {
+                    PaneLifecycle::DecodingPreReady {
+                        deferred_live_chunks,
+                        ..
                     }
-                    term.write(&bytes);
-                    let events = term.drain_events();
+                    | PaneLifecycle::DecodingBackground {
+                        deferred_live_chunks,
+                        ..
+                    } => {
+                        deferred_live_chunks.push(bytes);
+                        None
+                    }
+                    PaneLifecycle::Live { terminal, .. } => {
+                        terminal.write(&bytes);
+                        Some((terminal.drain_events(), !bytes.is_empty()))
+                    }
+                };
+                if let Some((events, non_empty)) = live_events {
                     sync_terminal_events_to_workspace(&key, &events, workspace, pane);
                     outcome.terminal_events.extend(events);
-                    update_unread_on_write(pane, !bytes.is_empty());
-                    pane.program_bg_dirty = true;
+                    update_unread_on_write(pane, non_empty);
+                    pane.program_bg.mark_dirty();
                     pane.dirty = true;
                     outcome.dirty = true;
-                } else {
-                    pane.deferred_live_chunks.push(bytes);
                 }
             }
 
             DataStreamEventKind::RexApc(msg) => {
+                // Never resurrect a zombie pane for an already-closed block.
+                if !self.panes.contains_key(&key) && workspace.block(&key).is_none() {
+                    return Ok(outcome);
+                }
                 let vt_apc = rex_control_msg_to_vt_apc(&msg);
                 let pane = self.ensure_pane_mut(&key, None)?;
 
@@ -859,7 +1151,7 @@ impl PaneStore {
                         cols, rows, owner, ..
                     } => {
                         pane.scroll_accum_px = 0.0;
-                        pane.scroll_velocity_px_per_sec = 0.0;
+                        pane.scroll_inertia = ScrollInertia::Idle;
                         pane.pane_cache.clear();
                         workspace.note_server_resize(&key, *cols, *rows, owner.clone());
                     }
@@ -870,23 +1162,27 @@ impl PaneStore {
                                 key.host_id.clone(),
                                 key.session_id.clone(),
                             ))
+                            && let Some(blk) = session.blocks.get_mut(&key.block_id)
                         {
-                            let blk = session.blocks.entry(key.block_id.clone()).or_default();
                             blk.exited_code = Some(*exit_code);
                         }
                     }
                     RexControlApc::Theme { .. } => {
-                        pane.program_bg_dirty = true;
+                        pane.program_bg.mark_dirty();
                     }
                     RexControlApc::Unknown { .. } => {}
                 }
 
-                if let Some(term) = pane.terminal.as_ref() {
-                    term.apply_rex_apc(&vt_apc)?;
-                    pane.dirty = true;
-                    outcome.dirty = true;
-                } else {
-                    pane.deferred_apcs.push(vt_apc.clone());
+                match &mut pane.lifecycle {
+                    PaneLifecycle::DecodingPreReady { deferred_apcs, .. } => {
+                        deferred_apcs.push(vt_apc.clone());
+                    }
+                    PaneLifecycle::DecodingBackground { terminal, .. }
+                    | PaneLifecycle::Live { terminal, .. } => {
+                        terminal.apply_rex_apc(&vt_apc)?;
+                        pane.dirty = true;
+                        outcome.dirty = true;
+                    }
                 }
                 outcome.rex_apc = Some(vt_apc);
             }
@@ -896,17 +1192,58 @@ impl PaneStore {
                 welcome,
             } => {
                 if let Some(pane) = self.panes.get_mut(&key) {
-                    pane.channel_nonce = Some(welcome.channel_nonce);
                     pane.bytes_received = bytes_received;
-                    if let Some(term) = pane.terminal.as_ref() {
-                        term.set_channel_nonce(Some(welcome.channel_nonce));
+                    match &mut pane.lifecycle {
+                        PaneLifecycle::DecodingPreReady { channel_nonce, .. } => {
+                            *channel_nonce = Some(welcome.channel_nonce);
+                        }
+                        PaneLifecycle::DecodingBackground {
+                            channel_nonce,
+                            terminal,
+                            ..
+                        }
+                        | PaneLifecycle::Live {
+                            channel_nonce,
+                            terminal,
+                            ..
+                        } => {
+                            *channel_nonce = Some(welcome.channel_nonce);
+                            terminal.set_rex_apc_auth(vt_engine::RexApcAuth::RequireNonce(
+                                welcome.channel_nonce,
+                            ));
+                        }
                     }
                 }
             }
 
             DataStreamEventKind::Closed { action } => {
-                if let Some(pane) = self.panes.get_mut(&key) {
-                    pane.decoder = None;
+                // Explicitly handle close per lifecycle phase (`NoDeadDecoderState`):
+                // - `DecodingPreReady`: remove cleanly instead of leaving a dead zombie pane.
+                // - `DecodingBackground`: transition to `Live`, flushing buffered live chunks.
+                // - `Live`: keep rendered terminal output intact.
+                let phase = self.panes.get(&key).map(|p| match p.lifecycle {
+                    PaneLifecycle::DecodingPreReady { .. } => 0u8,
+                    PaneLifecycle::DecodingBackground { .. } => 1u8,
+                    PaneLifecycle::Live { .. } => 2u8,
+                });
+                match phase {
+                    Some(0) => {
+                        self.panes.remove(&key);
+                    }
+                    Some(1) => {
+                        if let Some(pane) = self.panes.remove(&key) {
+                            let (mut pane, _) = pane.into_live_from_background(
+                                &key,
+                                &[],
+                                workspace,
+                                &mut outcome.terminal_events,
+                            );
+                            pane.dirty = true;
+                            self.panes.insert(key, pane);
+                            outcome.dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
                 outcome.stream_closed = Some(action);
             }
@@ -933,7 +1270,7 @@ impl PaneStore {
         let active_keys: Vec<BlockKey> = self
             .panes
             .iter()
-            .filter(|&(_, p)| p.decoder.is_some())
+            .filter(|&(_, p)| p.is_decoding_background())
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -944,15 +1281,18 @@ impl PaneStore {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let Some(pane) = self.panes.get_mut(&key) else {
-                continue;
-            };
-            let Some(decoder) = pane.decoder.as_mut() else {
-                continue;
+            let step_res = {
+                let Some(pane) = self.panes.get_mut(&key) else {
+                    continue;
+                };
+                let PaneLifecycle::DecodingBackground { decoder, .. } = &mut pane.lifecycle else {
+                    continue;
+                };
+                summary.panes_stepped += 1;
+                decoder.step_background(remaining)?
             };
 
-            summary.panes_stepped += 1;
-            match decoder.step_background(remaining)? {
+            match step_res {
                 BackgroundStep::NeedMoreData => {}
                 BackgroundStep::Progress {
                     pages_decoded,
@@ -967,7 +1307,9 @@ impl PaneStore {
                     summary.image_bytes += image_bytes;
                     summary.more_pending |= more_buffered;
                     if pages_decoded > 0 || rows_prepended > 0 || images_decoded > 0 {
-                        pane.dirty = true;
+                        if let Some(pane) = self.panes.get_mut(&key) {
+                            pane.dirty = true;
+                        }
                         summary.dirty_panes.push(key);
                     }
                 }
@@ -984,22 +1326,28 @@ impl PaneStore {
                     summary.rows_prepended += rows_prepended;
                     summary.images_decoded += images_decoded;
                     summary.image_bytes += image_bytes;
-                    pane.decoder = None;
-                    pane.snapshot_complete = true;
 
-                    let mut events = Vec::new();
-                    flush_post_finish_bytes(&key, pane, &trailing_bytes, workspace, &mut events);
-                    if !events.is_empty() {
-                        summary.terminal_events.push((key.clone(), events));
+                    if let Some(pane) = self.panes.remove(&key) {
+                        let mut events = Vec::new();
+                        let (mut pane, _) = pane.into_live_from_background(
+                            &key,
+                            &trailing_bytes,
+                            workspace,
+                            &mut events,
+                        );
+                        if !events.is_empty() {
+                            summary.terminal_events.push((key.clone(), events));
+                        }
+                        pane.dirty = true;
+                        self.panes.insert(key.clone(), pane);
                     }
-                    pane.dirty = true;
                     summary.dirty_panes.push(key);
                 }
             }
         }
 
         if !summary.more_pending {
-            summary.more_pending = self.panes.values().any(|p| p.decoder.is_some());
+            summary.more_pending = self.has_pending_snapshots();
         }
         Ok(summary)
     }
@@ -1020,10 +1368,17 @@ impl PaneStore {
         renderer: &mut GpuRenderer,
         draw_list: &mut DrawList,
     ) -> Result<Option<PaneRenderResult>, PaneStoreError> {
-        self.render_pane_with_cursor_override(key, viewport, overscan, renderer, draw_list, None)
+        self.render_pane_with_cursor_override(
+            key,
+            viewport,
+            overscan,
+            renderer,
+            draw_list,
+            CursorOverride::UseVtCursor,
+        )
     }
 
-    /// Same as [`Self::render_pane`], allowing an optional Copy Mode cursor override.
+    /// Same as [`Self::render_pane`], allowing an explicit Copy Mode [`CursorOverride`].
     pub fn render_pane_with_cursor_override(
         &mut self,
         key: &BlockKey,
@@ -1031,51 +1386,43 @@ impl PaneStore {
         overscan: Overscan,
         renderer: &mut GpuRenderer,
         draw_list: &mut DrawList,
-        cursor_override: Option<TerminalCursor>,
+        cursor_override: CursorOverride,
     ) -> Result<Option<PaneRenderResult>, PaneStoreError> {
         let Some(pane) = self.panes.get_mut(key) else {
             return Ok(None);
         };
-        let Some(term) = pane.terminal.clone() else {
+        let Some(term) = pane.terminal().cloned() else {
             return Ok(None);
         };
 
         let held = term.is_render_held();
         let mut program_bg_changed = false;
         if !held || !pane.has_rendered_once {
-            // Phase 1: microsecond terminal lock.
-            let snap = pane.render_state.begin_update(&term, overscan)?;
-            // Phase 2: completely lock-free row/color/cursor/placement resolution.
-            pane.render_state.end_update()?;
+            // Two-phase typestate update: microsecond terminal lock then lock-free resolution.
+            let snap = pane.render_state.start_update(&term, overscan)?.finish()?;
             pane.last_update_snapshot = snap;
             pane.has_rendered_once = true;
-            if pane.program_bg_dirty
+            if pane.program_bg.is_dirty()
                 && let Ok(new_pbg) = pane
                     .render_state
                     .sample_program_bg(term.is_alternate_screen())
             {
-                if new_pbg != pane.program_bg {
-                    pane.program_bg = new_pbg;
-                    program_bg_changed = true;
-                }
-                pane.program_bg_dirty = false;
+                program_bg_changed = pane.program_bg.update_clean(new_pbg);
             }
         }
 
-        // `wgpu::Queue` is an inexpensive `Arc`-backed handle; clone it to pass alongside `atlas_mut`.
+        // `wgpu::Queue` is an inexpensive `Arc`-backed handle; clone it to pass alongside `with_atlas`.
         let queue = renderer.queue().clone();
-        let stats = {
-            let mut atlas = renderer.atlas_mut();
-            pane.pane_cache
-                .build_from_vt_render_state_with_cursor_override(
-                    &mut pane.render_state,
-                    viewport,
-                    &mut atlas,
-                    &queue,
-                    draw_list,
-                    cursor_override,
-                )?
-        };
+        let stats = renderer.with_atlas(|atlas| {
+            pane.pane_cache.build_from_vt_render_state_with_cursor(
+                &mut pane.render_state,
+                viewport,
+                atlas,
+                &queue,
+                draw_list,
+                cursor_override,
+            )
+        })?;
 
         let (kitty_placements, kitty_uploads) =
             emit_kitty_placements_with_renderer(pane, &term, viewport, renderer, draw_list)?;
@@ -1119,11 +1466,11 @@ impl PaneStore {
             atlas,
             image_cache,
             draw_list,
-            None,
+            CursorOverride::UseVtCursor,
         )
     }
 
-    /// Lower-level variant of [`Self::render_pane_parts`] with an optional Copy Mode cursor override.
+    /// Lower-level variant of [`Self::render_pane_parts`] with an explicit Copy Mode [`CursorOverride`].
     #[allow(clippy::too_many_arguments)]
     pub fn render_pane_parts_with_cursor_override(
         &mut self,
@@ -1135,45 +1482,38 @@ impl PaneStore {
         atlas: &mut GlyphAtlas,
         image_cache: &mut ImageTextureCache,
         draw_list: &mut DrawList,
-        cursor_override: Option<TerminalCursor>,
+        cursor_override: CursorOverride,
     ) -> Result<Option<PaneRenderResult>, PaneStoreError> {
         let Some(pane) = self.panes.get_mut(key) else {
             return Ok(None);
         };
-        let Some(term) = pane.terminal.clone() else {
+        let Some(term) = pane.terminal().cloned() else {
             return Ok(None);
         };
 
         let held = term.is_render_held();
         let mut program_bg_changed = false;
         if !held || !pane.has_rendered_once {
-            let snap = pane.render_state.begin_update(&term, overscan)?;
-            pane.render_state.end_update()?;
+            let snap = pane.render_state.start_update(&term, overscan)?.finish()?;
             pane.last_update_snapshot = snap;
             pane.has_rendered_once = true;
-            if pane.program_bg_dirty
+            if pane.program_bg.is_dirty()
                 && let Ok(new_pbg) = pane
                     .render_state
                     .sample_program_bg(term.is_alternate_screen())
             {
-                if new_pbg != pane.program_bg {
-                    pane.program_bg = new_pbg;
-                    program_bg_changed = true;
-                }
-                pane.program_bg_dirty = false;
+                program_bg_changed = pane.program_bg.update_clean(new_pbg);
             }
         }
 
-        let stats = pane
-            .pane_cache
-            .build_from_vt_render_state_with_cursor_override(
-                &mut pane.render_state,
-                viewport,
-                atlas,
-                queue,
-                draw_list,
-                cursor_override,
-            )?;
+        let stats = pane.pane_cache.build_from_vt_render_state_with_cursor(
+            &mut pane.render_state,
+            viewport,
+            atlas,
+            queue,
+            draw_list,
+            cursor_override,
+        )?;
 
         let (kitty_placements, kitty_uploads) = emit_kitty_placements_with_parts(
             pane,
@@ -1207,10 +1547,10 @@ impl PaneStore {
     pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
         for pane in self.panes.values_mut() {
-            let Some(term) = pane.terminal.as_ref() else {
+            let Some(term) = pane.terminal().cloned() else {
                 continue;
             };
-            if let Ok(Some(next_ms)) = vt_engine::tick_kitty_animations(term, now_ms) {
+            if let Ok(Some(next_ms)) = vt_engine::tick_kitty_animations(&term, now_ms) {
                 pane.dirty = true;
                 earliest = Some(earliest.map_or(next_ms, |prev| prev.min(next_ms)));
             }
@@ -1234,8 +1574,8 @@ impl PaneStore {
         let mut mode_2031_reports = Vec::new();
         for (key, pane) in &mut self.panes {
             pane.pane_cache.clear();
-            pane.program_bg_dirty = true;
-            let Some(term) = pane.terminal.as_ref() else {
+            pane.program_bg.mark_dirty();
+            let Some(term) = pane.terminal().cloned() else {
                 continue;
             };
             if let Err(err) = term.set_theme(&self.active_theme) {
@@ -1372,7 +1712,7 @@ impl PaneStore {
         geometry: MouseGeometry,
     ) -> Result<Option<Vec<u8>>, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal().cloned() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
 
@@ -1381,7 +1721,7 @@ impl PaneStore {
             return Ok(None);
         }
 
-        pane.mouse_encoder.sync_from_terminal(term);
+        pane.mouse_encoder.sync_from_terminal(&term);
         pane.mouse_encoder.set_geometry(geometry);
         match input.action {
             MouseAction::Press => pane.mouse_encoder.set_any_button_pressed(true),
@@ -1389,10 +1729,11 @@ impl PaneStore {
             MouseAction::Motion => {}
         }
 
+        let Some(validated) = (*input).into_validated() else {
+            return Ok(None);
+        };
         let mut out = Vec::with_capacity(32);
-        let encoded = pane
-            .mouse_encoder
-            .encode_with_shift_bypass(input, mode, &mut out)?;
+        let encoded = pane.mouse_encoder.encode_event(&validated, &mut out)?;
         if encoded && !out.is_empty() {
             Ok(Some(out))
         } else {
@@ -1415,12 +1756,10 @@ impl PaneStore {
         time_ns: u64,
     ) -> Result<bool, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        if let Some(term) = pane.terminal.as_ref() {
-            term.clear_render_hold();
-        }
-        let Some(gesture) = pane.selection_gesture.as_mut() else {
+        let Some((term, gesture)) = pane.terminal_and_gesture_mut() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
+        term.clear_render_hold();
         let installed = gesture.press(col, row, px_x, px_y, time_ns)?;
         pane.dirty = true;
         Ok(installed)
@@ -1439,7 +1778,7 @@ impl PaneStore {
         rectangle: bool,
     ) -> Result<bool, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(gesture) = pane.selection_gesture.as_mut() else {
+        let Some(gesture) = pane.selection_gesture_mut() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         let changed = gesture.drag(col, row, px_x, px_y, geometry, rectangle)?;
@@ -1456,7 +1795,7 @@ impl PaneStore {
         cell: Option<(u16, u32)>,
     ) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(gesture) = pane.selection_gesture.as_mut() else {
+        let Some(gesture) = pane.selection_gesture_mut() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         gesture.release(cell)?;
@@ -1467,7 +1806,7 @@ impl PaneStore {
     /// Selects all text in the active screen and scrollback.
     pub fn select_all(&mut self, key: &BlockKey) -> Result<bool, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         let selected = vt_engine::select_all(term)?;
@@ -1480,7 +1819,7 @@ impl PaneStore {
     /// Clears any active selection on the pane.
     pub fn clear_selection(&mut self, key: &BlockKey) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         vt_engine::clear_selection(term)?;
@@ -1576,22 +1915,31 @@ impl PaneStore {
         vt_engine::kitty_placement_at(&pane.kitty_placements_scratch, col, row)
     }
 
-    /// Reads decoded RGBA8 pixel data for a Kitty graphics `image_id` from a ready pane.
-    pub fn read_kitty_image(
+    /// Reads `(screen, generation)`-verified RGBA8 pixel data for a captured Kitty placement.
+    pub fn read_kitty_image_for_placement(
         &self,
         key: &BlockKey,
-        image_id: u32,
+        placement: &VtKittyPlacement,
     ) -> Result<Option<vt_engine::KittyImagePixels>, PaneStoreError> {
-        let term = self.ready_terminal(key)?;
-        Ok(vt_engine::read_kitty_image(term, image_id)?)
+        let pane = self
+            .panes
+            .get(key)
+            .ok_or_else(|| PaneStoreError::PaneNotFound(key.clone()))?;
+        let term = pane
+            .terminal()
+            .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))?;
+        Ok(vt_engine::read_kitty_image_for_placement(
+            term,
+            &pane.render_state,
+            placement,
+        )?)
     }
 
     /// Returns the OSC 7 working directory reported by the pane's terminal, if any.
     pub fn pwd(&self, key: &BlockKey) -> Option<String> {
         self.panes
             .get(key)?
-            .terminal
-            .as_ref()?
+            .terminal()?
             .pwd()
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -1629,15 +1977,28 @@ impl PaneStore {
         let pane = self.ready_pane_mut(key)?;
         let (accum, at_top, at_bottom) = scroll_wheel_px_inner(pane, delta_y_px, cell_height_px)?;
         if (at_top && delta_y_px > 0.0) || (at_bottom && delta_y_px < 0.0) {
-            pane.scroll_velocity_px_per_sec = 0.0;
+            pane.scroll_inertia = ScrollInertia::Idle;
         } else if delta_y_px.abs() > 0.01 {
-            if pane.scroll_velocity_px_per_sec != 0.0
-                && delta_y_px.signum() != pane.scroll_velocity_px_per_sec.signum()
-            {
-                pane.scroll_velocity_px_per_sec = 0.0;
-            }
-            pane.scroll_velocity_px_per_sec =
-                (pane.scroll_velocity_px_per_sec * 0.45 + delta_y_px * 11.0).clamp(-4800.0, 4800.0);
+            let prev_vel = match pane.scroll_inertia {
+                ScrollInertia::Idle => 0.0,
+                ScrollInertia::Coasting {
+                    velocity_px_per_sec,
+                } => {
+                    if delta_y_px.signum() != velocity_px_per_sec.signum() {
+                        0.0
+                    } else {
+                        velocity_px_per_sec
+                    }
+                }
+            };
+            let next_vel = (prev_vel * 0.45 + delta_y_px * 11.0).clamp(-4800.0, 4800.0);
+            pane.scroll_inertia = if next_vel.abs() >= SCROLL_INERTIA_STOP_THRESHOLD_PX_PER_SEC {
+                ScrollInertia::Coasting {
+                    velocity_px_per_sec: next_vel,
+                }
+            } else {
+                ScrollInertia::Idle
+            };
         }
         Ok(accum)
     }
@@ -1652,29 +2013,36 @@ impl PaneStore {
         let decay = (-10.5_f32 * dt).exp();
         let mut stepped = false;
         for pane in self.panes.values_mut() {
-            if pane.scroll_velocity_px_per_sec.abs() < 12.0 {
-                pane.scroll_velocity_px_per_sec = 0.0;
+            let ScrollInertia::Coasting {
+                velocity_px_per_sec,
+            } = pane.scroll_inertia
+            else {
                 continue;
-            }
-            let step_px = pane.scroll_velocity_px_per_sec * dt;
+            };
+            let step_px = velocity_px_per_sec * dt;
             let cell_h = pane.scroll_cell_height_px.max(1.0);
             match scroll_wheel_px_inner(pane, step_px, cell_h) {
                 Ok((_, at_top, at_bottom)) => {
-                    if (at_top && pane.scroll_velocity_px_per_sec > 0.0)
-                        || (at_bottom && pane.scroll_velocity_px_per_sec < 0.0)
+                    if (at_top && velocity_px_per_sec > 0.0)
+                        || (at_bottom && velocity_px_per_sec < 0.0)
                     {
-                        pane.scroll_velocity_px_per_sec = 0.0;
+                        pane.scroll_inertia = ScrollInertia::Idle;
                         pane.scroll_accum_px = 0.0;
                     } else {
-                        pane.scroll_velocity_px_per_sec *= decay;
-                        if pane.scroll_velocity_px_per_sec.abs() < 12.0 {
-                            pane.scroll_velocity_px_per_sec = 0.0;
-                        }
+                        let next_vel = velocity_px_per_sec * decay;
+                        pane.scroll_inertia =
+                            if next_vel.abs() < SCROLL_INERTIA_STOP_THRESHOLD_PX_PER_SEC {
+                                ScrollInertia::Idle
+                            } else {
+                                ScrollInertia::Coasting {
+                                    velocity_px_per_sec: next_vel,
+                                }
+                            };
                     }
                     stepped = true;
                 }
                 Err(_) => {
-                    pane.scroll_velocity_px_per_sec = 0.0;
+                    pane.scroll_inertia = ScrollInertia::Idle;
                 }
             }
         }
@@ -1685,13 +2053,13 @@ impl PaneStore {
     pub fn has_active_scroll_inertia(&self) -> bool {
         self.panes
             .values()
-            .any(|p| p.scroll_velocity_px_per_sec.abs() >= 12.0)
+            .any(|p| matches!(p.scroll_inertia, ScrollInertia::Coasting { .. }))
     }
 
     /// Immediately cancels any active smooth-scroll inertia velocity on `key`.
     pub fn cancel_scroll_inertia(&mut self, key: &BlockKey) {
         if let Some(pane) = self.panes.get_mut(key) {
-            pane.scroll_velocity_px_per_sec = 0.0;
+            pane.scroll_inertia = ScrollInertia::Idle;
         }
     }
 
@@ -1703,15 +2071,16 @@ impl PaneStore {
         scroll: ScrollViewport,
     ) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         term.scroll_viewport(scroll);
+        let at_bottom = term
+            .scrollbar()
+            .is_ok_and(|sb| sb.total <= sb.len || sb.offset.saturating_add(sb.len) >= sb.total);
         pane.scroll_accum_px = 0.0;
-        pane.scroll_velocity_px_per_sec = 0.0;
-        if let Ok(sb) = term.scrollbar()
-            && (sb.total <= sb.len || sb.offset.saturating_add(sb.len) >= sb.total)
-        {
+        pane.scroll_inertia = ScrollInertia::Idle;
+        if at_bottom {
             pane.unread_output_while_scrolled_up = false;
         }
         pane.dirty = true;
@@ -1738,13 +2107,15 @@ impl PaneStore {
         if pane.search.is_some() {
             return Ok(());
         }
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal().cloned() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
-        let mut search = TerminalSearch::new(term)?;
-        search.set_scroll_policy(SearchScroll::IfNeeded)?;
-        pane.search = Some(search);
-        pane.search_query.clear();
+        let mut searcher = TerminalSearch::new(&term)?;
+        searcher.set_scroll_policy(SearchScroll::IfNeeded)?;
+        pane.search = Some(ActiveSearch {
+            searcher,
+            query: String::new(),
+        });
         Ok(())
     }
 
@@ -1756,24 +2127,24 @@ impl PaneStore {
     ) -> Result<SearchSummary, PaneStoreError> {
         self.search_open(key)?;
         let pane = self.ready_pane_mut(key)?;
-        pane.search_query.clear();
-        pane.search_query.push_str(needle);
-
-        let Some(search) = pane.search.as_mut() else {
+        let Some(active) = pane.search.as_mut() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
-        search.set_needle(needle)?;
+        active.query.clear();
+        active.query.push_str(needle);
+        active.searcher.set_needle(needle)?;
         if !needle.is_empty() {
-            search.run()?;
+            active.searcher.run()?;
         }
-        let status = search.status()?;
-        let total_matches = search.total_matches()?;
-        let selected_index = search.selected_index()?;
-        let viewport_matches = search.viewport_matches()?;
+        let status = active.searcher.status()?;
+        let total_matches = active.searcher.total_matches()?;
+        let selected_index = active.searcher.selected_index()?;
+        let viewport_matches = active.searcher.viewport_matches()?;
+        let query = active.query.clone();
         pane.dirty = true;
 
         Ok(SearchSummary {
-            query: pane.search_query.clone(),
+            query,
             status,
             total_matches,
             selected_index,
@@ -1784,13 +2155,13 @@ impl PaneStore {
     /// Jumps selection/viewport to the next search match (older history).
     pub fn search_next(&mut self, key: &BlockKey) -> Result<bool, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(search) = pane.search.as_mut() else {
+        let Some(active) = pane.search.as_mut() else {
             return Ok(false);
         };
-        let moved = search.select_next()?;
+        let moved = active.searcher.select_next()?;
         if moved {
             pane.scroll_accum_px = 0.0;
-            pane.scroll_velocity_px_per_sec = 0.0;
+            pane.scroll_inertia = ScrollInertia::Idle;
             pane.dirty = true;
         }
         Ok(moved)
@@ -1799,13 +2170,13 @@ impl PaneStore {
     /// Jumps selection/viewport to the previous search match (newer output).
     pub fn search_prev(&mut self, key: &BlockKey) -> Result<bool, PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(search) = pane.search.as_mut() else {
+        let Some(active) = pane.search.as_mut() else {
             return Ok(false);
         };
-        let moved = search.select_prev()?;
+        let moved = active.searcher.select_prev()?;
         if moved {
             pane.scroll_accum_px = 0.0;
-            pane.scroll_velocity_px_per_sec = 0.0;
+            pane.scroll_inertia = ScrollInertia::Idle;
             pane.dirty = true;
         }
         Ok(moved)
@@ -1815,7 +2186,6 @@ impl PaneStore {
     pub fn search_close(&mut self, key: &BlockKey) {
         if let Some(pane) = self.panes.get_mut(key) {
             pane.search = None;
-            pane.search_query.clear();
             pane.dirty = true;
         }
     }
@@ -1826,13 +2196,10 @@ impl PaneStore {
         key: &BlockKey,
     ) -> Result<Option<(ScreenPoint, ScreenPoint)>, PaneStoreError> {
         let pane = self.ready_pane(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(active) = pane.search.as_ref() else {
             return Ok(None);
         };
-        let Some(search) = pane.search.as_ref() else {
-            return Ok(None);
-        };
-        Ok(search.selected_match_screen_range(term)?)
+        Ok(active.searcher.selected_match_range()?)
     }
 
     // -----------------------------------------------------------------------
@@ -1845,7 +2212,7 @@ impl PaneStore {
         key: &BlockKey,
     ) -> Option<(ScreenPoint, u16, u32, Scrollbar)> {
         let pane = self.panes.get(key)?;
-        let term = pane.terminal.as_ref()?;
+        let term = pane.terminal()?;
         let (cols, total_rows) = vt_engine::screen_row_bounds(term).ok()?;
         let sb = term.scrollbar().ok()?;
         let mut cursor_col = 0u16;
@@ -1871,7 +2238,7 @@ impl PaneStore {
     /// Returns `(cols, total_rows, scrollbar)` for an active Copy Mode pane.
     pub fn copy_mode_screen_bounds(&self, key: &BlockKey) -> Option<(u16, u32, Scrollbar)> {
         let pane = self.panes.get(key)?;
-        let term = pane.terminal.as_ref()?;
+        let term = pane.terminal()?;
         let (cols, total_rows) = vt_engine::screen_row_bounds(term).ok()?;
         let sb = term.scrollbar().ok()?;
         Some((cols, total_rows, sb))
@@ -1885,7 +2252,7 @@ impl PaneStore {
         mode: SelectionMode,
     ) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         vt_engine::select_range(term, anchor, cursor, mode)?;
@@ -1895,7 +2262,7 @@ impl PaneStore {
 
     pub fn copy_mode_clear_selection(&mut self, key: &BlockKey) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         vt_engine::clear_selection(term)?;
@@ -1908,7 +2275,7 @@ impl PaneStore {
         key: &BlockKey,
     ) -> Result<Option<String>, PaneStoreError> {
         let pane = self.ready_pane(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         Ok(vt_engine::selection_text(term, true, true)?)
@@ -1920,7 +2287,7 @@ impl PaneStore {
         screen_row: u32,
     ) -> Result<u16, PaneStoreError> {
         let pane = self.ready_pane(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         Ok(vt_engine::screen_first_non_blank_col(term, screen_row)?)
@@ -1932,7 +2299,7 @@ impl PaneStore {
         screen_row: u32,
     ) -> Result<u16, PaneStoreError> {
         let pane = self.ready_pane(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         Ok(vt_engine::screen_line_end_col(term, screen_row)?)
@@ -1945,7 +2312,7 @@ impl PaneStore {
         motion: WordMotion,
     ) -> Result<ScreenPoint, PaneStoreError> {
         let pane = self.ready_pane(key)?;
-        let Some(term) = pane.terminal.as_ref() else {
+        let Some(term) = pane.terminal() else {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         };
         Ok(vt_engine::screen_word_motion(term, from, motion)?)
@@ -1955,8 +2322,43 @@ impl PaneStore {
     pub fn active_stream_count_for_host(&self, host_id: &str) -> usize {
         self.panes
             .iter()
-            .filter(|(k, p)| k.host_id == host_id && p.terminal.is_some())
+            .filter(|(k, p)| k.host_id == host_id && p.is_ready())
             .count()
+    }
+
+    /// Snapshot of per-pane lifecycle state matching `formal/app/PaneLifecycleAndBridge.tla`.
+    #[cfg(test)]
+    pub fn conform_pane_state(&self, key: &BlockKey) -> serde_json::Value {
+        match self.panes.get(key) {
+            // Leave `paneUid` unconstrained when absent because `PaneLifecycleAndBridge.tla`
+            // keeps `UNCHANGED paneUid` across `UiProcessClosed` / `UiBlockClosed`.
+            None => serde_json::json!({
+                "paneExists": false,
+                "hasDecoder": false,
+                "hasTerminal": false,
+                "deferredLiveCount": 0,
+            }),
+            Some(pane) => {
+                let deferred_live = match &pane.lifecycle {
+                    PaneLifecycle::DecodingPreReady {
+                        deferred_live_chunks,
+                        ..
+                    }
+                    | PaneLifecycle::DecodingBackground {
+                        deferred_live_chunks,
+                        ..
+                    } => deferred_live_chunks.len(),
+                    PaneLifecycle::Live { .. } => 0,
+                };
+                serde_json::json!({
+                    "paneExists": true,
+                    "hasDecoder": pane.has_decoder(),
+                    "hasTerminal": pane.is_ready(),
+                    "paneUid": pane.pane_uid,
+                    "deferredLiveCount": deferred_live,
+                })
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2000,8 +2402,7 @@ impl PaneStore {
             .panes
             .get(key)
             .ok_or_else(|| PaneStoreError::PaneNotFound(key.clone()))?;
-        pane.terminal
-            .as_ref()
+        pane.terminal()
             .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))
     }
 
@@ -2010,7 +2411,7 @@ impl PaneStore {
             .panes
             .get(key)
             .ok_or_else(|| PaneStoreError::PaneNotFound(key.clone()))?;
-        if pane.terminal.is_none() {
+        if !pane.is_ready() {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         }
         Ok(pane)
@@ -2021,7 +2422,7 @@ impl PaneStore {
             .panes
             .get_mut(key)
             .ok_or_else(|| PaneStoreError::PaneNotFound(key.clone()))?;
-        if pane.terminal.is_none() {
+        if !pane.is_ready() {
             return Err(PaneStoreError::PaneNotReady(key.clone()));
         }
         Ok(pane)
@@ -2048,12 +2449,9 @@ impl PaneStore {
     ) -> Result<(), PaneStoreError> {
         let uid = self.alloc_pane_uid();
         let cfg = self.terminal_config(key, None);
-        let mut pane = PaneRuntime::new(uid, key.clone(), cfg.clone())?;
         let term = Terminal::new(cols, rows, cfg)?;
         term.resize(cols, rows, 10, 20)?;
-        pane.decoder = None;
-        pane.terminal = Some(term);
-        pane.dirty = true;
+        let pane = PaneRuntime::from_terminal(uid, key.clone(), term)?;
         self.panes.insert(key.clone(), pane);
         Ok(())
     }
@@ -2065,11 +2463,11 @@ impl PaneStore {
         bytes: &[u8],
     ) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        if let Some(term) = pane.terminal.as_ref() {
+        if let Some(term) = pane.terminal() {
             term.write(bytes);
         }
         update_unread_on_write(pane, !bytes.is_empty());
-        pane.program_bg_dirty = true;
+        pane.program_bg.mark_dirty();
         pane.dirty = true;
         Ok(())
     }
@@ -2082,7 +2480,7 @@ impl PaneStore {
         rows: u16,
     ) -> Result<(), PaneStoreError> {
         let pane = self.ready_pane_mut(key)?;
-        if let Some(term) = pane.terminal.as_ref() {
+        if let Some(term) = pane.terminal() {
             term.resize(cols, rows, 10, 20)?;
         }
         pane.dirty = true;
@@ -2091,7 +2489,7 @@ impl PaneStore {
 }
 
 fn update_unread_on_write(pane: &mut PaneRuntime, non_empty: bool) {
-    let Some(term) = pane.terminal.as_ref() else {
+    let Some(term) = pane.terminal() else {
         return;
     };
     if term.is_alternate_screen() {
@@ -2113,7 +2511,7 @@ fn scroll_wheel_px_inner(
     delta_y_px: f32,
     cell_height_px: f32,
 ) -> Result<(f32, bool, bool), PaneStoreError> {
-    let Some(term) = pane.terminal.as_ref() else {
+    let Some(term) = pane.terminal().cloned() else {
         return Err(PaneStoreError::PaneNotReady(pane.key.clone()));
     };
 
@@ -2152,29 +2550,6 @@ fn scroll_wheel_px_inner(
     Ok((pane.scroll_accum_px, at_top, at_bottom))
 }
 
-fn flush_post_finish_bytes(
-    key: &BlockKey,
-    pane: &mut PaneRuntime,
-    trailing_bytes: &[u8],
-    workspace: &mut WorkspaceState,
-    out_events: &mut Vec<TerminalEvent>,
-) {
-    let Some(term) = pane.terminal.as_ref() else {
-        return;
-    };
-    if !trailing_bytes.is_empty() {
-        term.write(trailing_bytes);
-    }
-    for queued in pane.deferred_live_chunks.drain(..) {
-        term.write(&queued);
-    }
-    let events = term.drain_events();
-    if !events.is_empty() {
-        sync_terminal_events_to_workspace(key, &events, workspace, pane);
-        out_events.extend(events);
-    }
-}
-
 fn sync_initial_metadata_to_workspace(
     key: &BlockKey,
     terminal: &Terminal,
@@ -2186,7 +2561,9 @@ fn sync_initial_metadata_to_workspace(
     )) else {
         return;
     };
-    let blk = session.blocks.entry(key.block_id.clone()).or_default();
+    let Some(blk) = session.blocks.get_mut(&key.block_id) else {
+        return;
+    };
     if let Ok(title) = terminal.title()
         && !title.is_empty()
     {
@@ -2214,8 +2591,9 @@ fn sync_terminal_events_to_workspace(
     for ev in events {
         match ev {
             TerminalEvent::TitleChanged(title) => {
-                if let Some(session) = workspace.session_mut(&session_key) {
-                    let blk = session.blocks.entry(key.block_id.clone()).or_default();
+                if let Some(session) = workspace.session_mut(&session_key)
+                    && let Some(blk) = session.blocks.get_mut(&key.block_id)
+                {
                     blk.title = if title.is_empty() {
                         None
                     } else {
@@ -2224,8 +2602,9 @@ fn sync_terminal_events_to_workspace(
                 }
             }
             TerminalEvent::PwdChanged(pwd) => {
-                if let Some(session) = workspace.session_mut(&session_key) {
-                    let blk = session.blocks.entry(key.block_id.clone()).or_default();
+                if let Some(session) = workspace.session_mut(&session_key)
+                    && let Some(blk) = session.blocks.get_mut(&key.block_id)
+                {
                     blk.pwd = if pwd.is_empty() {
                         None
                     } else {
@@ -2234,15 +2613,17 @@ fn sync_terminal_events_to_workspace(
                 }
             }
             TerminalEvent::Bell => {
-                if let Some(session) = workspace.session_mut(&session_key) {
-                    let blk = session.blocks.entry(key.block_id.clone()).or_default();
+                if let Some(session) = workspace.session_mut(&session_key)
+                    && let Some(blk) = session.blocks.get_mut(&key.block_id)
+                {
                     blk.has_bell = true;
                 }
             }
             TerminalEvent::RexApc(RexControlApc::ChildExited { exit_code }) => {
                 pane.last_exited_code = Some(*exit_code);
-                if let Some(session) = workspace.session_mut(&session_key) {
-                    let blk = session.blocks.entry(key.block_id.clone()).or_default();
+                if let Some(session) = workspace.session_mut(&session_key)
+                    && let Some(blk) = session.blocks.get_mut(&key.block_id)
+                {
                     blk.exited_code = Some(*exit_code);
                 }
             }
@@ -2519,8 +2900,11 @@ fn emit_kitty_placements_with_renderer(
         };
 
         let gpu_id = compose_kitty_image_id(pane.pane_uid, p.image_id);
-        let has_gen = renderer.images().has_generation(gpu_id, p.generation);
-        if !has_gen && let Some(pixels) = vt_engine::read_kitty_image(term, p.image_id)? {
+        let has_gen = renderer.with_images(|imgs| imgs.has_generation(gpu_id, p.generation));
+        if !has_gen
+            && let Some(pixels) =
+                vt_engine::read_kitty_image_for_placement(term, &pane.render_state, p)?
+        {
             let uploaded = renderer.upload_image(ImageUpload {
                 id: gpu_id,
                 generation: pixels.generation,
@@ -2534,7 +2918,7 @@ fn emit_kitty_placements_with_renderer(
             }
         }
 
-        let dims = renderer.images().get(gpu_id).map(|c| (c.width, c.height));
+        let dims = renderer.with_images(|imgs| imgs.get(gpu_id).map(|c| (c.width, c.height)));
         if let Some((w, h)) = dims {
             pane.gpu_placements_scratch.push(convert_kitty_placement(
                 p, gpu_id, w, h, viewport, scale, &clip_ctx, clip_rect,
@@ -2577,7 +2961,8 @@ fn emit_kitty_placements_with_parts(
 
         let gpu_id = compose_kitty_image_id(pane.pane_uid, p.image_id);
         if !image_cache.has_generation(gpu_id, p.generation)
-            && let Some(pixels) = vt_engine::read_kitty_image(term, p.image_id)?
+            && let Some(pixels) =
+                vt_engine::read_kitty_image_for_placement(term, &pane.render_state, p)?
         {
             let uploaded = image_cache.upload_or_update(
                 device,
@@ -2676,6 +3061,44 @@ fn convert_kitty_placement(
         opacity: viewport.dim_alpha.clamp(0.0, 1.0),
         corner_radius: 0.0,
         clip_rect,
+    }
+}
+
+/// Test-only JSONL trace recorder emitting observations matching
+/// `formal/app/PaneLifecycleAndBridge.tla`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct PaneLifecycleConformTrace {
+    lines: Vec<String>,
+}
+
+#[cfg(test)]
+impl PaneLifecycleConformTrace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_init(&mut self, store: &PaneStore, key: &BlockKey) {
+        let obs = serde_json::json!({
+            "state": store.conform_pane_state(key),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn record_action(&mut self, action: &str, store: &PaneStore, key: &BlockKey) {
+        let obs = serde_json::json!({
+            "action": action,
+            "state": store.conform_pane_state(key),
+        });
+        self.lines.push(obs.to_string());
+    }
+
+    pub fn to_jsonl(&self) -> String {
+        let mut out = self.lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -2916,7 +3339,7 @@ mod tests {
         // 5. Render via headless GpuRenderer and confirm glyphs + Kitty GPU texture upload!
         let _gpu_guard = crate::lock_headless_gpu_test();
         let mut renderer = GpuRenderer::new_headless(GpuConfig::default()).expect("headless GPU");
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+        let metrics = renderer.with_atlas(|a| a.measure_monospace_cell(14.0, 1.0));
         let vp = build_terminal_viewport(
             Rect::new(
                 0.0,
@@ -3071,13 +3494,11 @@ mod tests {
         store.search_close(&key);
 
         // 10. Evicting the session cleans up its Kitty Graphics textures from ImageTextureCache!
-        assert_eq!(renderer.images().len(), 1);
-        let evicted = {
-            let mut images = renderer.images_mut();
-            store.evict_session(LOCAL_HOST_ID, "sess-1", Some(&mut images))
-        };
+        assert_eq!(renderer.with_images(|images| images.len()), 1);
+        let evicted = renderer
+            .with_images(|images| store.evict_session(LOCAL_HOST_ID, "sess-1", Some(images)));
         assert_eq!(evicted, 1);
-        assert_eq!(renderer.images().len(), 0);
+        assert_eq!(renderer.with_images(|images| images.len()), 0);
     }
 
     #[tokio::test]
@@ -3338,9 +3759,7 @@ mod tests {
         let scale = 2.0f32;
         let font_size = 13.5f32;
         let pad = 16.0f32;
-        let metrics = renderer
-            .atlas_mut()
-            .measure_monospace_cell(font_size, scale);
+        let metrics = renderer.with_atlas(|a| a.measure_monospace_cell(font_size, scale));
 
         let logical_w = (f32::from(cols) * metrics.cell_width + pad * 2.0).clamp(640.0, 1600.0);
         let logical_h = (f32::from(rows) * metrics.cell_height + pad * 2.0).clamp(400.0, 1080.0);
@@ -3362,7 +3781,7 @@ mod tests {
 
         let mut draw_list = DrawList::new(phys_w, phys_h, scale);
         draw_list.set_clear_color(viewport.default_bg);
-        draw_list.set_light_mode(!theme.is_dark);
+        draw_list.set_light_mode(!theme.is_dark());
 
         let render_res = pane_store
             .render_pane(
@@ -3564,7 +3983,7 @@ mod tests {
 
         // Simulate a 2x Retina Mac owning the terminal (`cell_w=20px, cell_h=40px`).
         if let Some(pane) = store.panes.get(&key)
-            && let Some(term) = pane.terminal.as_ref()
+            && let Some(term) = pane.terminal()
         {
             term.resize(80, 24, 20, 40).unwrap();
         }
@@ -3709,7 +4128,7 @@ mod tests {
         let key = BlockKey::new(LOCAL_HOST_ID, "session:test", "block:dirty");
         store.create_local_test_pane(&key, 40, 6).expect("pane");
 
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+        let metrics = renderer.with_atlas(|a| a.measure_monospace_cell(14.0, 1.0));
         let vp_rect = Rect::new(0.0, 0.0, 400.0, 160.0);
         let viewport = build_terminal_viewport(
             vp_rect,
@@ -3789,6 +4208,295 @@ mod tests {
             res3.stats.rebuilt_rows >= 1 && res3.stats.glyphs >= 16,
             "expected incremental typing on same row to render all glyphs, got {:?}",
             res3.stats
+        );
+    }
+
+    #[test]
+    fn closed_before_ready_removes_pane_and_prevents_zombie_resurrection() {
+        let mut workspace = WorkspaceState::new(4);
+        let mut host = HostEntry::new(LOCAL_HOST_ID, "Local", RexEndpoint::discover_default());
+        host.sessions.insert(
+            "sess-1".into(),
+            SessionEntry::new(SessionSummary {
+                session_id: "sess-1".into(),
+                label: "Test".into(),
+            }),
+        );
+        workspace.add_host(host);
+
+        let key = BlockKey::new(LOCAL_HOST_ID, "sess-1", "blk-close");
+        let mut store = PaneStore::new().expect("store");
+        let mut trace = PaneLifecycleConformTrace::new();
+
+        // Opened puts pane into DecodingPreReady.
+        store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-close".into(),
+                    kind: DataStreamEventKind::Opened {
+                        welcome: DataWelcome {
+                            reconnect_token: DataReconnectToken::from_bytes([1u8; 16]),
+                            resume_ttl_ms: 30_000,
+                            channel_nonce: 42,
+                        },
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("Opened");
+        trace.record_init(&store, &key);
+        assert!(store.contains(&key));
+        assert!(!store.is_ready(&key));
+        assert!(matches!(
+            store.get(&key).unwrap().lifecycle(),
+            PaneLifecycle::DecodingPreReady { .. }
+        ));
+
+        // Closed before READY removes the pane cleanly (no dead (None, None) zombie!).
+        let closed = store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-close".into(),
+                    kind: DataStreamEventKind::Closed {
+                        action: DataCloseAction::BlockClosed,
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("Closed");
+        trace.record_action("UiProcessClosed", &store, &key);
+        assert_eq!(closed.stream_closed, Some(DataCloseAction::BlockClosed));
+        assert!(
+            !store.contains(&key),
+            "Closed before READY must remove pane instead of leaving a dead decoder zombie"
+        );
+
+        // Late LiveVtChunk / SnapshotChunk / RexApc for closed block must NOT resurrect pane.
+        let late_live = store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-close".into(),
+                    kind: DataStreamEventKind::LiveVtChunk {
+                        bytes: Bytes::from_static(b"zombie bytes"),
+                        bytes_received: 12,
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("late LiveVtChunk");
+        assert!(!late_live.dirty);
+        assert!(!store.contains(&key));
+
+        let late_reopen = store
+            .handle_data_stream_event_if_live(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-close".into(),
+                    kind: DataStreamEventKind::ReopenedFreshSnapshot {
+                        welcome: DataWelcome {
+                            reconnect_token: DataReconnectToken::from_bytes([2u8; 16]),
+                            resume_ttl_ms: 30_000,
+                            channel_nonce: 99,
+                        },
+                    },
+                },
+                &mut workspace,
+                false,
+            )
+            .expect("guarded reopen");
+        assert!(!late_reopen.dirty);
+        assert!(!store.contains(&key));
+        assert!(trace.to_jsonl().contains("\"UiProcessClosed\""));
+    }
+
+    #[test]
+    fn reopen_rotates_pane_uid_resets_exit_code_and_preserves_vt_order_during_bg_decode() {
+        let mut workspace = WorkspaceState::new(4);
+        let mut host = HostEntry::new(LOCAL_HOST_ID, "Local", RexEndpoint::discover_default());
+        host.sessions.insert(
+            "sess-1".into(),
+            SessionEntry::new(SessionSummary {
+                session_id: "sess-1".into(),
+                label: "Test".into(),
+            }),
+        );
+        workspace.add_host(host);
+        let key = BlockKey::new(LOCAL_HOST_ID, "sess-1", "blk-order");
+
+        // Build a snapshot with scrollback + trailing bytes appended after FINISH.
+        let src_term = Terminal::new(80, 24, TerminalConfig::default()).expect("src term");
+        for i in 0..40 {
+            src_term.write(format!("history-{i:02}\r\n").as_bytes());
+        }
+        let mut snap_with_trailing = src_term.encode_snapshot().expect("encode snapshot");
+        snap_with_trailing.extend_from_slice(b"FIRST-TRAILING ");
+
+        let mut store = PaneStore::new().expect("store");
+        store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-order".into(),
+                    kind: DataStreamEventKind::Opened {
+                        welcome: DataWelcome {
+                            reconnect_token: DataReconnectToken::from_bytes([3u8; 16]),
+                            resume_ttl_ms: 30_000,
+                            channel_nonce: 77,
+                        },
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("Opened");
+        let uid_before = store.get(&key).unwrap().pane_uid();
+
+        // Feed snapshot in small chunks until READY fires (entering DecodingBackground).
+        let mut idx = 0usize;
+        let mut ready = false;
+        while idx < snap_with_trailing.len() {
+            let end = (idx + 256).min(snap_with_trailing.len());
+            let out = store
+                .handle_data_stream_event(
+                    DataStreamEvent {
+                        host_id: LOCAL_HOST_ID.into(),
+                        session_id: "sess-1".into(),
+                        block_id: "blk-order".into(),
+                        kind: DataStreamEventKind::SnapshotChunk {
+                            bytes: Bytes::copy_from_slice(&snap_with_trailing[idx..end]),
+                            bytes_received: end as u64,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .expect("chunk");
+            idx = end;
+            if out.became_ready {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready);
+        assert!(store.get(&key).unwrap().is_decoding_background());
+
+        // A LiveVtChunk arriving while still in DecodingBackground MUST be buffered!
+        let mid_live = store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-order".into(),
+                    kind: DataStreamEventKind::LiveVtChunk {
+                        bytes: Bytes::from_static(b"SECOND-LIVE"),
+                        bytes_received: (snap_with_trailing.len() + 11) as u64,
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("mid-bg LiveVtChunk");
+        assert!(
+            !mid_live.dirty,
+            "LiveVtChunk during DecodingBackground must buffer behind trailing_bytes"
+        );
+
+        // Feed remaining snapshot bytes + trailing bytes, then complete background decode.
+        if idx < snap_with_trailing.len() {
+            store
+                .handle_data_stream_event(
+                    DataStreamEvent {
+                        host_id: LOCAL_HOST_ID.into(),
+                        session_id: "sess-1".into(),
+                        block_id: "blk-order".into(),
+                        kind: DataStreamEventKind::SnapshotChunk {
+                            bytes: Bytes::copy_from_slice(&snap_with_trailing[idx..]),
+                            bytes_received: snap_with_trailing.len() as u64,
+                        },
+                    },
+                    &mut workspace,
+                )
+                .expect("rest of snapshot");
+        }
+        while store.has_pending_snapshots() {
+            store
+                .step_background_snapshots(Duration::from_millis(5), &mut workspace)
+                .expect("step background");
+        }
+        assert!(matches!(
+            store.get(&key).unwrap().lifecycle(),
+            PaneLifecycle::Live { .. }
+        ));
+        let lines = store.viewport_text_lines(&key).expect("viewport lines");
+        let joined = lines.join("\n");
+        let pos_first = joined
+            .find("FIRST-TRAILING")
+            .expect("trailing bytes must be delivered");
+        let pos_second = joined
+            .find("SECOND-LIVE")
+            .expect("buffered live bytes must be delivered");
+        assert!(
+            pos_first < pos_second,
+            "trailing_bytes must precede buffered LiveVtChunk, got: {joined:?}"
+        );
+
+        // Record ChildExited, then reopen with fresh snapshot: uid rotates & exit code resets!
+        store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-order".into(),
+                    kind: DataStreamEventKind::RexApc(RexControlMessage::ChildExited {
+                        exit_code: 137,
+                    }),
+                },
+                &mut workspace,
+            )
+            .expect("ChildExited");
+        assert_eq!(store.get(&key).unwrap().last_exited_code(), Some(137));
+
+        store
+            .handle_data_stream_event(
+                DataStreamEvent {
+                    host_id: LOCAL_HOST_ID.into(),
+                    session_id: "sess-1".into(),
+                    block_id: "blk-order".into(),
+                    kind: DataStreamEventKind::ReopenedFreshSnapshot {
+                        welcome: DataWelcome {
+                            reconnect_token: DataReconnectToken::from_bytes([4u8; 16]),
+                            resume_ttl_ms: 30_000,
+                            channel_nonce: 88,
+                        },
+                    },
+                },
+                &mut workspace,
+            )
+            .expect("ReopenedFreshSnapshot");
+        let reopened = store.get(&key).unwrap();
+        assert_ne!(
+            reopened.pane_uid(),
+            uid_before,
+            "ReopenedFreshSnapshot must allocate fresh pane_uid to prevent stale Kitty texture hits"
+        );
+        assert_eq!(
+            reopened.last_exited_code(),
+            None,
+            "ReopenedFreshSnapshot must reset stale last_exited_code"
+        );
+
+        // create_local_test_pane must initialize SelectionGesture cleanly in Live state.
+        let sel_key = BlockKey::new(LOCAL_HOST_ID, "sess-1", "blk-sel");
+        store.create_local_test_pane(&sel_key, 40, 10).unwrap();
+        assert!(
+            store
+                .selection_press(&sel_key, 0, 0, 0.0, 0.0, 1_000)
+                .is_ok()
         );
     }
 }

@@ -125,7 +125,7 @@ fn registers_all_40_embedded_icons_and_translates_ui_to_vulkan_frame() {
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
-    let count = register_all_ui_icons(&mut renderer.atlas_mut());
+    let count = renderer.with_atlas(register_all_ui_icons);
     assert_eq!(count, 40);
 
     let mut ctrl = make_test_controller();
@@ -412,7 +412,7 @@ fn keymap_perform_and_settings_atomic_save_work_end_to_end() {
         RuntimeEvent::ThemeChanged(ThemeEvent::PaletteChanged(light_pal)),
         now,
     );
-    assert!(!ctrl.theme.is_dark);
+    assert!(!ctrl.theme.is_dark());
 
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
@@ -424,7 +424,7 @@ fn viewport_shrink_and_expand_claims_ownership_and_resizes_without_stale_lockout
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
-    register_all_ui_icons(&mut renderer.atlas_mut());
+    renderer.with_atlas(register_all_ui_icons);
 
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
@@ -560,7 +560,7 @@ fn local_pointer_activity_takes_block_back_from_other_device() {
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
-    register_all_ui_icons(&mut renderer.atlas_mut());
+    renderer.with_atlas(register_all_ui_icons);
 
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
@@ -597,7 +597,7 @@ fn local_pointer_activity_takes_block_back_from_other_device() {
     };
 
     // Pointer that did not move (e.g. compositor re-sending its position): no take.
-    let (px, py) = ctrl.pointer_pos;
+    let (px, py) = ctrl.win.pointer_pos;
     ctrl.handle_pointer_move(px, py, Modifiers::default(), t0);
     assert!(!ctrl.drain_pending_commands().iter().any(is_take));
 
@@ -626,7 +626,7 @@ fn second_device_owning_same_tab_is_not_fought_over() {
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
-    register_all_ui_icons(&mut renderer.atlas_mut());
+    renderer.with_atlas(register_all_ui_icons);
 
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
@@ -634,7 +634,7 @@ fn second_device_owning_same_tab_is_not_fought_over() {
     let _ = ctrl.workspace.mark_snapshot_ready(&key);
     ctrl.set_viewport(1920, 1080, 1.0);
     assert!(
-        ctrl.window_focused,
+        ctrl.win.window_focused,
         "omarex keeps Hyprland focus while user is on the Mac"
     );
 
@@ -743,7 +743,7 @@ fn background_dirty_pane_does_not_spin_needs_redraw() {
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
-    register_all_ui_icons(&mut renderer.atlas_mut());
+    renderer.with_atlas(register_all_ui_icons);
 
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
@@ -1525,11 +1525,10 @@ fn plain_filepath_hover_detects_local_image_card_and_ignores_prose() {
         }
         other => panic!("expected ImageCard hover preview, got {other:?}"),
     }
-    assert!(
-        ctrl.pending_hover_image
-            .as_ref()
-            .is_some_and(|(p, _)| p == &png_path)
-    );
+    assert!(matches!(
+        &ctrl.win.hover_image,
+        HoverImageState::Pending { path, .. } if path == &png_path
+    ));
 
     // 2. Hovering regular text file -> `FilePath` tooltip.
     let txt_col = line1.find("notes.txt").unwrap() as u16;
@@ -1650,7 +1649,7 @@ fn remote_multi_file_media_drop_batches_uploads_and_targets_hovered_split_pane()
         .find(|p| p.id == "block:right")
         .expect("right pane geometry")
         .card_rect;
-    ctrl.last_ui_output = Some(ui_out);
+    ctrl.win.last_ui_output = Some(ui_out);
 
     // 1. Hovering a drag over the right pane produces a crisp `dnd_overlay` on `right_card`.
     let (drop_x, drop_y) = right_card.center();
@@ -1679,7 +1678,7 @@ fn remote_multi_file_media_drop_batches_uploads_and_targets_hovered_split_pane()
     );
 
     // Overlay cleared & focus moved to the target pane.
-    assert!(ctrl.active_dnd_hover.is_none());
+    assert!(ctrl.win.gesture.dnd_hover_pos().is_none());
     assert_eq!(ctrl.ui.focus.last_terminal_block(), Some("block:right"));
     assert!(
         ctrl.ui
@@ -1775,7 +1774,7 @@ fn session_view_fetch_failed_resets_inflight_and_evicts_not_found_session_withou
         },
         now,
     );
-    assert!(ctrl.workspace.session(&sk).unwrap().view_fetch_in_flight);
+    assert!(ctrl.workspace.session(&sk).unwrap().view_fetch_in_flight());
     ctrl.drain_pending_commands();
 
     // 1. Transient failure clears `view_fetch_in_flight` without destroying session or toasting.
@@ -1787,12 +1786,12 @@ fn session_view_fetch_failed_resets_inflight_and_evicts_not_found_session_withou
         },
         now,
     );
-    assert!(!ctrl.workspace.session(&sk).unwrap().view_fetch_in_flight);
+    assert!(!ctrl.workspace.session(&sk).unwrap().view_fetch_in_flight());
     assert!(ctrl.ui.toasts.is_empty());
 
     // 2. `session_not_found` evicts panes, cancels streams, removes session, and shows zero toasts.
     let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
-    ctrl.opened_streams.insert(key.clone());
+    ctrl.mark_stream_open(&key);
     ctrl.process_runtime_event(
         RuntimeEvent::SessionViewFetchFailed {
             host_id: LOCAL_HOST_ID.into(),
@@ -1803,7 +1802,7 @@ fn session_view_fetch_failed_resets_inflight_and_evicts_not_found_session_withou
     );
     assert!(ctrl.workspace.session(&sk).is_none());
     assert!(!ctrl.pane_store.contains(&key));
-    assert!(!ctrl.opened_streams.contains(&key));
+    assert!(!ctrl.is_stream_open(&key));
     assert!(ctrl.ui.toasts.is_empty());
     let cmds = ctrl.drain_pending_commands();
     assert!(cmds.iter().any(|c| matches!(
@@ -1835,7 +1834,7 @@ fn apply_view_prunes_zombie_panes_and_theme_change_never_writes_to_dead_blocks()
     ctrl.pane_store
         .insert_terminal(zombie_key.clone(), zombie_term)
         .expect("insert zombie terminal");
-    ctrl.opened_streams.insert(zombie_key.clone());
+    ctrl.mark_stream_open(&zombie_key);
 
     // Deliver an updated `SessionView` containing ONLY `block:1`.
     let updated_view = SessionView {
@@ -1884,7 +1883,7 @@ fn apply_view_prunes_zombie_panes_and_theme_change_never_writes_to_dead_blocks()
         !ctrl.pane_store.contains(&zombie_key),
         "zombie pane must be evicted from PaneStore when pruned from SessionView"
     );
-    assert!(!ctrl.opened_streams.contains(&zombie_key));
+    assert!(!ctrl.is_stream_open(&zombie_key));
     let prune_cmds = ctrl.drain_pending_commands();
     assert!(prune_cmds.iter().any(|c| matches!(
         c,
@@ -1929,7 +1928,7 @@ fn data_stream_error_releases_opened_streams_and_lifecycle_events_cancel_host_st
     let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
 
     // 1. A stream error must release `opened_streams` so the pane is never permanently wedged.
-    ctrl.opened_streams.insert(key.clone());
+    ctrl.mark_stream_open(&key);
     ctrl.process_runtime_event(
         RuntimeEvent::DataStream(DataStreamEvent {
             host_id: LOCAL_HOST_ID.into(),
@@ -1942,12 +1941,12 @@ fn data_stream_error_releases_opened_streams_and_lifecycle_events_cancel_host_st
         now,
     );
     assert!(
-        !ctrl.opened_streams.contains(&key),
-        "DataStreamEventKind::Error must clear opened_streams so pane can reconnect"
+        !ctrl.is_stream_open(&key),
+        "DataStreamEventKind::Error must clear stream Open state so pane can reconnect"
     );
 
     // 2. `BlockClosed` cancels the active block stream in `HostManager`.
-    ctrl.opened_streams.insert(key.clone());
+    ctrl.mark_stream_open(&key);
     ctrl.process_runtime_event(
         RuntimeEvent::ControlEvent {
             host_id: LOCAL_HOST_ID.into(),
@@ -1968,8 +1967,7 @@ fn data_stream_error_releases_opened_streams_and_lifecycle_events_cancel_host_st
     )));
 
     // 3. `SessionDestroyed` cancels all active streams for that session in `HostManager`.
-    ctrl.opened_streams
-        .insert(BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:2"));
+    ctrl.mark_stream_open(&BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:2"));
     ctrl.process_runtime_event(
         RuntimeEvent::ControlEvent {
             host_id: LOCAL_HOST_ID.into(),
@@ -2020,7 +2018,7 @@ fn toasts_deduplicate_schedule_wakeup_and_auto_dismiss_on_tick() {
     // At/after refreshed deadline -> toast auto-dismisses and wakeup clears to None.
     let _ = ctrl.tick(expected_deadline);
     assert!(ctrl.ui.toasts.is_empty());
-    assert!(ctrl.toast_deadlines.is_empty());
+    assert!(ctrl.win.toast_deadlines.is_empty());
     assert_eq!(ctrl.next_wakeup_deadline(expected_deadline), None);
 
     if let Some(parent) = ctrl.settings_path.parent() {
@@ -2113,7 +2111,7 @@ fn sgr_mouse_tracking_allows_link_hover_and_plain_click_to_open_viewer_while_for
         .unwrap();
 
     // Populate `last_ui_output` and `last_cell_metrics` so pointer hit-testing maps cleanly.
-    ctrl.last_cell_metrics = Some(CellMetrics {
+    ctrl.win.last_cell_metrics = Some(CellMetrics {
         font_size: 14.0,
         scale_factor: 1.0,
         cell_width: 8.0,
@@ -2124,9 +2122,10 @@ fn sgr_mouse_tracking_allows_link_hover_and_plain_click_to_open_viewer_while_for
         strikethrough_y: 10.0,
     });
     let frame_input = ctrl.build_ui_frame_input(now);
-    ctrl.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 1.0));
+    ctrl.win.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 1.0));
 
     let pane_rect = ctrl
+        .win
         .last_ui_output
         .as_ref()
         .unwrap()
@@ -2144,16 +2143,17 @@ fn sgr_mouse_tracking_allows_link_hover_and_plain_click_to_open_viewer_while_for
     ctrl.handle_pointer_move(wrapped_px, wrapped_py, Modifiers::default(), now);
     assert!(
         matches!(
-            ctrl.hovered_terminal_target.as_ref(),
-            Some((_, HoveredTerminalTarget::LocalFile { line: Some(12), .. }))
+            ctrl.win.terminal_hover.as_ref().map(|h| &h.target),
+            Some(HoveredTerminalTarget::LocalFile { line: Some(12), .. })
         ),
         "expected wrapped LocalFile hover with line 12 under SGR mouse tracking, got {:?}",
-        ctrl.hovered_terminal_target
+        ctrl.win.terminal_hover
     );
     assert!(
-        ctrl.hovered_link_spans
+        ctrl.win
+            .terminal_hover
             .as_ref()
-            .is_some_and(|(_, spans)| spans.len() >= 2),
+            .is_some_and(|h| h.link_spans.len() >= 2),
         "expected multi-row underline spans across wrapped TUI gutter lines"
     );
 
@@ -2210,11 +2210,11 @@ fn sgr_mouse_tracking_allows_link_hover_and_plain_click_to_open_viewer_while_for
 
     // 3. Re-render chrome (terminal pane shrunk to left) and click non-link cell -> forwards SGR press!
     let frame_input = ctrl.build_ui_frame_input(now);
-    ctrl.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 1.0));
+    ctrl.win.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 1.0));
     let plain_px = content_x + 20.0 * 8.0 + 4.0;
     let plain_py = content_y + 2.0 * 20.0 + 10.0;
     ctrl.handle_pointer_move(plain_px, plain_py, Modifiers::default(), now);
-    assert!(ctrl.hovered_terminal_target.is_none());
+    assert!(ctrl.win.terminal_hover.is_none());
     let _ = ctrl.drain_pending_commands();
     ctrl.handle_pointer_down(
         plain_px,
@@ -2310,7 +2310,10 @@ fn viewer_client_command_image_load_and_keyboard_shortcuts_work_end_to_end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !ctrl.pending_viewer_uploads.is_empty(),
+        ctrl.win
+            .pending_viewer_texture_ops
+            .iter()
+            .any(|op| matches!(op, ViewerTextureOp::Upload(_))),
         "decoded image must queue a GPU RGBA8 upload"
     );
 
@@ -2696,12 +2699,12 @@ fn copy_selection_triggers_220ms_shine_and_clears_wakeup_after_expiry() {
         "idle wakeup must return None (ui_anim={} inertia={} shines={} toasts={} resize={:?} snap={} media={:?} working={})",
         ctrl.ui.has_active_animations(),
         ctrl.pane_store.has_active_scroll_inertia(),
-        ctrl.copy_shines.len(),
-        ctrl.toast_deadlines.len(),
+        ctrl.win.copy_shines.len(),
+        ctrl.win.toast_deadlines.len(),
         ctrl.workspace.next_resize_deadline(),
         ctrl.pane_store.has_pending_snapshots(),
-        ctrl.media_backend.next_wakeup_instant(),
-        ctrl.window_focused && ctrl.has_visible_working_indicator(),
+        ctrl.win.media_backend.next_wakeup_instant(),
+        ctrl.win.window_focused && ctrl.has_visible_working_indicator(),
     );
 
     if let Some(parent) = ctrl.settings_path.parent() {
@@ -2764,12 +2767,12 @@ fn sidebar_slide_gates_resize_and_settles_to_zero_idle_wakeup() {
         "expected 0% idle wakeup once sidebar spring settled (ui_anim={} inertia={} shines={} toasts={} resize={:?} snap={} media={:?} working={})",
         ctrl.ui.has_active_animations(),
         ctrl.pane_store.has_active_scroll_inertia(),
-        ctrl.copy_shines.len(),
-        ctrl.toast_deadlines.len(),
+        ctrl.win.copy_shines.len(),
+        ctrl.win.toast_deadlines.len(),
         ctrl.workspace.next_resize_deadline(),
         ctrl.pane_store.has_pending_snapshots(),
-        ctrl.media_backend.next_wakeup_instant(),
-        ctrl.window_focused && ctrl.has_visible_working_indicator(),
+        ctrl.win.media_backend.next_wakeup_instant(),
+        ctrl.win.window_focused && ctrl.has_visible_working_indicator(),
     );
 
     if let Some(parent) = ctrl.settings_path.parent() {
@@ -2805,7 +2808,7 @@ fn program_bg_and_new_output_pill_render_on_frame_1_and_click_scrolls_to_bottom(
     let mut renderer = GpuRenderer::new_headless(GpuConfig::default()).expect("headless gpu");
     let t0 = Instant::now();
     let _ = ctrl.render_frame(&mut renderer, t0).expect("pill frame");
-    let has_pill = ctrl.last_ui_output.as_ref().is_some_and(|out| {
+    let has_pill = ctrl.win.last_ui_output.as_ref().is_some_and(|out| {
         out.draw_list.hits.iter().any(|hb| {
             matches!(
                 &hb.target,
@@ -2971,9 +2974,9 @@ fn m3_viewer_search_selection_copy_shine_and_live_reload_preserve_state() {
             ..Modifiers::default()
         },
     );
-    assert!(!ctrl.copy_shines.is_empty());
+    assert!(!ctrl.win.copy_shines.is_empty());
     assert_eq!(
-        ctrl.copy_shines.last().unwrap().layer,
+        ctrl.win.copy_shines.last().unwrap().layer,
         gpu_renderer::layers::MODAL - 1
     );
 
@@ -3072,7 +3075,7 @@ fn m3_multi_inline_markdown_images_splice_individually_and_audio_pdf_render() {
     let scene = ctrl
         .render_frame(&mut renderer, Instant::now())
         .expect("render multi-image markdown");
-    let ui_out = ctrl.last_ui_output.as_ref().expect("ui output");
+    let ui_out = ctrl.win.last_ui_output.as_ref().expect("ui output");
     assert_eq!(ui_out.viewer_images.len(), 2);
 
     let key_a = ui_out.viewer_images[0].texture_key;
@@ -3143,14 +3146,16 @@ fn m3_r2_fractional_scale_richtext_alignment_reload_error_preservation_and_ctrl_
         .expect("render @1.25x");
 
     // 1. Exact un-snapped `mono_cell_w` and non-overlapping RichText runs at 1.25x scale.
-    let expected_cell_w = renderer.atlas_mut().measure_text_advance(
-        "MMMMMMMMMM",
-        12.5,
-        (12.5_f32 * 1.25).ceil(),
-        &gpu_renderer::FontFamily::Monospace,
-        gpu_renderer::FontWeight::Regular,
-        gpu_renderer::FontStyle::Normal,
-    ) / 10.0;
+    let expected_cell_w = renderer.with_atlas(|atlas| {
+        atlas.measure_text_advance(
+            "MMMMMMMMMM",
+            12.5,
+            (12.5_f32 * 1.25).ceil(),
+            &gpu_renderer::FontFamily::Monospace,
+            gpu_renderer::FontWeight::Regular,
+            gpu_renderer::FontStyle::Normal,
+        )
+    }) / 10.0;
     assert!(
         (ctrl.ui.viewer.mono_cell_w - expected_cell_w).abs() < 0.01,
         "expected un-snapped mono_cell_w={expected_cell_w}, got {}",
@@ -3183,14 +3188,16 @@ fn m3_r2_fractional_scale_richtext_alignment_reload_error_preservation_and_ctrl_
     for pair in line1_runs.windows(2) {
         let prev = pair[0];
         let next = pair[1];
-        let prev_w = renderer.atlas_mut().measure_text_advance(
-            &prev.text,
-            prev.font_size,
-            lh,
-            &prev.family,
-            prev.weight,
-            prev.style,
-        );
+        let prev_w = renderer.with_atlas(|atlas| {
+            atlas.measure_text_advance(
+                &prev.text,
+                prev.font_size,
+                lh,
+                &prev.family,
+                prev.weight,
+                prev.style,
+            )
+        });
         assert!(
             next.x >= prev.x + prev_w - 0.05,
             "token overlap at 1.25x: {:?} (x={}, w={prev_w}) overlaps {:?} (x={})",
@@ -3333,7 +3340,7 @@ fn m3_r2_fractional_scale_richtext_alignment_reload_error_preservation_and_ctrl_
     let _ = ctrl
         .render_frame(&mut renderer, Instant::now())
         .expect("render md @1.25x");
-    let ui_out = ctrl.last_ui_output.as_ref().expect("ui output");
+    let ui_out = ctrl.win.last_ui_output.as_ref().expect("ui output");
     let link_hit = ui_out
         .draw_list
         .hits
@@ -3343,22 +3350,26 @@ fn m3_r2_fractional_scale_richtext_alignment_reload_error_preservation_and_ctrl_
         )
         .expect("ViewerLink hit");
     let body_x = ui_out.viewer_metrics.text_body_rect.unwrap().x;
-    let exact_prefix = renderer.atlas_mut().measure_text_advance(
-        "iiiiilllll ",
-        12.5,
-        (12.5_f32 * 1.25).ceil(),
-        &gpu_renderer::FontFamily::SansSerif,
-        gpu_renderer::FontWeight::Regular,
-        gpu_renderer::FontStyle::Normal,
-    );
-    let exact_link_w = renderer.atlas_mut().measure_text_advance(
-        "Click Link",
-        12.5,
-        (12.5_f32 * 1.25).ceil(),
-        &gpu_renderer::FontFamily::SansSerif,
-        gpu_renderer::FontWeight::Regular,
-        gpu_renderer::FontStyle::Normal,
-    );
+    let (exact_prefix, exact_link_w) = renderer.with_atlas(|atlas| {
+        (
+            atlas.measure_text_advance(
+                "iiiiilllll ",
+                12.5,
+                (12.5_f32 * 1.25).ceil(),
+                &gpu_renderer::FontFamily::SansSerif,
+                gpu_renderer::FontWeight::Regular,
+                gpu_renderer::FontStyle::Normal,
+            ),
+            atlas.measure_text_advance(
+                "Click Link",
+                12.5,
+                (12.5_f32 * 1.25).ceil(),
+                &gpu_renderer::FontFamily::SansSerif,
+                gpu_renderer::FontWeight::Regular,
+                gpu_renderer::FontStyle::Normal,
+            ),
+        )
+    });
     assert!(
         (link_hit.rect.x - (body_x + 14.0 + exact_prefix)).abs() < 0.05,
         "expected exact measured link_x {}, got {}",
@@ -3474,7 +3485,7 @@ fn m4_f15_copy_mode_motions_visual_search_yank_shine_and_exit() {
             .unwrap();
     }
     ctrl.set_viewport(1200, 800, 1.0);
-    ctrl.last_cell_metrics = Some(CellMetrics {
+    ctrl.win.last_cell_metrics = Some(CellMetrics {
         font_size: 14.0,
         scale_factor: 1.0,
         cell_width: 8.0,
@@ -3485,11 +3496,11 @@ fn m4_f15_copy_mode_motions_visual_search_yank_shine_and_exit() {
         strikethrough_y: 10.0,
     });
     let frame_input = ctrl.build_ui_frame_input(now);
-    ctrl.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 0.0));
+    ctrl.win.last_ui_output = Some(ctrl.ui.render(&frame_input, &ctrl.theme, now, 0.0));
 
     // Enter Copy Mode via ClientCommand::EnterCopyMode
     ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::EnterCopyMode, now);
-    assert!(ctrl.copy_mode.is_some());
+    assert!(ctrl.win.copy_mode.is_some());
     assert_eq!(ctrl.copy_mode_badge_for(&key), Some("COPY"));
 
     let press = |cname: &str, text: Option<&str>, shift: bool, ctrl_mod: bool| KeyInputEvent {
@@ -3512,17 +3523,17 @@ fn m4_f15_copy_mode_motions_visual_search_yank_shine_and_exit() {
     ctrl.handle_key(&press("g", Some("g"), false, false), now);
     ctrl.handle_key(&press("g", Some("g"), false, false), now);
     assert_eq!(
-        ctrl.copy_mode.as_ref().unwrap().cursor,
+        ctrl.win.copy_mode.as_ref().unwrap().cursor,
         ScreenPoint { col: 0, row: 0 }
     );
 
     // `w` advances to "alpha" (col 6), `v` starts Char visual, `e` extends to end of "alpha" (col 10)
     ctrl.handle_key(&press("w", Some("w"), false, false), now);
-    assert_eq!(ctrl.copy_mode.as_ref().unwrap().cursor.col, 6);
+    assert_eq!(ctrl.win.copy_mode.as_ref().unwrap().cursor.col, 6);
     ctrl.handle_key(&press("v", Some("v"), false, false), now);
     assert_eq!(ctrl.copy_mode_badge_for(&key), Some("VISUAL"));
     ctrl.handle_key(&press("e", Some("e"), false, false), now);
-    assert_eq!(ctrl.copy_mode.as_ref().unwrap().cursor.col, 10);
+    assert_eq!(ctrl.win.copy_mode.as_ref().unwrap().cursor.col, 10);
     assert_eq!(
         ctrl.pane_store
             .copy_mode_selection_text(&key)
@@ -3539,8 +3550,11 @@ fn m4_f15_copy_mode_motions_visual_search_yank_shine_and_exit() {
 
     // `y` yanks, triggers Copy Shine, and exits Copy Mode
     ctrl.handle_key(&press("y", Some("y"), false, false), now);
-    assert!(ctrl.copy_mode.is_none());
-    assert!(!ctrl.copy_shines.is_empty(), "yank must trigger Copy Shine");
+    assert!(ctrl.win.copy_mode.is_none());
+    assert!(
+        !ctrl.win.copy_shines.is_empty(),
+        "yank must trigger Copy Shine"
+    );
 
     // Re-enter Copy Mode, `/` search + `n` + `q` exit
     ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::EnterCopyMode, now);
@@ -3553,7 +3567,7 @@ fn m4_f15_copy_mode_motions_visual_search_yank_shine_and_exit() {
     ctrl.handle_key(&press("enter", None, false, false), now);
     ctrl.handle_key(&press("n", Some("n"), false, false), now);
     ctrl.handle_key(&press("q", Some("q"), false, false), now);
-    assert!(ctrl.copy_mode.is_none());
+    assert!(ctrl.win.copy_mode.is_none());
 
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
@@ -3648,7 +3662,7 @@ fn m4_f17_theme_switcher_live_preview_revert_commit_and_pinning() {
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
     let now = Instant::now();
-    let initial_dark = ctrl.theme.is_dark;
+    let initial_dark = ctrl.theme.is_dark();
     assert!(initial_dark);
 
     // Open theme picker, preview light theme without persisting, then cancel -> reverts!
@@ -3667,14 +3681,14 @@ fn m4_f17_theme_switcher_live_preview_revert_commit_and_pinning() {
         },
         now,
     );
-    assert!(!ctrl.theme.is_dark, "live preview should switch to light");
-    assert_eq!(ctrl.settings.theme_name, None);
+    assert!(!ctrl.theme.is_dark(), "live preview should switch to light");
+    assert_eq!(ctrl.settings.theme_selection, ThemeSelection::FollowLive);
 
     ctrl.dispatch_ui_action(UiAction::ThemePickerCancel, now);
-    assert!(ctrl.theme.is_dark, "cancel must revert palette");
-    assert_eq!(ctrl.settings.theme_name, None);
+    assert!(ctrl.theme.is_dark(), "cancel must revert palette");
+    assert_eq!(ctrl.settings.theme_selection, ThemeSelection::FollowLive);
 
-    // Commit light theme -> persists theme_name and ignores live Omarchy watcher PaletteChanged
+    // Commit light theme -> persists theme_selection and ignores live Omarchy watcher PaletteChanged
     ctrl.execute_client_command(
         LOCAL_HOST_ID,
         ClientCommand::ChangeTheme {
@@ -3682,9 +3696,9 @@ fn m4_f17_theme_switcher_live_preview_revert_commit_and_pinning() {
         },
         now,
     );
-    assert!(!ctrl.theme.is_dark);
+    assert!(!ctrl.theme.is_dark());
     assert_eq!(
-        ctrl.settings.theme_name.as_deref(),
+        ctrl.settings.theme_selection.pinned_name(),
         Some(omarchy_theme::OMARCHY_DEFAULT_LIGHT_NAME)
     );
     ctrl.process_runtime_event(
@@ -3694,7 +3708,7 @@ fn m4_f17_theme_switcher_live_preview_revert_commit_and_pinning() {
         now,
     );
     assert!(
-        !ctrl.theme.is_dark,
+        !ctrl.theme.is_dark(),
         "watcher PaletteChanged must not clobber pinned theme"
     );
 
@@ -3772,11 +3786,11 @@ fn m4_f19_ports_changed_and_local_vs_remote_tunnel_lifecycle() {
     ctrl.workspace
         .apply_session_event(LOCAL_HOST_ID, "session:t3", &ports_ev);
     let blk = ctrl.workspace.block(&key).unwrap();
-    assert_eq!(blk.listening_ports.len(), 2, "udp must be filtered out");
-    assert_eq!(blk.listening_ports[0].port, 3000);
-    assert_eq!(blk.listening_ports[1].port, 8080);
+    assert_eq!(blk.listening_ports().len(), 2, "udp must be filtered out");
+    assert_eq!(blk.listening_ports()[0].port, 3000);
+    assert_eq!(blk.listening_ports()[1].port, 8080);
     assert_eq!(
-        blk.port_process_label(&blk.listening_ports[0]).as_deref(),
+        blk.port_process_label(&blk.listening_ports()[0]).as_deref(),
         Some("vite")
     );
 
@@ -3985,7 +3999,10 @@ fn m4_f20_f21_diagnostics_hud_debug_bundle_and_osc7501_chimes() {
         now + Duration::from_secs(1),
     );
     assert_eq!(
-        ctrl.program_chime_state.get(&key).map(|(s, _)| *s),
+        ctrl.block_states
+            .get(&key)
+            .and_then(|s| s.chime)
+            .map(|t| t.last_state),
         Some(vt_engine::ProgramStatusState::Done)
     );
 
@@ -4256,34 +4273,42 @@ fn m4_r2_f15_copy_mode_clamps_cursor_and_visual_anchor_on_shrink() {
 
     ctrl.handle_key(&press("k", Some("k"), false), now);
     ctrl.handle_key(&press("4", Some("$"), true), now);
-    assert!(ctrl.copy_mode.as_ref().unwrap().cursor.col >= 70);
+    assert!(ctrl.win.copy_mode.as_ref().unwrap().cursor.col >= 70);
 
     ctrl.handle_key(&press("v", Some("v"), false), now);
     assert!(
-        ctrl.copy_mode
+        ctrl.win
+            .copy_mode
             .as_ref()
             .unwrap()
-            .visual
+            .visual()
             .is_some_and(|(_, anchor)| anchor.col >= 70)
     );
 
     // Shrink terminal to 15x5; cursor_override must clamp both cursor and visual anchor immediately.
     ctrl.pane_store.resize_local_test_pane(&key, 15, 5).unwrap();
-    let cur = ctrl
-        .copy_mode_cursor_override(&key, gpu_renderer::Color::WHITE, gpu_renderer::Color::BLACK)
-        .expect("cursor override");
-    assert!(
-        cur.col < 15,
-        "rendered cursor col must be < 15, got {}",
-        cur.col
-    );
-    let cm = ctrl.copy_mode.as_ref().unwrap();
+    match ctrl.copy_mode_cursor_override(
+        &key,
+        gpu_renderer::Color::WHITE,
+        gpu_renderer::Color::BLACK,
+    ) {
+        CursorOverride::Replace(cur) => assert!(
+            cur.col < 15,
+            "rendered cursor col must be < 15, got {}",
+            cur.col
+        ),
+        CursorOverride::Suppress => {}
+        CursorOverride::UseVtCursor => {
+            panic!("active Copy Mode must override or suppress VT cursor")
+        }
+    }
+    let cm = ctrl.win.copy_mode.as_ref().unwrap();
     assert!(
         cm.cursor.col < 15,
         "cursor col must clamp < 15, got {}",
         cm.cursor.col
     );
-    let (_, anchor) = cm.visual.expect("visual mode active");
+    let (_, anchor) = cm.visual().expect("visual mode active");
     assert!(
         anchor.col < 15,
         "visual anchor col must clamp < 15, got {}",
@@ -4292,11 +4317,11 @@ fn m4_r2_f15_copy_mode_clamps_cursor_and_visual_anchor_on_shrink() {
 
     // Subsequent key press and yank use clamped bounds cleanly.
     ctrl.handle_key(&press("h", Some("h"), false), now);
-    let cm_after = ctrl.copy_mode.as_ref().unwrap();
+    let cm_after = ctrl.win.copy_mode.as_ref().unwrap();
     assert!(cm_after.cursor.col < 15);
-    assert!(cm_after.visual.unwrap().1.col < 15);
+    assert!(cm_after.visual().unwrap().1.col < 15);
     ctrl.handle_key(&press("y", Some("y"), false), now);
-    assert!(ctrl.copy_mode.is_none());
+    assert!(ctrl.win.copy_mode.is_none());
 
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
@@ -4449,27 +4474,30 @@ fn m4_r2_f19_local_ipv6_zone_url_escaping_and_cleanup_removed_session() {
         ctrl.ui.toasts
     );
 
-    // 2. cleanup_removed_session prunes active_tunnels, program_chime_state, ports_queried_blocks, copy_mode
+    // 2. cleanup_removed_session prunes active_tunnels, block_states (chime/ports), copy_mode
     ctrl.active_tunnels.push(ActiveTunnel {
         tunnel_id: 99,
         source_block: key.clone(),
         tunnel_session_id: key.session_id.clone(),
-        tunnel_block_id: Some("tun:1".into()),
         remote_host: "127.0.0.1".into(),
         remote_port: 3000,
-        local_port: Some(13000),
-        error: None,
+        phase: TunnelPhase::Running {
+            tunnel_block_id: "tun:1".into(),
+            local_port: 13000,
+        },
     });
-    ctrl.program_chime_state
-        .insert(key.clone(), (vt_engine::ProgramStatusState::Done, now));
-    ctrl.ports_queried_blocks.insert(key.clone());
-    ctrl.copy_mode = Some(CopyModeState {
+    {
+        let bs = ctrl.block_states.entry(key.clone()).or_default();
+        bs.chime = Some(ChimeTracker {
+            last_state: vt_engine::ProgramStatusState::Done,
+            last_chime_at: Some(now),
+        });
+        bs.ports_queried = true;
+    }
+    ctrl.win.copy_mode = Some(CopyModeState {
         block_key: key.clone(),
         cursor: vt_engine::ScreenPoint { col: 0, row: 0 },
-        visual: None,
-        search_active: false,
-        search_query: String::new(),
-        pending_g: false,
+        mode: CopyModeMode::Normal { pending_g: false },
     });
     let _ = ctrl.drain_pending_commands();
 
@@ -4484,29 +4512,28 @@ fn m4_r2_f19_local_ipv6_zone_url_escaping_and_cleanup_removed_session() {
         now,
     );
     assert!(ctrl.active_tunnels.is_empty());
-    assert!(!ctrl.program_chime_state.contains_key(&key));
-    assert!(!ctrl.ports_queried_blocks.contains(&key));
-    assert!(ctrl.copy_mode.is_none());
+    assert!(!ctrl.block_states.contains_key(&key));
+    assert!(ctrl.win.copy_mode.is_none());
     assert!(
         ctrl.drain_pending_commands()
             .iter()
             .any(|c| matches!(c, HostCommand::StopPortTunnel { tunnel_id: 99, .. }))
     );
 
-    // 3. resolve_startup_theme applies settings.theme_name and settings.material
+    // 3. resolve_startup_theme applies settings.theme_selection and settings.material
     let settings = UserSettings {
-        theme_name: Some(omarchy_theme::OMARCHY_DEFAULT_LIGHT_NAME.into()),
+        theme_selection: ThemeSelection::Pinned(omarchy_theme::OMARCHY_DEFAULT_LIGHT_NAME.into()),
         material: crate::config::WindowMaterial::Translucent { alpha: 0.85 },
         ..UserSettings::default()
     };
     let resolved = resolve_startup_theme(&settings, false);
-    assert!(!resolved.is_dark);
+    assert!(!resolved.is_dark());
     assert_eq!(
         resolved.material,
         omarchy_theme::MaterialStyle::Translucent { alpha: 0.85 }
     );
     let forced_light = resolve_startup_theme(&settings, true);
-    assert!(!forced_light.is_dark);
+    assert!(!forced_light.is_dark());
     assert_eq!(
         forced_light.material,
         omarchy_theme::MaterialStyle::Translucent { alpha: 0.85 }
@@ -4858,7 +4885,7 @@ fn m5_f22_pane_dnd_5_zones_and_out_of_bounds_cancel() {
         .find(|p| p.id == "block:1")
         .expect("block:1 geometry")
         .card_rect;
-    ctrl.last_ui_output = Some(ui_out);
+    ctrl.win.last_ui_output = Some(ui_out);
     ctrl.drain_pending_commands();
 
     let start_x = b1_hdr.x + 20.0;
@@ -5096,7 +5123,7 @@ fn m5_f22_tab_drag_reorder_tabbar_and_sidebar() {
         .find(|h| matches!(&h.target, ui_chrome::HitTarget::TabCard { window_id, .. } if window_id == "window:2"))
         .expect("tab 2 hit")
         .rect;
-    ctrl.last_ui_output = Some(out);
+    ctrl.win.last_ui_output = Some(out);
     ctrl.drain_pending_commands();
 
     ctrl.handle_pointer_down(
@@ -5178,7 +5205,7 @@ fn m5_f22_tab_drag_reorder_tabbar_and_sidebar() {
         .find(|h| matches!(&h.target, ui_chrome::HitTarget::TabCard { window_id, .. } if window_id == "window:2"))
         .expect("sidebar tab 2 hit")
         .rect;
-    ctrl.last_ui_output = Some(out2);
+    ctrl.win.last_ui_output = Some(out2);
     ctrl.drain_pending_commands();
 
     ctrl.handle_pointer_down(
@@ -5220,7 +5247,7 @@ fn m5_f22_tab_drag_reorder_tabbar_and_sidebar() {
         .find(|h| matches!(&h.target, ui_chrome::HitTarget::TabCard { window_id, .. } if window_id == "window:1"))
         .expect("sidebar tab 1 hit")
         .rect;
-    ctrl.last_ui_output = Some(out3);
+    ctrl.win.last_ui_output = Some(out3);
     ctrl.drain_pending_commands();
     ctrl.handle_pointer_down(
         sr1.x + 20.0,
@@ -5573,19 +5600,17 @@ fn m5_r2_transfer_tab_live_rex_block_closed_race_preserves_pane_and_tunnels() {
         tunnel_id: 42,
         source_block: old_key.clone(),
         tunnel_session_id: "session:t3".to_owned(),
-        tunnel_block_id: Some("block:tun1".to_owned()),
         remote_host: "127.0.0.1".to_owned(),
         remote_port: 5173,
-        local_port: Some(15173),
-        error: None,
+        phase: TunnelPhase::Running {
+            tunnel_block_id: "block:tun1".to_owned(),
+            local_port: 15173,
+        },
     });
-    ctrl.copy_mode = Some(CopyModeState {
+    ctrl.win.copy_mode = Some(CopyModeState {
         block_key: old_key.clone(),
         cursor: vt_engine::ScreenPoint { col: 2, row: 1 },
-        visual: None,
-        search_active: false,
-        search_query: String::new(),
-        pending_g: false,
+        mode: CopyModeMode::Normal { pending_g: false },
     });
     let _ = ctrl.drain_pending_commands();
 
@@ -5620,7 +5645,7 @@ fn m5_r2_transfer_tab_live_rex_block_closed_race_preserves_pane_and_tunnels() {
         "PaneRuntime must not be deleted by BlockClosed during pending transfer"
     );
     assert_eq!(ctrl.active_tunnels.len(), 1);
-    assert!(ctrl.copy_mode.is_some());
+    assert!(ctrl.win.copy_mode.is_some());
     assert!(
         !ctrl
             .drain_pending_commands()
@@ -5680,7 +5705,7 @@ fn m5_r2_transfer_tab_live_rex_block_closed_race_preserves_pane_and_tunnels() {
     assert_eq!(ctrl.active_tunnels[0].source_block, new_key);
     assert_eq!(ctrl.active_tunnels[0].tunnel_session_id, "session:t3");
     assert_eq!(
-        ctrl.copy_mode.as_ref().map(|c| &c.block_key),
+        ctrl.win.copy_mode.as_ref().map(|c| &c.block_key),
         Some(&new_key)
     );
     assert!(ctrl.drain_pending_commands().iter().any(|c| matches!(
@@ -5726,7 +5751,7 @@ fn m5_r2_transfer_tab_live_rex_block_closed_race_preserves_pane_and_tunnels() {
     );
     assert!(!ctrl.pane_store.contains(&fail_key));
     assert!(ctrl.active_tunnels.is_empty());
-    assert!(ctrl.copy_mode.is_none());
+    assert!(ctrl.win.copy_mode.is_none());
     assert!(ctrl.drain_pending_commands().iter().any(|c| matches!(
         c,
         HostCommand::StopPortTunnel { session_id, tunnel_id, .. }
@@ -6328,12 +6353,12 @@ fn scenario_overlay_preserves_live_session_and_respects_existing_state() {
         ctrl.ui.layout_cfg.toolbar_behavior,
         ui_chrome::ToolbarBehavior::Hidden
     );
-    let cm = ctrl.copy_mode.as_ref().expect("copy mode active");
+    let cm = ctrl.win.copy_mode.as_ref().expect("copy mode active");
     assert_eq!(
         cm.block_key,
         BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1")
     );
-    assert!(cm.visual.is_some());
+    assert!(cm.visual().is_some());
 
     // 2. SyntaxViewer skips synthetic tab when viewer_paths is already provided.
     let opts_with_viewer = HeadlessRenderOptions {
@@ -6356,7 +6381,7 @@ fn scenario_overlay_preserves_live_session_and_respects_existing_state() {
             .workspace
             .block(&key_t3)
             .expect("block")
-            .listening_ports
+            .listening_ports()
             .len(),
         2
     );
@@ -6385,11 +6410,11 @@ fn scenario_overlay_preserves_live_session_and_respects_existing_state() {
         HeadlessScenario::PortsPill,
         &base_opts,
     );
-    let live_ports = &ctrl_live_ports
+    let live_ports = ctrl_live_ports
         .workspace
         .block(&key_t3)
         .expect("block")
-        .listening_ports;
+        .listening_ports();
     assert_eq!(live_ports.len(), 1);
     assert_eq!(live_ports[0].port, 9999);
 
@@ -6492,7 +6517,7 @@ fn scenario_overlay_preserves_live_session_and_respects_existing_state() {
         .expect("frame");
     activate_dnd_split_overlay(&mut ctrl);
     assert!(matches!(
-        &ctrl.active_drag,
+        ctrl.win.gesture.active_drag(),
         Some(ActiveDrag::PaneMove { session_id, block_id, .. })
             if session_id == "session:t3" && block_id == "block:1"
     ));
@@ -6531,7 +6556,9 @@ fn gap01_read_only_controller_still_queries_active_window_ports() {
     );
 
     // 2. ensure_visible_pane_streams (invoked during render_frame) also queries unqueried blocks when read_only=true.
-    ctrl.ports_queried_blocks.clear();
+    for state in ctrl.block_states.values_mut() {
+        state.ports_queried = false;
+    }
     let _ = ctrl
         .render_frame(&mut renderer, Instant::now())
         .expect("render frame");
@@ -6564,8 +6591,8 @@ fn gap01_read_only_controller_still_queries_active_window_ports() {
         Instant::now(),
     );
     let blk = ctrl.workspace.block(&keys[0]).expect("block");
-    assert_eq!(blk.listening_ports.len(), 1);
-    assert_eq!(blk.listening_ports[0].port, 51685);
+    assert_eq!(blk.listening_ports().len(), 1);
+    assert_eq!(blk.listening_ports()[0].port, 51685);
 
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
@@ -6652,7 +6679,7 @@ fn gap02_pdf_loaded_honors_pending_tab_jump_lines_for_remote_and_loading_local()
         Some(TargetKind::Pdf),
     );
     assert_eq!(tab1, tab1_again);
-    assert_eq!(ctrl.pending_tab_jump_lines.get(&tab1), Some(&(2, None)));
+    assert_eq!(ctrl.win.pending_tab_jump_lines.get(&tab1), Some(&(2, None)));
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -6692,7 +6719,7 @@ fn gap02_pdf_loaded_honors_pending_tab_jump_lines_for_remote_and_loading_local()
             _ => None,
         })
         .expect("DownloadFile command");
-    let pending = ctrl.pending_viewer_downloads.remove(&dl_tid).unwrap();
+    let pending = ctrl.win.pending_viewer_downloads.remove(&dl_tid).unwrap();
     ctrl.apply_viewer_download_result(
         LOCAL_HOST_ID.to_owned(),
         pending,
@@ -6779,11 +6806,11 @@ fn gap05_multi_window_sync_settings_font_and_adaptive_rounding() {
     // Open Settings modal on ctx_b and clear initial flags.
     ctrl.with_window_context(&mut ctx_b, |c| {
         c.dispatch_ui_action(UiAction::OpenModal(ModalKind::Settings), now);
-        c.needs_redraw = false;
-        c.force_immediate_resize = false;
+        c.win.needs_redraw = false;
+        c.win.force_immediate_resize = false;
     });
     assert!(!ctx_b.needs_redraw());
-    assert!(!ctx_b.force_immediate_resize);
+    assert!(!ctx_b.state.force_immediate_resize);
 
     // 1. apply_setting_change on ctx_a propagates layout/pane_options/modal snapshot/resize/redraw to ctx_b.
     ctrl.with_window_context(&mut ctx_a, |c| {
@@ -6799,7 +6826,7 @@ fn gap05_multi_window_sync_settings_font_and_adaptive_rounding() {
     ctrl.sync_window_context(&mut ctx_b);
     assert_eq!(ctx_b.ui.layout_cfg.toolbar_position, ToolbarPosition::Right);
     assert!(ctx_b.needs_redraw());
-    assert!(ctx_b.force_immediate_resize);
+    assert!(ctx_b.state.force_immediate_resize);
     match ctx_b.ui.modal.as_ref().map(|m| &m.content) {
         Some(ui_chrome::ModalContent::Settings { snapshot, .. }) => {
             assert_eq!(snapshot.toolbar_position, ToolbarPosition::Right);
@@ -6811,19 +6838,19 @@ fn gap05_multi_window_sync_settings_font_and_adaptive_rounding() {
     // 2. FontIncrease / FontDecrease / FontReset set force_immediate_resize + needs_redraw + refresh Settings + sync sibling.
     let base_pt = ctrl.settings.font_size_pt;
     ctrl.with_window_context(&mut ctx_b, |c| {
-        c.needs_redraw = false;
-        c.force_immediate_resize = false;
+        c.win.needs_redraw = false;
+        c.win.force_immediate_resize = false;
     });
     ctrl.with_window_context(&mut ctx_a, |c| {
-        c.needs_redraw = false;
-        c.force_immediate_resize = false;
+        c.win.needs_redraw = false;
+        c.win.force_immediate_resize = false;
         c.execute_client_command(LOCAL_HOST_ID, ClientCommand::FontIncrease, now);
-        assert!(c.force_immediate_resize);
-        assert!(c.needs_redraw);
+        assert!(c.win.force_immediate_resize);
+        assert!(c.win.needs_redraw);
         assert!(c.settings.font_size_pt > base_pt);
     });
     ctrl.sync_window_context(&mut ctx_b);
-    assert!(ctx_b.force_immediate_resize);
+    assert!(ctx_b.state.force_immediate_resize);
     assert!(ctx_b.needs_redraw());
     match ctx_b.ui.modal.as_ref().map(|m| &m.content) {
         Some(ui_chrome::ModalContent::Settings { snapshot, .. }) => {
@@ -6833,8 +6860,8 @@ fn gap05_multi_window_sync_settings_font_and_adaptive_rounding() {
     }
 
     ctrl.with_window_context(&mut ctx_b, |c| {
-        c.needs_redraw = false;
-        c.force_immediate_resize = false;
+        c.win.needs_redraw = false;
+        c.win.force_immediate_resize = false;
     });
     ctrl.with_window_context(&mut ctx_a, |c| {
         c.execute_client_command(LOCAL_HOST_ID, ClientCommand::FontDecrease, now);
@@ -6842,14 +6869,14 @@ fn gap05_multi_window_sync_settings_font_and_adaptive_rounding() {
     });
     ctrl.sync_window_context(&mut ctx_b);
     assert!((ctrl.settings.font_size_pt - UserSettings::default().font_size_pt).abs() < 0.01);
-    assert!(ctx_b.force_immediate_resize);
+    assert!(ctx_b.state.force_immediate_resize);
     assert!(ctx_b.needs_redraw());
 
     // 3. apply_theme_palette respects adaptive_rounding == false and syncs sibling windows.
     ctrl.theme.rounding = 12.0;
     assert!(!ctrl.settings.adaptive_rounding);
     ctrl.with_window_context(&mut ctx_b, |c| {
-        c.needs_redraw = false;
+        c.win.needs_redraw = false;
     });
     ctrl.with_window_context(&mut ctx_a, |c| {
         c.apply_theme_palette(omarchy_theme::ThemePalette::default_light());
@@ -7014,7 +7041,7 @@ bright_magenta = "#dd66ff"
     // Verify resolve_scenario_startup_theme_in preserves custom dark theme when is_dark == true,
     // and falls back to dark when base_theme.is_dark == false.
     let mut settings = UserSettings {
-        theme_name: Some("custom-red".to_owned()),
+        theme_selection: ThemeSelection::Pinned("custom-red".to_owned()),
         ..Default::default()
     };
     let dark_res = super::render::resolve_scenario_startup_theme_in(
@@ -7025,13 +7052,13 @@ bright_magenta = "#dd66ff"
         None,
         None,
     );
-    assert!(dark_res.is_dark);
+    assert!(dark_res.is_dark());
     assert_eq!(
         dark_res.palette.terminal.background,
         pal.terminal.background
     );
 
-    settings.theme_name = Some("omarchy-default-light".to_owned());
+    settings.theme_selection = ThemeSelection::Pinned("omarchy-default-light".to_owned());
     let forced_dark = super::render::resolve_scenario_startup_theme_in(
         &settings,
         Some(HeadlessScenario::SidebarDark),
@@ -7041,7 +7068,7 @@ bright_magenta = "#dd66ff"
         None,
     );
     assert!(
-        forced_dark.is_dark,
+        forced_dark.is_dark(),
         "SidebarDark must override light base theme with dark fallback"
     );
 
@@ -7094,8 +7121,8 @@ fn sidebar_resize_drag_commit_syncs_sibling_window_contexts() {
     );
 
     ctrl.with_window_context(&mut ctx_b, |c| {
-        c.force_immediate_resize = false;
-        c.needs_redraw = false;
+        c.win.force_immediate_resize = false;
+        c.win.needs_redraw = false;
     });
 
     ctrl.with_window_context(&mut ctx_a, |c| {
@@ -7112,7 +7139,7 @@ fn sidebar_resize_drag_commit_syncs_sibling_window_contexts() {
         "expected sibling window sidebar width to sync to 320.0, got {}",
         ctx_b.ui.layout_cfg.sidebar_width
     );
-    assert!(ctx_b.force_immediate_resize);
+    assert!(ctx_b.state.force_immediate_resize);
     assert!(ctx_b.needs_redraw());
 
     if let Some(parent) = ctrl.settings_path.parent() {
@@ -7366,11 +7393,8 @@ fn server_restart_reattaches_non_default_active_session_and_resets_stale_revisio
         now,
     );
     assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&sk2));
-    assert_eq!(ctrl.workspace.session(&sk2).unwrap().applied_revision, 42);
-    assert!(
-        ctrl.opened_streams
-            .contains(&BlockKey::new(LOCAL_HOST_ID, "sess-2", "blk-2"))
-    );
+    assert_eq!(ctrl.workspace.session(&sk2).unwrap().applied_revision(), 42);
+    assert!(ctrl.is_stream_open(&BlockKey::new(LOCAL_HOST_ID, "sess-2", "blk-2")));
     ctrl.drain_pending_commands();
 
     // 2. Rex server restarts with a new `instance_id` (`inst-after`) and fresh low revisions (1).
@@ -7384,7 +7408,7 @@ fn server_restart_reattaches_non_default_active_session_and_resets_stale_revisio
         now,
     );
     assert_eq!(
-        ctrl.workspace.session(&sk2).unwrap().applied_revision,
+        ctrl.workspace.session(&sk2).unwrap().applied_revision(),
         0,
         "server restart must reset stale view revisions so restored rev=1 is accepted"
     );
@@ -7408,7 +7432,7 @@ fn server_restart_reattaches_non_default_active_session_and_resets_stale_revisio
         },
         now,
     );
-    assert_eq!(ctrl.workspace.session(&sk2).unwrap().applied_revision, 1);
+    assert_eq!(ctrl.workspace.session(&sk2).unwrap().applied_revision(), 1);
     let reopen_cmds = ctrl.drain_pending_commands();
     assert!(
         reopen_cmds.iter().any(|c| matches!(
@@ -7592,6 +7616,763 @@ fn osc7577_program_resume_tracking_badges_redaction_and_server_settings_lifecycl
         c,
         HostCommand::ReloadConfig { host_id } if host_id == LOCAL_HOST_ID
     )));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_app_lifecycle_ignores_stale_close_and_post_shutdown_events() {
+    use crate::app::{AppLifecycle, CloseDecision};
+
+    let mut lc: AppLifecycle<u64, &'static str, ()> = AppLifecycle::Starting;
+    assert!(lc.is_starting());
+    assert!(lc.insert_initial_window((), 1, "win1"));
+    assert_eq!(lc.primary_window_id(), Some(1));
+    assert_eq!(lc.focused_window_id(), Some(1));
+
+    assert!(lc.insert_secondary_window(2, "win2"));
+    assert_eq!(lc.focused_window_id(), Some(2));
+
+    // Close secondary window 2.
+    assert!(matches!(
+        lc.handle_close_request(2),
+        CloseDecision::ClosedSecondary("win2")
+    ));
+    assert_eq!(lc.primary_window_id(), Some(1));
+    assert_eq!(lc.focused_window_id(), Some(1));
+
+    // Duplicate/stale CloseRequested for already-closed window 2 MUST be Ignored, NEVER ShutdownApp!
+    assert!(matches!(lc.handle_close_request(2), CloseDecision::Ignored));
+    assert!(!lc.is_shutting_down());
+    assert_eq!(lc.primary_window_id(), Some(1));
+
+    // Stale focus event for dead window 2 must not corrupt focused_window_id.
+    assert!(!lc.handle_focus(2, true));
+    assert_eq!(lc.focused_window_id(), Some(1));
+    assert!(lc.handle_focus(1, false));
+    assert_eq!(lc.focused_window_id(), None);
+    assert!(lc.handle_focus(1, true));
+    assert_eq!(lc.focused_window_id(), Some(1));
+
+    // Closing last remaining window shuts down cleanly and clears pointers.
+    assert!(matches!(
+        lc.handle_close_request(1),
+        CloseDecision::ShutdownApp
+    ));
+    let (closing, _shared) = lc.begin_shutdown().expect("running state for shutdown");
+    assert_eq!(closing.len(), 1);
+    assert!(lc.is_shutting_down());
+    assert_eq!(lc.primary_window_id(), None);
+    assert_eq!(lc.focused_window_id(), None);
+    assert!(!lc.insert_secondary_window(3, "win3"));
+    assert!(matches!(lc.handle_close_request(1), CloseDecision::Ignored));
+}
+
+#[test]
+fn phase2_secondary_window_close_cancels_rex_prompt_and_tombstones_viewer_download() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let sk = SessionKey::new(LOCAL_HOST_ID, "session:t3");
+
+    let mut win1 =
+        ctrl.create_window_context(1280, 720, 1.0, Some(sk.clone()), Some("block:1".into()));
+    let mut win2 =
+        ctrl.create_window_context(1280, 720, 1.0, Some(sk.clone()), Some("block:1".into()));
+
+    // Open a Rex prompt on win2 (index 1) and start a remote viewer download on win2.
+    let prompt_req = Box::new(ClientPromptRequestedEvent {
+        call_id: "call-win2".into(),
+        action: Some("t3_answer".into()),
+        prompt: PromptSpec {
+            kind: PromptKind::Input,
+            title: "Prompt on secondary window".into(),
+            placeholder: Some("type here".into()),
+            value: None,
+            confirm: Some("OK".into()),
+            multiple: false,
+            allow_other: false,
+            items: Vec::new(),
+        },
+        timeout_ms: 30_000,
+    });
+    ctrl.process_runtime_event_multi(
+        RuntimeEvent::PromptRequested {
+            host_id: LOCAL_HOST_ID.into(),
+            seq: 1,
+            request: prompt_req,
+        },
+        &mut [&mut win1, &mut win2],
+        Some(1),
+        now,
+    );
+    assert!(win2.has_active_rex_prompt());
+    assert!(ctrl.prompts.active().is_some());
+
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
+    ctrl.with_window_context(&mut win2, |c| {
+        let _ = c.open_remote_path_in_viewer(
+            &key,
+            "/remote/report.md",
+            TargetKind::Markdown,
+            None,
+            None,
+        );
+    });
+    let dl_tid = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile command");
+    assert!(win2.has_pending_viewer_download(&dl_tid));
+
+    // Secondary window 2 closes cleanly.
+    let remaining: HashSet<BlockKey> = [key.clone()].into_iter().collect();
+    ctrl.on_secondary_window_closed(&win2, &remaining);
+    assert!(
+        ctrl.prompts.active().is_none(),
+        "closing prompt-owning secondary window must cancel active RexPrompt"
+    );
+    let close_cmds = ctrl.drain_pending_commands();
+    assert!(
+        close_cmds.iter().any(|c| matches!(
+            c,
+            HostCommand::ClientReply { request, .. } if request.call_id == "call-win2"
+        )),
+        "closing prompt-owning secondary window must send cancelled ClientReply: {close_cmds:?}"
+    );
+    assert!(ctrl.cancelled_viewer_downloads.contains(&dl_tid));
+
+    // Late DownloadFinished for the tombstoned transfer_id drops silently (no error toast on win1).
+    ctrl.process_runtime_event_multi(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.into(),
+            session_id: "session:t3".into(),
+            block_id: "block:1".into(),
+            transfer_id: dl_tid.clone(),
+            result: Err("remote vanished".into()),
+        },
+        &mut [&mut win1],
+        Some(0),
+        now,
+    );
+    assert!(win1.ui.toasts.is_empty());
+    assert!(!ctrl.cancelled_viewer_downloads.contains(&dl_tid));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_cancelled_starting_tunnel_stops_late_tunnel_started_without_toast() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let key = BlockKey::new("remote:box", "session:r1", "block:1");
+
+    ctrl.active_tunnels.push(ActiveTunnel {
+        tunnel_id: 77,
+        source_block: key.clone(),
+        tunnel_session_id: "session:r1".into(),
+        remote_host: "127.0.0.1".into(),
+        remote_port: 8080,
+        phase: TunnelPhase::Starting,
+    });
+    ctrl.teardown_tunnels_for_host("remote:box");
+    assert!(ctrl.active_tunnels.is_empty());
+    let _ = ctrl.drain_pending_commands();
+
+    // Late TunnelStarted arrives after teardown -> must send StopPortTunnel and push zero toasts!
+    ctrl.process_runtime_event(
+        RuntimeEvent::TunnelStarted {
+            tunnel_id: 77,
+            key: key.clone(),
+            tunnel_block_id: "block:tun-late".into(),
+            remote_port: 8080,
+            local_port: 18080,
+        },
+        now,
+    );
+    assert!(ctrl.ui.toasts.is_empty());
+    let cmds = ctrl.drain_pending_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        HostCommand::StopPortTunnel {
+            tunnel_id: 77,
+            tunnel_block_id: Some(bid),
+            ..
+        } if bid == "block:tun-late"
+    )));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_navigate_back_and_forward_preserves_zipper_history() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    if let Some(host) = ctrl.workspace.host_mut(LOCAL_HOST_ID) {
+        host.on_session_created(SessionSummary {
+            session_id: "session:s2".into(),
+            label: "S2".into(),
+        });
+        host.on_session_created(SessionSummary {
+            session_id: "session:s3".into(),
+            label: "S3".into(),
+        });
+    }
+
+    let s1 = SessionKey::new(LOCAL_HOST_ID, "session:t3");
+    let s2 = SessionKey::new(LOCAL_HOST_ID, "session:s2");
+    let s3 = SessionKey::new(LOCAL_HOST_ID, "session:s3");
+    ctrl.activate_session(s1.clone(), &HashMap::new());
+    ctrl.activate_session(s2.clone(), &HashMap::new());
+    ctrl.activate_session(s3.clone(), &HashMap::new());
+    assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&s3));
+
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::NavigateBack, now);
+    assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&s2));
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::NavigateBack, now);
+    assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&s1));
+
+    // Forward history MUST remain intact after NavigateBack!
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::NavigateForward, now);
+    assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&s2));
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::NavigateForward, now);
+    assert_eq!(ctrl.workspace.active_session.as_ref(), Some(&s3));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_closed_block_late_data_stream_never_resurrects_zombie_pane() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
+    ctrl.mark_stream_open(&key);
+
+    ctrl.process_runtime_event(
+        RuntimeEvent::ControlEvent {
+            host_id: LOCAL_HOST_ID.into(),
+            seq: 2,
+            event: Box::new(ServerEvent::SessionEvent {
+                session_id: "session:t3".into(),
+                event: SessionEvent::BlockClosed {
+                    block_id: "block:1".into(),
+                },
+            }),
+        },
+        now,
+    );
+    assert!(!ctrl.pane_store.contains(&key));
+    assert!(ctrl.workspace.block(&key).is_none());
+
+    // Late LiveVtChunk arriving after BlockClosed MUST NOT resurrect a zombie PaneRuntime!
+    ctrl.process_runtime_event(
+        RuntimeEvent::DataStream(DataStreamEvent {
+            host_id: LOCAL_HOST_ID.into(),
+            session_id: "session:t3".into(),
+            block_id: "block:1".into(),
+            kind: DataStreamEventKind::LiveVtChunk {
+                bytes: bytes::Bytes::from_static(b"zombie output"),
+                bytes_received: 13,
+            },
+        }),
+        now,
+    );
+    assert!(!ctrl.pane_store.contains(&key));
+    assert!(!ctrl.block_states.contains_key(&key));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_copy_mode_q_exits_even_if_pane_removed() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
+    ctrl.pane_store
+        .create_local_test_pane(&key, 40, 10)
+        .unwrap();
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::EnterCopyMode, now);
+    assert!(ctrl.win.copy_mode.is_some());
+
+    // Simulate backing pane disappearing while Copy Mode is open.
+    ctrl.pane_store.remove_block(&key, None);
+    let q_key = KeyInputEvent {
+        physical_key: PhysicalKey::Unidentified,
+        canonical_key: "q".into(),
+        text: Some("q".into()),
+        unshifted_codepoint: 'q' as u32,
+        mods: Modifiers::default(),
+        pressed: true,
+        repeat: false,
+        composing: false,
+    };
+    ctrl.handle_key(&q_key, now);
+    assert!(
+        ctrl.win.copy_mode.is_none(),
+        "pressing `q` in Copy Mode must exit even if pane bounds are unavailable"
+    );
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_settings_modal_refresh_preserves_sibling_layout_and_inflight_server_action() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let sk = SessionKey::new(LOCAL_HOST_ID, "session:t3");
+
+    let mut ctx_a =
+        ctrl.create_window_context(1280, 720, 1.0, Some(sk.clone()), Some("block:1".into()));
+    let mut ctx_b =
+        ctrl.create_window_context(1280, 720, 1.0, Some(sk.clone()), Some("block:1".into()));
+
+    // Window B collapses its sidebar locally (per-window layout state) and opens Settings.
+    ctrl.with_window_context(&mut ctx_b, |c| {
+        c.ui.layout_cfg.sidebar_collapsed = true;
+        c.open_settings_at(ui_chrome::SettingsCategory::Server);
+    });
+
+    // Window A starts a ServerRestart action.
+    ctrl.with_window_context(&mut ctx_a, |c| {
+        c.dispatch_ui_action(UiAction::UpdateSetting(SettingChange::ServerRestart), now);
+    });
+    assert!(ctrl.server_action.is_busy());
+
+    // Background ServerStatusRefreshed arrives -> must NOT clear unrelated ServerRestart
+    // AND syncing Window B must NOT overwrite its local `sidebar_collapsed = true`!
+    ctrl.process_runtime_event_multi(
+        RuntimeEvent::ServerStatusRefreshed {
+            host_id: LOCAL_HOST_ID.into(),
+            result: Ok(Box::new(rex_proto::types::ServerStatus {
+                pid: 4242,
+                instance_id: "inst-1".into(),
+                host_id: Some("host:local".into()),
+                started_at: "2026-11-29T00:00:00Z".into(),
+                exit_empty: false,
+                session_count: 1,
+                tailscale: None,
+                api_revision: Some(24),
+                api_min_revision: Some(0),
+                config: None,
+                listeners: Vec::new(),
+            })),
+        },
+        &mut [&mut ctx_a, &mut ctx_b],
+        Some(0),
+        now,
+    );
+    assert!(
+        ctrl.server_action.is_busy(),
+        "background ServerStatusRefreshed must not clobber unrelated in-flight ServerRestart"
+    );
+    ctrl.sync_window_context(&mut ctx_b);
+    assert!(
+        ctx_b.ui.layout_cfg.sidebar_collapsed,
+        "modal snapshot refresh must not clobber sibling window's per-window sidebar_collapsed"
+    );
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_view_fetch_failure_retries_on_tick() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let sk = SessionKey::new(LOCAL_HOST_ID, "session:t3");
+
+    ctrl.process_runtime_event(
+        RuntimeEvent::ControlEvent {
+            host_id: LOCAL_HOST_ID.into(),
+            seq: 2,
+            event: Box::new(ServerEvent::SessionEvent {
+                session_id: "session:t3".into(),
+                event: SessionEvent::SessionViewChanged { revision: 5 },
+            }),
+        },
+        now,
+    );
+    let _ = ctrl.drain_pending_commands();
+
+    ctrl.process_runtime_event(
+        RuntimeEvent::SessionViewFetchFailed {
+            host_id: LOCAL_HOST_ID.into(),
+            session_id: "session:t3".into(),
+            session_not_found: false,
+        },
+        now,
+    );
+    assert!(ctrl.workspace.session(&sk).unwrap().needs_view_retry());
+
+    let _ = ctrl.tick(now + Duration::from_millis(50));
+    let retry_cmds = ctrl.drain_pending_commands();
+    assert!(retry_cmds.iter().any(|c| matches!(
+        c,
+        HostCommand::FetchView { host_id, session_id }
+        if host_id == LOCAL_HOST_ID && session_id == "session:t3"
+    )));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_r2_stale_remote_viewer_download_cannot_clobber_reopened_tab() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
+
+    // Click 1 opens remote file -> creates tab_id (load_gen = 1) and transfer_id 1.
+    let tab1 = ctrl.open_remote_path_in_viewer(
+        &key,
+        "/remote/report.md",
+        TargetKind::Markdown,
+        None,
+        None,
+    );
+    let tid1 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("first DownloadFile");
+    assert_eq!(ctrl.ui.viewer.tab_by_id(tab1).unwrap().load_gen(), 1);
+
+    // Click 2 re-opens the exact same remote file -> reuses tab_id, bumps load_gen -> 2,
+    // and tombstones transfer_id 1.
+    let tab2 = ctrl.open_remote_path_in_viewer(
+        &key,
+        "/remote/report.md",
+        TargetKind::Markdown,
+        None,
+        None,
+    );
+    assert_eq!(tab1, tab2);
+    assert_eq!(ctrl.ui.viewer.tab_by_id(tab1).unwrap().load_gen(), 2);
+    assert!(ctrl.cancelled_viewer_downloads.contains(&tid1));
+    let tid2 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("second DownloadFile");
+    assert_ne!(tid1, tid2);
+
+    // Out-of-order failure for stale transfer_id 1 must NOT clobber tab 2 with Error or toast.
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.into(),
+            session_id: "session:t3".into(),
+            block_id: "block:1".into(),
+            transfer_id: tid1,
+            result: Err("stale timeout".into()),
+        },
+        now,
+    );
+    assert!(matches!(
+        ctrl.ui.viewer.tab_by_id(tab1).unwrap().content,
+        ViewerContent::Loading { .. }
+    ));
+    assert!(ctrl.ui.toasts.is_empty());
+
+    // Direct apply_viewer_download_result with stale load_gen=1 also drops cleanly.
+    ctrl.apply_viewer_download_result(
+        LOCAL_HOST_ID.into(),
+        PendingRemoteViewerDownload {
+            tab_id: tab1,
+            load_gen: 1,
+            remote_path: "/remote/report.md".into(),
+            kind: MediaKind::Text,
+        },
+        Err("direct stale failure".into()),
+    );
+    assert!(matches!(
+        ctrl.ui.viewer.tab_by_id(tab1).unwrap().content,
+        ViewerContent::Loading { .. }
+    ));
+    assert!(ctrl.ui.toasts.is_empty());
+
+    // Matching transfer_id 2 error applies cleanly to load_gen=2.
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.into(),
+            session_id: "session:t3".into(),
+            block_id: "block:1".into(),
+            transfer_id: tid2,
+            result: Err("real error".into()),
+        },
+        now,
+    );
+    assert!(matches!(
+        ctrl.ui.viewer.tab_by_id(tab1).unwrap().content,
+        ViewerContent::Error { ref message } if message == "real error"
+    ));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_r2_file_picker_direct_descend_enters_loading_and_rejects_duplicate_dir_listed() {
+    let mut ctrl = make_test_controller();
+    let now = Instant::now();
+    // Use a remote host so FilePicker uses async HostCommand::ListDir -> RuntimeEvent::DirListed.
+    let mut rhost = HostEntry::new(
+        "remote:fp",
+        "Remote FP",
+        RexEndpoint::parse("https://remote-fp.ts.net").unwrap(),
+    );
+    rhost.status = HostStatus::Connected {
+        client_id: "client:r".into(),
+        server_host_id: Some("host:r".into()),
+        api_revision: 24,
+        resumed: false,
+    };
+    rhost.on_session_created(SessionSummary {
+        session_id: "session:r".into(),
+        label: "R".into(),
+    });
+    ctrl.workspace.add_host(rhost);
+    ctrl.workspace
+        .select_session(SessionKey::new("remote:fp", "session:r"));
+    let view = SessionView {
+        revision: 1,
+        session_id: Some("session:r".into()),
+        label: "R".into(),
+        active_window_id: Some("w1".into()),
+        windows: vec![WindowView {
+            window_id: Some("w1".into()),
+            label: "W1".into(),
+            focused_block_id: Some("b1".into()),
+            zoomed_block_id: None,
+            tiled_zoomed_block_id: None,
+            layers: vec![LayerView {
+                layer_id: Some("l1".into()),
+                kind: "tiled".into(),
+                bounds: [0.0, 0.0, 1.0, 1.0],
+                state: None,
+                layout: Some(LayoutNode {
+                    rect: [0.0, 0.0, 1.0, 1.0],
+                    block_id: Some("b1".into()),
+                    split: None,
+                }),
+                blocks: vec![BlockView {
+                    block_id: Some("b1".into()),
+                    label: "sh".into(),
+                    creator_name: Some("com.superlogical.terminal".into()),
+                    flavor: Some("com.superlogical.terminal.shell".into()),
+                    host_id: Some("host:r".into()),
+                    owner: Some("client:r".into()),
+                }],
+            }],
+        }],
+    };
+    ctrl.process_runtime_event(
+        RuntimeEvent::SessionViewUpdated {
+            host_id: "remote:fp".into(),
+            session_id: "session:r".into(),
+            view: Box::new(view),
+            seq: 1,
+        },
+        now,
+    );
+    let _ = ctrl.drain_pending_commands();
+
+    let key = BlockKey::new("remote:fp", "session:r", "b1");
+    ctrl.open_file_picker(ui_chrome::FilePickerPurpose::InsertPath);
+    let req1 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::ListDir { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("ListDir req1");
+    assert!(matches!(
+        ctrl.ui.modal.as_ref().and_then(|m| m.file_picker_phase()),
+        Some(ui_chrome::FilePickerPhase::Loading { .. })
+    ));
+
+    // First delivery succeeds and transitions to Ready.
+    ctrl.process_runtime_event(
+        RuntimeEvent::DirListed {
+            key: key.clone(),
+            request_id: req1,
+            result: Ok(rex_proto::types::TerminalListDirResponse {
+                status: rex_proto::types::ListDirStatus::Ok,
+                path: "/work".into(),
+                home: "/home/u".into(),
+                entries: vec![
+                    rex_proto::types::DirEntry {
+                        name: "sub".into(),
+                        file: false,
+                        symlink: false,
+                    },
+                    rex_proto::types::DirEntry {
+                        name: "keep.rs".into(),
+                        file: true,
+                        symlink: false,
+                    },
+                ],
+                truncated: false,
+            }),
+        },
+        now,
+    );
+    // User types a filter query in Ready state.
+    if let Some(modal) = &mut ctrl.ui.modal
+        && let ui_chrome::ModalContent::FilePicker { input, .. } = &mut modal.content
+    {
+        input.set_text("keep");
+    }
+
+    // Duplicate DirListed with the SAME req1 arriving after Ready MUST be rejected without
+    // wiping the user's filter text or entries!
+    ctrl.process_runtime_event(
+        RuntimeEvent::DirListed {
+            key: key.clone(),
+            request_id: req1,
+            result: Ok(rex_proto::types::TerminalListDirResponse {
+                status: rex_proto::types::ListDirStatus::Ok,
+                path: "/clobbered".into(),
+                home: "/home/u".into(),
+                entries: Vec::new(),
+                truncated: false,
+            }),
+        },
+        now,
+    );
+    let modal = ctrl.ui.modal.as_ref().expect("modal open");
+    if let ui_chrome::ModalContent::FilePicker {
+        current_dir,
+        input,
+        entries,
+        ..
+    } = &modal.content
+    {
+        assert_eq!(current_dir, "/work");
+        assert_eq!(input.text(), "keep");
+        assert_eq!(entries.len(), 2);
+    } else {
+        panic!("expected FilePicker modal");
+    }
+
+    // Direct dispatch of UiAction::FilePickerDescend must enter Loading immediately (blocking
+    // stale Enter clicks) and advance request IDs cleanly.
+    ctrl.dispatch_ui_action(
+        UiAction::FilePickerDescend {
+            path: "/work/sub".into(),
+        },
+        now,
+    );
+    assert!(matches!(
+        ctrl.ui.modal.as_ref().and_then(|m| m.file_picker_phase()),
+        Some(ui_chrome::FilePickerPhase::Loading { .. })
+    ));
+    let req2 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::ListDir { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("ListDir req2");
+    assert_ne!(req1, req2);
+
+    ctrl.process_runtime_event(
+        RuntimeEvent::DirListed {
+            key,
+            request_id: req2,
+            result: Ok(rex_proto::types::TerminalListDirResponse {
+                status: rex_proto::types::ListDirStatus::Ok,
+                path: "/work/sub".into(),
+                home: "/home/u".into(),
+                entries: vec![rex_proto::types::DirEntry {
+                    name: "nested.rs".into(),
+                    file: true,
+                    symlink: false,
+                }],
+                truncated: false,
+            }),
+        },
+        now,
+    );
+    assert!(matches!(
+        ctrl.ui.modal.as_ref().and_then(|m| m.file_picker_phase()),
+        Some(ui_chrome::FilePickerPhase::Ready {
+            ref current_dir,
+            entry_count: 1,
+            ..
+        }) if current_dir == "/work/sub"
+    ));
+
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn phase2_r2_sidebar_filter_escape_respects_overlay_focus_priority() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+
+    // Open FindBar and sidebar filter simultaneously: Escape on sidebar filter must restore
+    // focus to FindBar (via restore_focus_for_overlays), NOT steal it back to Terminal!
+    ctrl.ui.open_find_bar();
+    ctrl.ui.sidebar.open_filter();
+    ctrl.ui.focus.focus_sidebar_filter();
+    let esc = KeyInputEvent {
+        physical_key: PhysicalKey::Escape,
+        canonical_key: "escape".into(),
+        text: None,
+        unshifted_codepoint: 0,
+        mods: Modifiers::default(),
+        pressed: true,
+        repeat: false,
+        composing: false,
+    };
+    ctrl.handle_key(&esc, now);
+    assert!(!ctrl.ui.sidebar.filter_open);
+    assert_eq!(ctrl.ui.focus.current(), &FocusTarget::FindBar);
+
+    // With FindBar closed, Escape on sidebar filter restores Terminal cleanly.
+    ctrl.ui.close_find_bar();
+    ctrl.ui.sidebar.open_filter();
+    ctrl.ui.focus.focus_sidebar_filter();
+    ctrl.handle_key(&esc, now);
+    assert!(!ctrl.ui.sidebar.filter_open);
+    assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
 
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);

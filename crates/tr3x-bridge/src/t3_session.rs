@@ -246,6 +246,136 @@ impl BlockedKind {
     }
 }
 
+/// Bounded OSC 7501 progress percentage guaranteed to be in `0..=100`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProgressPct(u8);
+
+impl ProgressPct {
+    /// Clamps `raw` to `0..=100`.
+    pub const fn new(raw: u8) -> Self {
+        if raw > 100 { Self(100) } else { Self(raw) }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Explicit OSC 7501 activity state machine making illegal combinations (`Idle` + `BlockedKind`,
+/// `Working` + `unseen`, out-of-range progress `> 100`) unrepresentable at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProgramActivity {
+    Blocked {
+        kind: Option<BlockedKind>,
+        progress: Option<ProgressPct>,
+    },
+    Error,
+    Waiting,
+    Working {
+        progress: Option<ProgressPct>,
+    },
+    Done {
+        unseen: bool,
+    },
+    Idle,
+}
+
+impl ProgramActivity {
+    pub const fn from_parts(
+        state: ProgramState,
+        kind: Option<BlockedKind>,
+        progress: Option<u8>,
+        unseen: bool,
+    ) -> Self {
+        let pct = match progress {
+            Some(p) => Some(ProgressPct::new(p)),
+            None => None,
+        };
+        match state {
+            ProgramState::Blocked => Self::Blocked {
+                kind,
+                progress: pct,
+            },
+            ProgramState::Error => Self::Error,
+            ProgramState::Waiting => Self::Waiting,
+            ProgramState::Working => Self::Working { progress: pct },
+            ProgramState::Done => Self::Done { unseen },
+            ProgramState::Idle => Self::Idle,
+        }
+    }
+
+    pub const fn state(self) -> ProgramState {
+        match self {
+            Self::Blocked { .. } => ProgramState::Blocked,
+            Self::Error => ProgramState::Error,
+            Self::Waiting => ProgramState::Waiting,
+            Self::Working { .. } => ProgramState::Working,
+            Self::Done { .. } => ProgramState::Done,
+            Self::Idle => ProgramState::Idle,
+        }
+    }
+
+    pub const fn blocked_kind(self) -> Option<BlockedKind> {
+        match self {
+            Self::Blocked { kind, .. } => kind,
+            _ => None,
+        }
+    }
+
+    pub const fn progress_pct(self) -> Option<ProgressPct> {
+        match self {
+            Self::Blocked { progress, .. } | Self::Working { progress } => progress,
+            _ => None,
+        }
+    }
+
+    pub const fn is_unseen_done(self) -> bool {
+        matches!(self, Self::Done { unseen: true })
+    }
+
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::Blocked { .. } => 6,
+            Self::Error => 5,
+            Self::Waiting => 4,
+            Self::Done { unseen: true } => 3,
+            Self::Working { .. } => 2,
+            Self::Done { unseen: false } => 1,
+            Self::Idle => 0,
+        }
+    }
+
+    pub const fn priority_dot(self) -> PriorityDot {
+        match self {
+            Self::Blocked { .. } => PriorityDot::Blocked,
+            Self::Error => PriorityDot::Error,
+            Self::Done { unseen: true } => PriorityDot::DoneUnseen,
+            Self::Waiting | Self::Working { .. } | Self::Done { unseen: false } | Self::Idle => {
+                PriorityDot::None
+            }
+        }
+    }
+
+    pub const fn working_indicator(self) -> WorkingIndicator {
+        match self {
+            Self::Working { progress: Some(p) }
+            | Self::Blocked {
+                progress: Some(p), ..
+            } => WorkingIndicator::ProgressPie(p.get()),
+            Self::Working { progress: None } => WorkingIndicator::PulseDots,
+            Self::Blocked { progress: None, .. }
+            | Self::Error
+            | Self::Waiting
+            | Self::Done { .. }
+            | Self::Idle => WorkingIndicator::None,
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        self.state().display_label()
+    }
+}
+
 /// Single OSC 7501 program status record reported for a block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatusRecord {
@@ -270,6 +400,11 @@ pub struct ProgramStatusRecord {
 }
 
 impl ProgramStatusRecord {
+    /// Converts this record's state/kind/progress/unseen fields into an explicit [`ProgramActivity`].
+    pub const fn activity(&self) -> ProgramActivity {
+        ProgramActivity::from_parts(self.state, self.kind, self.progress, self.unseen)
+    }
+
     /// Returns the effective app name (`effective_app` if populated, else `app`).
     pub fn resolved_app(&self) -> Option<&str> {
         self.effective_app
@@ -289,6 +424,13 @@ pub struct RolledUpStatus {
     pub title: Option<String>,
     pub msg: Option<String>,
     pub unseen: bool,
+}
+
+impl RolledUpStatus {
+    /// Returns the validated [`ProgramActivity`] for this rolled-up status.
+    pub const fn activity(&self) -> ProgramActivity {
+        ProgramActivity::from_parts(self.state, self.kind, self.progress, self.unseen)
+    }
 }
 
 /// Sanitizes untrusted OSC 7501 `title`/`msg` fields per `docs/gui-spec.md §2.4`:
@@ -313,11 +455,12 @@ pub fn sanitize_status_text(input: &str) -> String {
 pub fn rollup_records(records: &[ProgramStatusRecord]) -> Option<RolledUpStatus> {
     let best = records
         .iter()
-        .max_by_key(|r| r.state.priority_rank(r.unseen))?;
+        .max_by_key(|r| r.activity().priority_rank())?;
+    let activity = best.activity();
     Some(RolledUpStatus {
-        state: best.state,
-        kind: best.kind,
-        progress: best.progress.map(|p| p.min(100)),
+        state: activity.state(),
+        kind: activity.blocked_kind(),
+        progress: activity.progress_pct().map(ProgressPct::get),
         app: best.resolved_app().map(ToOwned::to_owned),
         title: best
             .title
@@ -386,27 +529,13 @@ pub fn build_tab_card(
 ) -> TabCardMetadata {
     let clean_title = sanitize_status_text(raw_title);
     let is_subagent = clean_title.starts_with("↳");
-    let state = status.map(|s| s.state).unwrap_or(ProgramState::Idle);
+    let activity = status
+        .map(RolledUpStatus::activity)
+        .unwrap_or(ProgramActivity::Idle);
+    let state = activity.state();
     let provider = ProviderKind::detect(status.and_then(|s| s.app.as_deref()), process_name);
-
-    let priority_dot = match status {
-        Some(s) if s.state == ProgramState::Blocked => PriorityDot::Blocked,
-        Some(s) if s.state == ProgramState::Error => PriorityDot::Error,
-        Some(s) if s.state == ProgramState::Done && s.unseen => PriorityDot::DoneUnseen,
-        _ => PriorityDot::None,
-    };
-
-    let working_indicator = match status {
-        Some(s) if s.state == ProgramState::Working => match s.progress {
-            Some(pct) => WorkingIndicator::ProgressPie(pct.min(100)),
-            None => WorkingIndicator::PulseDots,
-        },
-        Some(s) if s.state == ProgramState::Blocked => match s.progress {
-            Some(pct) => WorkingIndicator::ProgressPie(pct.min(100)),
-            None => WorkingIndicator::None,
-        },
-        _ => WorkingIndicator::None,
-    };
+    let priority_dot = activity.priority_dot();
+    let working_indicator = activity.working_indicator();
 
     let subtitle = if let Some(msg) = status.and_then(|s| s.msg.as_deref()) {
         if let Some(proj) = project_or_cwd

@@ -709,6 +709,114 @@ pub struct LayerContent {
     pub images: Vec<ImageQuad>,
 }
 
+/// Separate monotonic reset epochs for the monochrome R8 and color RGBA8 glyph atlas planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AtlasEpoch {
+    pub mono_gen: u64,
+    pub color_gen: u64,
+}
+
+impl AtlasEpoch {
+    pub const INITIAL: Self = Self {
+        mono_gen: 1,
+        color_gen: 1,
+    };
+}
+
+/// Explicit atlas-epoch validity state for pre-baked `raw_glyphs` in a [`DrawList`]/[`SceneFrame`].
+///
+/// Tracks whether every pane's pre-baked `raw_glyphs` share a coherent [`AtlasEpoch`] on every
+/// atlas plane they sample (preserving mono/color plane isolation), or whether an earlier pane's
+/// UVs were invalidated mid-frame by a later pane's atlas overflow reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RawGlyphEpochState {
+    /// No pre-baked `raw_glyphs` have been stamped into this frame.
+    #[default]
+    None,
+    /// All stamped panes agree on `epoch` across every atlas plane they sample.
+    Valid {
+        epoch: AtlasEpoch,
+        uses_mono: bool,
+        uses_color: bool,
+    },
+    /// An earlier pane's pre-baked `raw_glyphs` were invalidated mid-frame by a subsequent pane's
+    /// atlas reset (or a pane overflowed again on retry); submission MUST be aborted with
+    /// `FrameRenderOutcome::AtlasResetRetry`.
+    Stale,
+}
+
+impl RawGlyphEpochState {
+    /// Merges a pane's stamped epoch and plane usage into this frame's validity state.
+    ///
+    /// Never silently overwrites an earlier pane's mismatched epoch: if a prior pane sampled a
+    /// plane whose generation advanced before this pane finished, transitions permanently to
+    /// [`Self::Stale`].
+    pub fn record(&mut self, epoch: AtlasEpoch, uses_mono: bool, uses_color: bool) {
+        if !uses_mono && !uses_color {
+            return;
+        }
+        match *self {
+            Self::None => {
+                *self = Self::Valid {
+                    epoch,
+                    uses_mono,
+                    uses_color,
+                };
+            }
+            Self::Stale => {}
+            Self::Valid {
+                epoch: prev_epoch,
+                uses_mono: prev_mono,
+                uses_color: prev_color,
+            } => {
+                let mono_invalidated = prev_mono && prev_epoch.mono_gen != epoch.mono_gen;
+                let color_invalidated = prev_color && prev_epoch.color_gen != epoch.color_gen;
+                if mono_invalidated || color_invalidated {
+                    *self = Self::Stale;
+                } else {
+                    *self = Self::Valid {
+                        epoch,
+                        uses_mono: prev_mono || uses_mono,
+                        uses_color: prev_color || uses_color,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Marks this frame's pre-baked `raw_glyphs` as stale (must rebuild before GPU submission).
+    pub fn mark_stale(&mut self) {
+        *self = Self::Stale;
+    }
+
+    /// Returns `true` iff all pre-baked `raw_glyphs` in this frame remain valid at `current`.
+    ///
+    /// Preserves pure-mono isolation: if `uses_color == false`, a `color_gen` bump does not
+    /// invalidate mono `raw_glyphs`.
+    pub fn is_valid_for(self, current: AtlasEpoch) -> bool {
+        match self {
+            Self::None => true,
+            Self::Stale => false,
+            Self::Valid {
+                epoch,
+                uses_mono,
+                uses_color,
+            } => {
+                (!uses_mono || epoch.mono_gen == current.mono_gen)
+                    && (!uses_color || epoch.color_gen == current.color_gen)
+            }
+        }
+    }
+
+    /// Returns the coherent [`AtlasEpoch`] iff in [`Self::Valid`].
+    pub fn valid_epoch(self) -> Option<AtlasEpoch> {
+        match self {
+            Self::Valid { epoch, .. } => Some(epoch),
+            Self::None | Self::Stale => None,
+        }
+    }
+}
+
 /// Immutable, self-contained frame description ready to render on GPU.
 #[derive(Debug, Clone)]
 pub struct SceneFrame {
@@ -717,7 +825,16 @@ pub struct SceneFrame {
     pub scale_factor: f32,
     pub clear_color: Color,
     pub is_light_mode: bool,
+    /// Explicit atlas-epoch validity state for pre-baked `raw_glyphs` in this frame.
+    pub raw_glyph_epoch_state: RawGlyphEpochState,
     pub layers: BTreeMap<i32, LayerContent>,
+}
+
+impl SceneFrame {
+    /// Returns the coherent [`AtlasEpoch`] for pre-baked `raw_glyphs`, if valid.
+    pub fn raw_glyph_epoch(&self) -> Option<AtlasEpoch> {
+        self.raw_glyph_epoch_state.valid_epoch()
+    }
 }
 
 /// Ergonomic builder for constructing a layered [`SceneFrame`].
@@ -733,7 +850,11 @@ pub struct DrawList {
     clear_color: Color,
     is_light_mode: bool,
     active_layer: i32,
-    clip_stack: Vec<ClipRect>,
+    /// Viewport root clip rect (always present; makes an empty clip stack unrepresentable).
+    root_clip: ClipRect,
+    /// Nested clip rects intersected monotonically with `root_clip`.
+    nested_clips: Vec<ClipRect>,
+    raw_glyph_epoch_state: RawGlyphEpochState,
     layers: BTreeMap<i32, LayerContent>,
 }
 
@@ -754,7 +875,9 @@ impl DrawList {
             clear_color: Color::from_hex(0x0e0e0e),
             is_light_mode: false,
             active_layer: layers::CHROME,
-            clip_stack: vec![root_clip],
+            root_clip,
+            nested_clips: Vec::new(),
+            raw_glyph_epoch_state: RawGlyphEpochState::None,
             layers: BTreeMap::new(),
         }
     }
@@ -801,14 +924,13 @@ impl DrawList {
     /// Pushes a logical-pixel clip rect intersected with the current clip rect.
     pub fn push_clip(&mut self, rect: Rect) {
         let next = self.current_clip().intersect(rect.to_clip_rect());
-        self.clip_stack.push(next);
+        self.nested_clips.push(next);
     }
 
-    /// Pops the top clip rect (preserving the viewport root clip).
-    pub fn pop_clip(&mut self) {
-        if self.clip_stack.len() > 1 {
-            self.clip_stack.pop();
-        }
+    /// Pops the top nested clip rect, returning `true` if a nested clip was popped
+    /// or `false` if already at the immutable viewport `root_clip`.
+    pub fn pop_clip(&mut self) -> bool {
+        self.nested_clips.pop().is_some()
     }
 
     /// Executes `f` with a scoped clip rect.
@@ -818,12 +940,83 @@ impl DrawList {
         self.pop_clip();
     }
 
+    /// Returns the immutable viewport root clip rect in logical pixels.
+    pub fn root_clip(&self) -> ClipRect {
+        self.root_clip
+    }
+
+    /// Returns the number of nested clips pushed above `root_clip`.
+    pub fn clip_depth(&self) -> usize {
+        self.nested_clips.len()
+    }
+
     /// Returns the current active clip rect in logical pixels.
     pub fn current_clip(&self) -> ClipRect {
-        self.clip_stack
-            .last()
-            .copied()
-            .unwrap_or(ClipRect::UNBOUNDED)
+        self.nested_clips.last().copied().unwrap_or(self.root_clip)
+    }
+
+    /// Records the [`AtlasEpoch`] and atlas planes sampled by pre-baked `raw_glyphs`.
+    ///
+    /// Never overwrites an earlier pane's mismatched epoch: transitions to
+    /// [`RawGlyphEpochState::Stale`] if a prior pane sampled a plane whose generation advanced.
+    pub fn stamp_raw_glyph_epoch_planes(
+        &mut self,
+        epoch: AtlasEpoch,
+        uses_mono: bool,
+        uses_color: bool,
+    ) {
+        self.raw_glyph_epoch_state
+            .record(epoch, uses_mono, uses_color);
+    }
+
+    /// Marks pre-baked `raw_glyphs` in this frame as stale so the renderer aborts with
+    /// `FrameRenderOutcome::AtlasResetRetry` rather than submitting wiped UVs.
+    pub fn mark_raw_glyphs_stale(&mut self) {
+        self.raw_glyph_epoch_state.mark_stale();
+    }
+
+    /// Records the [`AtlasEpoch`] under which pre-baked `raw_glyphs` were emitted, inspecting
+    /// pushed `raw_glyphs` for color-plane usage.
+    pub fn stamp_raw_glyph_epoch(&mut self, epoch: AtlasEpoch) {
+        let mut uses_mono = false;
+        let mut uses_color = false;
+        for layer in self.layers.values() {
+            for glyph in &layer.raw_glyphs {
+                if glyph.mode == GLYPH_MODE_MONO {
+                    uses_mono = true;
+                } else {
+                    uses_color = true;
+                }
+            }
+        }
+        if !uses_mono && !uses_color {
+            uses_mono = true;
+        }
+        self.raw_glyph_epoch_state
+            .record(epoch, uses_mono, uses_color);
+    }
+
+    /// Returns the explicit [`RawGlyphEpochState`] for pre-baked `raw_glyphs`.
+    pub fn raw_glyph_epoch_state(&self) -> RawGlyphEpochState {
+        self.raw_glyph_epoch_state
+    }
+
+    /// Returns the coherent [`AtlasEpoch`] for pre-baked `raw_glyphs`, if valid.
+    pub fn raw_glyph_epoch(&self) -> Option<AtlasEpoch> {
+        self.raw_glyph_epoch_state.valid_epoch()
+    }
+
+    pub(crate) fn layer_raw_counts(&self, layer: i32) -> (usize, usize) {
+        self.layers
+            .get(&layer)
+            .map_or((0, 0), |l| (l.quads.len(), l.raw_glyphs.len()))
+    }
+
+    pub(crate) fn truncate_layer_raw(&mut self, layer: i32, quad_len: usize, glyph_len: usize) {
+        if let Some(l) = self.layers.get_mut(&layer) {
+            l.quads.truncate(quad_len);
+            l.raw_glyphs.truncate(glyph_len);
+        }
     }
 
     #[inline]
@@ -1027,6 +1220,7 @@ impl DrawList {
             scale_factor: self.scale_factor,
             clear_color: self.clear_color,
             is_light_mode: self.is_light_mode,
+            raw_glyph_epoch_state: self.raw_glyph_epoch_state,
             layers: self.layers,
         }
     }

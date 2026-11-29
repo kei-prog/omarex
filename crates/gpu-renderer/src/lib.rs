@@ -11,6 +11,9 @@ pub mod draw_list;
 pub mod image_pass;
 pub mod terminal_pass;
 
+#[cfg(test)]
+mod formal_and_prop_tests;
+
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::ops::Range;
@@ -19,24 +22,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 
-pub use atlas::{CellMetrics, GlyphAtlas};
+pub use atlas::{AtlasEpoch, CellMetrics, GlyphAtlas};
 pub use context::{
     AcquiredFrame, AdapterSummary, GpuConfig, GpuContext, OffscreenTarget, PresentModePreference,
-    RenderError, SurfaceState, save_rgba_png,
+    RenderError, StagingBufferState, SurfaceState, save_rgba_png,
 };
 pub use draw_list::{
     ClipRect, Color, CornerRadii, DrawList, FontFamily, FontStyle, FontWeight, GLYPH_MODE_COLOR,
     GLYPH_MODE_MONO, GLYPH_MODE_TINTED_COLOR, GlyphInstance, IconDraw, ImageInstance, ImageQuad,
-    LayerContent, QuadInstance, Rect, SceneFrame, TextAlign, TextRun, layers,
+    LayerContent, QuadInstance, RawGlyphEpochState, Rect, SceneFrame, TextAlign, TextRun, layers,
 };
 pub use image_pass::{
     ImageLayer, ImagePixelFormat, ImageTextureCache, ImageUpload, KittyPlacement,
 };
 pub use terminal_pass::{
-    CellFlags, CursorShape, RowId, StyledCell, TerminalBuildStats, TerminalCursor,
-    TerminalGridSnapshot, TerminalPaneCache, TerminalRowSource, TerminalViewport,
+    CellFlags, CursorOverride, CursorShape, RowId, StyledCell, TerminalBuildStats,
+    TerminalGridSnapshot, TerminalPaneCache, TerminalRowSource, TerminalViewport, VisibleCursor,
 };
 
 #[repr(C)]
@@ -60,6 +63,50 @@ pub struct FrameStats {
     pub image_count: u32,
     pub adapter_name: String,
     pub backend: wgpu::Backend,
+}
+
+/// Explicit outcome of rendering a [`SceneFrame`] into a target view/offscreen texture.
+///
+/// Mirrors `AtlasFrameEpoch.tla`: if a mid-frame glyph atlas overflow invalidates pre-baked
+/// `raw_glyphs` in `frame`, submission is aborted and [`Self::AtlasResetRetry`] is returned
+/// so the caller rebuilds `TerminalPaneCache` + `SceneFrame` at the new epoch rather than
+/// presenting corrupted UVs.
+#[derive(Debug, Clone)]
+pub enum FrameRenderOutcome {
+    Rendered(FrameStats),
+    AtlasResetRetry(AtlasEpoch),
+}
+
+/// Explicit outcome of presenting a [`SceneFrame`] to a windowed swapchain surface.
+///
+/// Mirrors `SurfaceLifecycle.tla`: preserves `FrameStats` even when a suboptimal frame is
+/// presented and triggers swapchain reconfiguration, and separates skipped vs resize-retry vs
+/// atlas-epoch retry outcomes.
+#[derive(Debug, Clone)]
+pub enum SurfacePresentOutcome {
+    /// Frame was rendered and presented normally.
+    Presented(FrameStats),
+    /// Frame was rendered and presented, and the suboptimal swapchain was reconfigured.
+    PresentedAndReconfigured(FrameStats),
+    /// Frame was skipped (minimized/occluded, timeout, or repeated reconfiguration).
+    Skipped,
+    /// Swapchain texture size lagged behind `SceneFrame`; surface was resized for next redraw.
+    ResizedRetry,
+    /// Mid-frame glyph atlas reset invalidated `SceneFrame::raw_glyph_epoch`; rebuild and retry.
+    AtlasResetRetry(AtlasEpoch),
+}
+
+impl SurfacePresentOutcome {
+    pub fn stats(&self) -> Option<&FrameStats> {
+        match self {
+            Self::Presented(s) | Self::PresentedAndReconfigured(s) => Some(s),
+            Self::Skipped | Self::ResizedRetry | Self::AtlasResetRetry(_) => None,
+        }
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        !matches!(self, Self::Presented(_))
+    }
 }
 
 enum DrawCommand {
@@ -409,7 +456,24 @@ impl GpuShared {
     /// Initializes a headless shared GPU context (no window / display server required).
     pub fn new_headless(config: &GpuConfig) -> Result<Arc<Self>, RenderError> {
         let ctx = GpuContext::new_headless(config)?;
-        Ok(Self::from_headless_context(ctx, config))
+        Ok(Self::from_context_with_atlas_sizes(
+            ctx,
+            config,
+            atlas::MONO_ATLAS_SIZE,
+            atlas::COLOR_ATLAS_SIZE,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless_with_atlas_sizes(
+        config: &GpuConfig,
+        mono_size: u32,
+        color_size: u32,
+    ) -> Result<Arc<Self>, RenderError> {
+        let ctx = GpuContext::new_headless(config)?;
+        Ok(Self::from_context_with_atlas_sizes(
+            ctx, config, mono_size, color_size,
+        ))
     }
 
     /// Initializes shared GPU resources alongside the first windowed [`SurfaceRenderer`].
@@ -427,7 +491,12 @@ impl GpuShared {
             scale_factor,
             config,
         )?;
-        let shared = Self::from_headless_context(ctx, config);
+        let shared = Self::from_context_with_atlas_sizes(
+            ctx,
+            config,
+            atlas::MONO_ATLAS_SIZE,
+            atlas::COLOR_ATLAS_SIZE,
+        );
         let _ = shared.pipeline_for_format(surface_state.format());
         let pass = FramePassResources::new(&shared);
         Ok((
@@ -440,7 +509,12 @@ impl GpuShared {
         ))
     }
 
-    fn from_headless_context(ctx: GpuContext, config: &GpuConfig) -> Arc<Self> {
+    fn from_context_with_atlas_sizes(
+        ctx: GpuContext,
+        config: &GpuConfig,
+        mono_size: u32,
+        color_size: u32,
+    ) -> Arc<Self> {
         let globals_bgl = ctx
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -457,7 +531,7 @@ impl GpuShared {
                 }],
             });
 
-        let atlas = GlyphAtlas::new(&ctx.device);
+        let atlas = GlyphAtlas::new_with_plane_sizes(&ctx.device, mono_size, color_size);
         let images = ImageTextureCache::new(&ctx.device, config.image_cache_budget_bytes);
         let atlas_bgl = atlas.bind_group_layout().clone();
         let image_bgl = images.bind_group_layout().clone();
@@ -538,19 +612,35 @@ impl GpuShared {
         &self.ctx.queue
     }
 
-    pub fn atlas(&self) -> MutexGuard<'_, GlyphAtlas> {
-        self.atlas.lock()
+    /// Runs `f` with exclusive access to [`GlyphAtlas`] (single-lock scoped accessor).
+    pub fn with_atlas<R>(&self, f: impl FnOnce(&mut GlyphAtlas) -> R) -> R {
+        let mut atlas = self.atlas.lock();
+        f(&mut atlas)
     }
 
-    pub fn images(&self) -> MutexGuard<'_, ImageTextureCache> {
-        self.images.lock()
+    /// Runs `f` with exclusive access to [`ImageTextureCache`] (single-lock scoped accessor).
+    pub fn with_images<R>(&self, f: impl FnOnce(&mut ImageTextureCache) -> R) -> R {
+        let mut images = self.images.lock();
+        f(&mut images)
+    }
+
+    /// Runs `f` with exclusive access to BOTH [`GlyphAtlas`] and [`ImageTextureCache`],
+    /// structurally enforcing the canonical `atlas -> images` lock order verified in
+    /// `formal/gpu/GpuSharedLocks.tla` so AB-BA deadlocks are unrepresentable.
+    pub fn with_atlas_and_images<R>(
+        &self,
+        f: impl FnOnce(&mut GlyphAtlas, &mut ImageTextureCache) -> R,
+    ) -> R {
+        let mut atlas = self.atlas.lock();
+        let mut images = self.images.lock();
+        f(&mut atlas, &mut images)
     }
 
     /// Uploads or updates a Kitty / hover preview image in the bounded VRAM texture cache.
     pub fn upload_image(&self, upload: ImageUpload<'_>) -> Result<bool, RenderError> {
-        self.images
-            .lock()
-            .upload_or_update(&self.ctx.device, &self.ctx.queue, upload)
+        self.with_images(|images| {
+            images.upload_or_update(&self.ctx.device, &self.ctx.queue, upload)
+        })
     }
 
     /// Creates a reusable offscreen render target for headless screenshots or multi-target tests.
@@ -567,6 +657,31 @@ impl GpuShared {
         self.ctx.readback_offscreen(target)
     }
 
+    /// Renders `frame` into `target_view` using caller-owned [`FramePassResources`],
+    /// returning [`FrameRenderOutcome::AtlasResetRetry`] if a mid-frame atlas overflow
+    /// invalidated pre-baked terminal `raw_glyphs`.
+    pub fn render_to_view_checked(
+        &self,
+        frame: &SceneFrame,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        pass: &mut FramePassResources,
+    ) -> Result<FrameRenderOutcome, RenderError> {
+        render_into_view_shared(self, frame, target_view, target_format, pass, None)
+    }
+
+    /// Renders `frame` into an [`OffscreenTarget`] using caller-owned [`FramePassResources`],
+    /// returning [`FrameRenderOutcome::AtlasResetRetry`] if a mid-frame atlas overflow
+    /// invalidated pre-baked terminal `raw_glyphs`.
+    pub fn render_to_offscreen_checked(
+        &self,
+        frame: &SceneFrame,
+        target: &OffscreenTarget,
+        pass: &mut FramePassResources,
+    ) -> Result<FrameRenderOutcome, RenderError> {
+        render_into_view_shared(self, frame, &target.view, target.format, pass, Some(target))
+    }
+
     /// Renders `frame` into `target_view` using caller-owned [`FramePassResources`].
     pub fn render_to_view_with_pass(
         &self,
@@ -575,7 +690,7 @@ impl GpuShared {
         target_format: wgpu::TextureFormat,
         pass: &mut FramePassResources,
     ) -> Result<FrameStats, RenderError> {
-        render_into_view_shared(self, frame, target_view, target_format, pass, None)
+        unwrap_frame_outcome(self.render_to_view_checked(frame, target_view, target_format, pass))
     }
 
     /// Renders `frame` into an [`OffscreenTarget`] using caller-owned [`FramePassResources`].
@@ -585,7 +700,7 @@ impl GpuShared {
         target: &OffscreenTarget,
         pass: &mut FramePassResources,
     ) -> Result<FrameStats, RenderError> {
-        render_into_view_shared(self, frame, &target.view, target.format, pass, Some(target))
+        unwrap_frame_outcome(self.render_to_offscreen_checked(frame, target, pass))
     }
 
     /// Convenience helper rendering `frame` into an [`OffscreenTarget`] with temporary pass buffers.
@@ -658,20 +773,28 @@ impl SurfaceRenderer {
         self.surface.set_present_mode(&self.shared.ctx.device, mode);
     }
 
-    pub fn render_to_surface(
+    /// Presents `frame` to this swapchain surface with an explicit [`SurfacePresentOutcome`]
+    /// preserving `FrameStats` even on suboptimal swapchain reconfiguration.
+    pub fn present_frame(
         &mut self,
         frame: &SceneFrame,
-    ) -> Result<Option<FrameStats>, RenderError> {
+    ) -> Result<SurfacePresentOutcome, RenderError> {
         render_surface_state(&self.shared, &mut self.surface, &mut self.pass, frame)
     }
 }
 
+/// Explicit target mode of a [`GpuRenderer`] (replaces implicit `Option<SurfaceState>`).
+enum RendererTarget {
+    Headless,
+    Windowed(Box<SurfaceState>),
+}
+
 /// Top-level unified GPU renderer supporting both windowed surfaces and headless PNG readback.
 ///
-/// Internally wraps [`Arc<GpuShared>`] + optional [`SurfaceState`] + [`FramePassResources`] so
-/// existing single-window, benchmark, and headless callers keep working unchanged.
+/// Field drop order is critical on Wayland/Vulkan: `target` (`VkSurfaceKHR`) MUST drop
+/// before `shared` (`wgpu::Device` / `wgpu::Instance`).
 pub struct GpuRenderer {
-    surface: Option<SurfaceState>,
+    target: RendererTarget,
     pass: FramePassResources,
     shared: Arc<GpuShared>,
 }
@@ -682,7 +805,7 @@ impl GpuRenderer {
         let shared = GpuShared::new_headless(&config)?;
         let pass = FramePassResources::new(&shared);
         Ok(Self {
-            surface: None,
+            target: RendererTarget::Headless,
             pass,
             shared,
         })
@@ -704,7 +827,7 @@ impl GpuRenderer {
             &config,
         )?;
         Ok(Self {
-            surface: Some(surface_renderer.surface),
+            target: RendererTarget::Windowed(Box::new(surface_renderer.surface)),
             pass: surface_renderer.pass,
             shared,
         })
@@ -730,20 +853,35 @@ impl GpuRenderer {
         self.shared.queue()
     }
 
-    pub fn atlas(&self) -> MutexGuard<'_, GlyphAtlas> {
-        self.shared.atlas()
+    /// Returns the active surface physical size `(width, height)`, or `None` when headless.
+    pub fn surface_size(&self) -> Option<(u32, u32)> {
+        match &self.target {
+            RendererTarget::Headless => None,
+            RendererTarget::Windowed(surf) => Some(surf.size()),
+        }
     }
 
-    pub fn atlas_mut(&mut self) -> MutexGuard<'_, GlyphAtlas> {
-        self.shared.atlas()
+    /// Returns the active surface scale factor, or `1.0` when headless.
+    pub fn scale_factor(&self) -> f32 {
+        match &self.target {
+            RendererTarget::Headless => 1.0,
+            RendererTarget::Windowed(surf) => surf.scale_factor,
+        }
     }
 
-    pub fn images(&self) -> MutexGuard<'_, ImageTextureCache> {
-        self.shared.images()
+    pub fn with_atlas<R>(&self, f: impl FnOnce(&mut GlyphAtlas) -> R) -> R {
+        self.shared.with_atlas(f)
     }
 
-    pub fn images_mut(&mut self) -> MutexGuard<'_, ImageTextureCache> {
-        self.shared.images()
+    pub fn with_images<R>(&self, f: impl FnOnce(&mut ImageTextureCache) -> R) -> R {
+        self.shared.with_images(f)
+    }
+
+    pub fn with_atlas_and_images<R>(
+        &self,
+        f: impl FnOnce(&mut GlyphAtlas, &mut ImageTextureCache) -> R,
+    ) -> R {
+        self.shared.with_atlas_and_images(f)
     }
 
     /// Uploads or updates a Kitty / hover preview image in the bounded VRAM texture cache.
@@ -753,14 +891,14 @@ impl GpuRenderer {
 
     /// Resizes the windowed swapchain and updates DPI scale factor.
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
-        if let Some(surf) = self.surface.as_mut() {
+        if let RendererTarget::Windowed(surf) = &mut self.target {
             surf.resize(&self.shared.ctx.device, width, height, scale_factor);
         }
     }
 
     /// Switches swapchain presentation mode (`Fifo` vs `Mailbox`).
     pub fn set_present_mode(&mut self, mode: PresentModePreference) {
-        if let Some(surf) = self.surface.as_mut() {
+        if let RendererTarget::Windowed(surf) = &mut self.target {
             surf.set_present_mode(&self.shared.ctx.device, mode);
         }
     }
@@ -774,12 +912,12 @@ impl GpuRenderer {
         self.shared.create_offscreen_target(width, height)
     }
 
-    /// Renders `frame` to the active windowed surface and presents it.
-    pub fn render_to_surface(
+    /// Presents `frame` to the active windowed surface with an explicit [`SurfacePresentOutcome`].
+    pub fn present_frame(
         &mut self,
         frame: &SceneFrame,
-    ) -> Result<Option<FrameStats>, RenderError> {
-        let Some(surf) = self.surface.as_mut() else {
+    ) -> Result<SurfacePresentOutcome, RenderError> {
+        let RendererTarget::Windowed(surf) = &mut self.target else {
             return Err(RenderError::NoSurface);
         };
         render_surface_state(&self.shared, surf, &mut self.pass, frame)
@@ -834,68 +972,183 @@ impl GpuRenderer {
     }
 }
 
+fn unwrap_frame_outcome(
+    res: Result<FrameRenderOutcome, RenderError>,
+) -> Result<FrameStats, RenderError> {
+    match res? {
+        FrameRenderOutcome::Rendered(stats) => Ok(stats),
+        FrameRenderOutcome::AtlasResetRetry(epoch) => Err(RenderError::AtlasResetRequired {
+            mono_gen: epoch.mono_gen,
+            color_gen: epoch.color_gen,
+        }),
+    }
+}
+
+pub(crate) enum BackendAcquire<T> {
+    Ready { texture: T, suboptimal: bool },
+    Reconfigured,
+    Skipped,
+}
+
+/// Internal surface-present operations driving [`drive_surface_present`], enabling both zero-cost
+/// static dispatch for live `SurfaceState` rendering and direct conformance verification of the
+/// real swapchain state machine (`SurfaceLifecycle.tla`).
+pub(crate) trait SurfacePresentBackend {
+    type Texture;
+
+    fn surface_size_and_scale(&self) -> (u32, u32, f32);
+    fn resize(&mut self, width: u32, height: u32, scale_factor: f32);
+    fn acquire_frame(&mut self) -> Result<BackendAcquire<Self::Texture>, RenderError>;
+    fn texture_size(&self, texture: &Self::Texture) -> (u32, u32);
+    fn drop_texture(&mut self, texture: Self::Texture);
+    fn reconfigure(&mut self);
+    fn render_into_texture(
+        &mut self,
+        texture: &Self::Texture,
+    ) -> Result<FrameRenderOutcome, RenderError>;
+    fn present(&mut self, texture: Self::Texture);
+}
+
+pub(crate) fn drive_surface_present<B: SurfacePresentBackend>(
+    backend: &mut B,
+    frame_width: u32,
+    frame_height: u32,
+    frame_scale: f32,
+) -> Result<SurfacePresentOutcome, RenderError> {
+    if frame_width > 0 && frame_height > 0 {
+        let (cur_w, cur_h, cur_scale) = backend.surface_size_and_scale();
+        let needs_resize = (cur_w, cur_h) != (frame_width, frame_height)
+            || (cur_scale - frame_scale.max(0.5)).abs() > f32::EPSILON;
+        if needs_resize {
+            backend.resize(frame_width, frame_height, frame_scale);
+        }
+    }
+
+    let (surface_tex, suboptimal) = match backend.acquire_frame()? {
+        BackendAcquire::Ready {
+            texture,
+            suboptimal,
+        } => (texture, suboptimal),
+        BackendAcquire::Reconfigured => match backend.acquire_frame()? {
+            BackendAcquire::Ready {
+                texture,
+                suboptimal,
+            } => (texture, suboptimal),
+            BackendAcquire::Skipped | BackendAcquire::Reconfigured => {
+                return Ok(SurfacePresentOutcome::Skipped);
+            }
+        },
+        BackendAcquire::Skipped => return Ok(SurfacePresentOutcome::Skipped),
+    };
+
+    // Guard against stale swapchain images whose dimensions lag behind a Hyprland resize:
+    // drop the acquired texture first, then unconditionally reconfigure the swapchain so the
+    // compositor issues fresh images matching the already-updated surface config.
+    if frame_width > 0
+        && frame_height > 0
+        && backend.texture_size(&surface_tex) != (frame_width, frame_height)
+    {
+        backend.drop_texture(surface_tex);
+        backend.reconfigure();
+        return Ok(SurfacePresentOutcome::ResizedRetry);
+    }
+
+    let stats = match backend.render_into_texture(&surface_tex)? {
+        FrameRenderOutcome::Rendered(stats) => stats,
+        FrameRenderOutcome::AtlasResetRetry(epoch) => {
+            backend.drop_texture(surface_tex);
+            return Ok(SurfacePresentOutcome::AtlasResetRetry(epoch));
+        }
+    };
+    backend.present(surface_tex);
+
+    if suboptimal {
+        backend.reconfigure();
+        return Ok(SurfacePresentOutcome::PresentedAndReconfigured(stats));
+    }
+    Ok(SurfacePresentOutcome::Presented(stats))
+}
+
+struct LiveSurfaceBackend<'a> {
+    shared: &'a GpuShared,
+    surface: &'a mut SurfaceState,
+    pass: &'a mut FramePassResources,
+    frame: &'a SceneFrame,
+}
+
+impl SurfacePresentBackend for LiveSurfaceBackend<'_> {
+    type Texture = wgpu::SurfaceTexture;
+
+    fn surface_size_and_scale(&self) -> (u32, u32, f32) {
+        let (w, h) = self.surface.size();
+        (w, h, self.surface.scale_factor)
+    }
+
+    fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
+        self.surface
+            .resize(&self.shared.ctx.device, width, height, scale_factor);
+    }
+
+    fn acquire_frame(&mut self) -> Result<BackendAcquire<Self::Texture>, RenderError> {
+        match self.surface.acquire_frame(&self.shared.ctx.device)? {
+            AcquiredFrame::Ready {
+                texture,
+                suboptimal,
+            } => Ok(BackendAcquire::Ready {
+                texture,
+                suboptimal,
+            }),
+            AcquiredFrame::Reconfigured => Ok(BackendAcquire::Reconfigured),
+            AcquiredFrame::Skipped => Ok(BackendAcquire::Skipped),
+        }
+    }
+
+    fn texture_size(&self, texture: &Self::Texture) -> (u32, u32) {
+        (texture.texture.width(), texture.texture.height())
+    }
+
+    fn drop_texture(&mut self, texture: Self::Texture) {
+        drop(texture);
+    }
+
+    fn reconfigure(&mut self) {
+        self.surface.reconfigure(&self.shared.ctx.device);
+    }
+
+    fn render_into_texture(
+        &mut self,
+        texture: &Self::Texture,
+    ) -> Result<FrameRenderOutcome, RenderError> {
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let format = self.surface.format();
+        render_into_view_shared(self.shared, self.frame, &view, format, self.pass, None)
+    }
+
+    fn present(&mut self, texture: Self::Texture) {
+        self.shared.ctx.queue.present(texture);
+    }
+}
+
 fn render_surface_state(
     shared: &GpuShared,
     surface: &mut SurfaceState,
     pass: &mut FramePassResources,
     frame: &SceneFrame,
-) -> Result<Option<FrameStats>, RenderError> {
-    if frame.physical_width > 0 && frame.physical_height > 0 {
-        let needs_resize = surface.size() != (frame.physical_width, frame.physical_height)
-            || (surface.scale_factor - frame.scale_factor.max(0.5)).abs() > f32::EPSILON;
-        if needs_resize {
-            surface.resize(
-                &shared.ctx.device,
-                frame.physical_width,
-                frame.physical_height,
-                frame.scale_factor,
-            );
-        }
-    }
-
-    let (surface_tex, suboptimal) = match surface.acquire_frame(&shared.ctx.device)? {
-        AcquiredFrame::Ready {
-            texture,
-            suboptimal,
-        } => (texture, suboptimal),
-        AcquiredFrame::Reconfigured => match surface.acquire_frame(&shared.ctx.device)? {
-            AcquiredFrame::Ready {
-                texture,
-                suboptimal,
-            } => (texture, suboptimal),
-            AcquiredFrame::Skipped | AcquiredFrame::Reconfigured => return Ok(None),
-        },
-        AcquiredFrame::Skipped => return Ok(None),
+) -> Result<SurfacePresentOutcome, RenderError> {
+    let mut backend = LiveSurfaceBackend {
+        shared,
+        surface,
+        pass,
+        frame,
     };
-
-    // Guard against stale swapchain images whose dimensions lag behind a Hyprland resize.
-    if frame.physical_width > 0
-        && frame.physical_height > 0
-        && (surface_tex.texture.width() != frame.physical_width
-            || surface_tex.texture.height() != frame.physical_height)
-    {
-        drop(surface_tex);
-        surface.resize(
-            &shared.ctx.device,
-            frame.physical_width,
-            frame.physical_height,
-            frame.scale_factor,
-        );
-        return Ok(None);
-    }
-
-    let view = surface_tex
-        .texture
-        .create_view(&wgpu::TextureViewDescriptor::default());
-    let format = surface.format();
-    let stats = render_into_view_shared(shared, frame, &view, format, pass, None)?;
-    shared.ctx.queue.present(surface_tex);
-
-    if suboptimal {
-        surface.reconfigure(&shared.ctx.device);
-        return Ok(None);
-    }
-    Ok(Some(stats))
+    drive_surface_present(
+        &mut backend,
+        frame.physical_width,
+        frame.physical_height,
+        frame.scale_factor,
+    )
 }
 
 fn render_into_view_shared(
@@ -905,7 +1158,7 @@ fn render_into_view_shared(
     target_format: wgpu::TextureFormat,
     pass_res: &mut FramePassResources,
     offscreen_copy: Option<&OffscreenTarget>,
-) -> Result<FrameStats, RenderError> {
+) -> Result<FrameRenderOutcome, RenderError> {
     if frame.physical_width == 0 || frame.physical_height == 0 {
         return Err(RenderError::InvalidDimensions {
             width: frame.physical_width,
@@ -921,95 +1174,116 @@ fn render_into_view_shared(
     let mut images = shared.images.lock();
     images.begin_frame();
 
-    // Flatten all Z-layers into contiguous GPU instance buffers + compact draw commands.
-    pass_res.staged_quads.clear();
-    pass_res.staged_glyphs.clear();
-    pass_res.staged_images.clear();
-    pass_res.staged_commands.clear();
+    // Check up-front if pre-baked terminal `raw_glyphs` are stale (either from an inter-pane
+    // mid-frame reset or from a prior mono/color atlas epoch mismatch).
+    if !frame.raw_glyph_epoch_state.is_valid_for(atlas.epoch()) {
+        return Ok(FrameRenderOutcome::AtlasResetRetry(atlas.epoch()));
+    }
 
     let scale = frame.scale_factor.max(0.5);
-    for layer in frame.layers.values() {
-        // 1. Quads (backgrounds, rounded cards, borders, shadows, underlines, cursors)
-        if !layer.quads.is_empty() {
-            let start = pass_res.staged_quads.len() as u32;
-            pass_res.staged_quads.extend_from_slice(&layer.quads);
-            let end = pass_res.staged_quads.len() as u32;
-            pass_res
-                .staged_commands
-                .push(DrawCommand::Quads(start..end));
-        }
 
-        // 2. Textured images (Kitty layers / previews), batched by consecutive image_id
-        if !layer.images.is_empty() {
-            let mut current_batch: Option<(u64, u32)> = None;
-            for img in &layer.images {
-                if images.touch_and_get(img.image_id).is_none() {
-                    continue;
-                }
-                let inst = ImageInstance {
-                    bounds: img.bounds.scale(scale).to_array(),
-                    uv_bounds: img.uv_bounds,
-                    clip_rect: img.clip_rect.scale(scale).to_array(),
-                    params: [
-                        img.opacity.clamp(0.0, 1.0),
-                        (img.corner_radius * scale).max(0.0),
-                        0.0,
-                        0.0,
-                    ],
-                };
-                match current_batch {
-                    Some((id, _)) if id == img.image_id => {
-                        pass_res.staged_images.push(inst);
+    // Flatten all Z-layers into contiguous GPU instance buffers + compact draw commands,
+    // retrying once if UI text/icon rasterization triggers an atlas overflow mid-frame.
+    for attempt in 0..2 {
+        let epoch_before = atlas.epoch();
+        pass_res.staged_quads.clear();
+        pass_res.staged_glyphs.clear();
+        pass_res.staged_images.clear();
+        pass_res.staged_commands.clear();
+
+        for layer in frame.layers.values() {
+            // 1. Quads (backgrounds, rounded cards, borders, shadows, underlines, cursors)
+            if !layer.quads.is_empty() {
+                let start = pass_res.staged_quads.len() as u32;
+                pass_res.staged_quads.extend_from_slice(&layer.quads);
+                let end = pass_res.staged_quads.len() as u32;
+                pass_res
+                    .staged_commands
+                    .push(DrawCommand::Quads(start..end));
+            }
+
+            // 2. Textured images (Kitty layers / previews), batched by consecutive image_id
+            if !layer.images.is_empty() {
+                let mut current_batch: Option<(u64, u32)> = None;
+                for img in &layer.images {
+                    if images.touch_and_get(img.image_id).is_none() {
+                        continue;
                     }
-                    Some((prev_id, start)) => {
-                        let end = pass_res.staged_images.len() as u32;
+                    let inst = ImageInstance {
+                        bounds: img.bounds.scale(scale).to_array(),
+                        uv_bounds: img.uv_bounds,
+                        clip_rect: img.clip_rect.scale(scale).to_array(),
+                        params: [
+                            img.opacity.clamp(0.0, 1.0),
+                            (img.corner_radius * scale).max(0.0),
+                            0.0,
+                            0.0,
+                        ],
+                    };
+                    match current_batch {
+                        Some((id, _)) if id == img.image_id => {
+                            pass_res.staged_images.push(inst);
+                        }
+                        Some((prev_id, start)) => {
+                            let end = pass_res.staged_images.len() as u32;
+                            pass_res.staged_commands.push(DrawCommand::Images {
+                                image_id: prev_id,
+                                range: start..end,
+                            });
+                            let next_start = pass_res.staged_images.len() as u32;
+                            pass_res.staged_images.push(inst);
+                            current_batch = Some((img.image_id, next_start));
+                        }
+                        None => {
+                            let next_start = pass_res.staged_images.len() as u32;
+                            pass_res.staged_images.push(inst);
+                            current_batch = Some((img.image_id, next_start));
+                        }
+                    }
+                }
+                if let Some((prev_id, start)) = current_batch {
+                    let end = pass_res.staged_images.len() as u32;
+                    if end > start {
                         pass_res.staged_commands.push(DrawCommand::Images {
                             image_id: prev_id,
                             range: start..end,
                         });
-                        let next_start = pass_res.staged_images.len() as u32;
-                        pass_res.staged_images.push(inst);
-                        current_batch = Some((img.image_id, next_start));
-                    }
-                    None => {
-                        let next_start = pass_res.staged_images.len() as u32;
-                        pass_res.staged_images.push(inst);
-                        current_batch = Some((img.image_id, next_start));
                     }
                 }
             }
-            if let Some((prev_id, start)) = current_batch {
-                let end = pass_res.staged_images.len() as u32;
-                if end > start {
-                    pass_res.staged_commands.push(DrawCommand::Images {
-                        image_id: prev_id,
-                        range: start..end,
-                    });
-                }
+
+            // 3. Glyphs (pre-shaped terminal glyphs + UI text runs + cached SVG icons)
+            let glyph_start = pass_res.staged_glyphs.len() as u32;
+            if !layer.raw_glyphs.is_empty() {
+                pass_res.staged_glyphs.extend_from_slice(&layer.raw_glyphs);
+            }
+            for text_run in &layer.text_runs {
+                atlas.shape_text_run(
+                    text_run,
+                    scale,
+                    &shared.ctx.queue,
+                    &mut pass_res.staged_glyphs,
+                );
+            }
+            for icon in &layer.icons {
+                atlas.emit_icon(icon, scale, &shared.ctx.queue, &mut pass_res.staged_glyphs);
+            }
+            let glyph_end = pass_res.staged_glyphs.len() as u32;
+            if glyph_end > glyph_start {
+                pass_res
+                    .staged_commands
+                    .push(DrawCommand::Glyphs(glyph_start..glyph_end));
             }
         }
 
-        // 3. Glyphs (pre-shaped terminal glyphs + UI text runs + cached SVG icons)
-        let glyph_start = pass_res.staged_glyphs.len() as u32;
-        if !layer.raw_glyphs.is_empty() {
-            pass_res.staged_glyphs.extend_from_slice(&layer.raw_glyphs);
+        let epoch_after = atlas.epoch();
+        if !frame.raw_glyph_epoch_state.is_valid_for(epoch_after) {
+            // UI text/icons overflowed a plane (mono or color) sampled by pre-baked terminal
+            // `raw_glyphs`; abort submission so the caller rebuilds at `epoch_after`.
+            return Ok(FrameRenderOutcome::AtlasResetRetry(epoch_after));
         }
-        for text_run in &layer.text_runs {
-            atlas.shape_text_run(
-                text_run,
-                scale,
-                &shared.ctx.queue,
-                &mut pass_res.staged_glyphs,
-            );
-        }
-        for icon in &layer.icons {
-            atlas.emit_icon(icon, scale, &shared.ctx.queue, &mut pass_res.staged_glyphs);
-        }
-        let glyph_end = pass_res.staged_glyphs.len() as u32;
-        if glyph_end > glyph_start {
-            pass_res
-                .staged_commands
-                .push(DrawCommand::Glyphs(glyph_start..glyph_end));
+        if epoch_after == epoch_before || attempt == 1 {
+            break;
         }
     }
 
@@ -1117,7 +1391,7 @@ fn render_into_view_shared(
     }
 
     if let Some(offscreen) = offscreen_copy {
-        offscreen.encode_copy_to_staging(&mut encoder);
+        offscreen.try_encode_copy_to_staging(&mut encoder)?;
     }
 
     drop(images);
@@ -1126,7 +1400,7 @@ fn render_into_view_shared(
     shared.ctx.queue.submit(Some(encoder.finish()));
     let t_end = Instant::now();
 
-    Ok(FrameStats {
+    Ok(FrameRenderOutcome::Rendered(FrameStats {
         cpu_prepare_us: t_prepared.duration_since(t_start).as_micros() as u64,
         gpu_encode_submit_us: t_end.duration_since(t_prepared).as_micros() as u64,
         total_us: t_end.duration_since(t_start).as_micros() as u64,
@@ -1136,7 +1410,7 @@ fn render_into_view_shared(
         image_count: pass_res.staged_images.len() as u32,
         adapter_name: shared.ctx.adapter_summary.name.clone(),
         backend: shared.ctx.adapter_summary.backend,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1184,7 +1458,7 @@ mod tests {
         let img_a = vec![0xAAu8; 512 * 512 * 4];
         let img_b = vec![0xBBu8; 512 * 512 * 4];
 
-        renderer.images_mut().begin_frame();
+        renderer.with_images(|images| images.begin_frame());
         assert!(
             renderer
                 .upload_image(ImageUpload {
@@ -1211,7 +1485,7 @@ mod tests {
                 .expect("generation cache hit")
         );
 
-        renderer.images_mut().begin_frame();
+        renderer.with_images(|images| images.begin_frame());
         assert!(
             renderer
                 .upload_image(ImageUpload {
@@ -1225,19 +1499,19 @@ mod tests {
                 .expect("upload B")
         );
 
-        let images = renderer.images();
-        assert_eq!(images.len(), 1);
-        assert!(images.get(1).is_none());
-        assert!(images.get(2).is_some());
-        assert_eq!(images.eviction_count(), 1);
-        assert!(images.total_vram_bytes() <= images.max_vram_bytes());
+        renderer.with_images(|images| {
+            assert_eq!(images.len(), 1);
+            assert!(images.get(1).is_none());
+            assert!(images.get(2).is_some());
+            assert_eq!(images.eviction_count(), 1);
+            assert!(images.total_vram_bytes() <= images.max_vram_bytes());
+        });
     }
 
     #[test]
     fn terminal_row_id_caching_and_incremental_dirty_rebuild() {
-        let mut renderer =
-            GpuRenderer::new_headless(GpuConfig::default()).expect("headless renderer");
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+        let renderer = GpuRenderer::new_headless(GpuConfig::default()).expect("headless renderer");
+        let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(14.0, 1.0));
         let viewport = TerminalViewport {
             rect: Rect::new(20.0, 20.0, 600.0, 300.0),
             clip_rect: Rect::new(20.0, 20.0, 600.0, 300.0).to_clip_rect(),
@@ -1287,54 +1561,41 @@ mod tests {
                 CellFlags::CURLY_UNDERLINE | CellFlags::ITALIC,
             )],
         );
-        grid.set_cursor(Some(TerminalCursor {
+        grid.set_cursor(Some(VisibleCursor {
             col: 5,
             row: 0,
             shape: CursorShape::Bar,
             color: Color::from_hex(0xe28203),
             text_color: Color::BLACK,
-            visible: true,
         }));
 
         let mut cache = TerminalPaneCache::new();
         let queue = renderer.queue().clone();
         let mut dl1 = DrawList::new(800, 400, 1.0);
-        let stats1 = cache.build_pane(
-            &grid,
-            &viewport,
-            &mut renderer.atlas_mut(),
-            &queue,
-            &mut dl1,
-        );
+        let stats1 = renderer
+            .with_atlas(|atlas| cache.build_pane(&grid, &viewport, atlas, &queue, &mut dl1));
         assert_eq!(stats1.rebuilt_rows, 3);
         assert_eq!(stats1.cached_rows, 0);
-        let uploads_after_first = renderer.atlas().mono_upload_count();
+        let uploads_after_first = renderer.with_atlas(|atlas| atlas.mono_upload_count());
         assert!(uploads_after_first > 0);
 
         // Second frame: all rows clean -> ZERO rebuilt rows and ZERO new atlas uploads!
         grid.mark_all_clean();
         let mut dl2 = DrawList::new(800, 400, 1.0);
-        let stats2 = cache.build_pane(
-            &grid,
-            &viewport,
-            &mut renderer.atlas_mut(),
-            &queue,
-            &mut dl2,
-        );
+        let stats2 = renderer
+            .with_atlas(|atlas| cache.build_pane(&grid, &viewport, atlas, &queue, &mut dl2));
         assert_eq!(stats2.rebuilt_rows, 0);
         assert_eq!(stats2.cached_rows, 3);
-        assert_eq!(renderer.atlas().mono_upload_count(), uploads_after_first);
+        assert_eq!(
+            renderer.with_atlas(|atlas| atlas.mono_upload_count()),
+            uploads_after_first
+        );
 
         // Third frame: dirty only row 1 -> only 1 row rebuilt, 2 reused from cache!
         grid.mark_row_dirty(1);
         let mut dl3 = DrawList::new(800, 400, 1.0);
-        let stats3 = cache.build_pane(
-            &grid,
-            &viewport,
-            &mut renderer.atlas_mut(),
-            &queue,
-            &mut dl3,
-        );
+        let stats3 = renderer
+            .with_atlas(|atlas| cache.build_pane(&grid, &viewport, atlas, &queue, &mut dl3));
         assert_eq!(stats3.rebuilt_rows, 1);
         assert_eq!(stats3.cached_rows, 2);
     }
@@ -1350,12 +1611,13 @@ mod tests {
         );
         let mut render_state = vt_engine::RenderState::new().expect("create RenderState");
         let _snap = render_state
-            .begin_update(&term, vt_engine::Overscan { above: 1, below: 1 })
-            .expect("begin_update");
-        render_state.end_update().expect("end_update");
+            .start_update(&term, vt_engine::Overscan { above: 1, below: 1 })
+            .expect("start_update")
+            .finish()
+            .expect("finish update");
 
         let palette = omarchy_theme::ThemePalette::default_dark();
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+        let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(14.0, 1.0));
         let viewport = TerminalViewport {
             rect: Rect::new(0.0, 0.0, 800.0, 480.0),
             clip_rect: Rect::new(0.0, 0.0, 800.0, 480.0).to_clip_rect(),
@@ -1374,14 +1636,16 @@ mod tests {
         let mut cache = TerminalPaneCache::new();
         let queue = renderer.queue().clone();
         let mut dl = DrawList::new(800, 480, 1.0);
-        let stats = cache
-            .build_from_vt_render_state(
-                &mut render_state,
-                &viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl,
-            )
+        let stats = renderer
+            .with_atlas(|atlas| {
+                cache.build_from_vt_render_state(
+                    &mut render_state,
+                    &viewport,
+                    atlas,
+                    &queue,
+                    &mut dl,
+                )
+            })
             .expect("build from real libghostty-vt RenderState");
         assert!(
             stats.glyphs >= 16,
@@ -1393,18 +1657,21 @@ mod tests {
 
         // Render clean state on second frame -> 0 rebuilt rows!
         let _snap2 = render_state
-            .begin_update(&term, vt_engine::Overscan { above: 1, below: 1 })
-            .expect("second begin_update");
-        render_state.end_update().expect("second end_update");
+            .start_update(&term, vt_engine::Overscan { above: 1, below: 1 })
+            .expect("second start_update")
+            .finish()
+            .expect("second finish update");
         let mut dl2 = DrawList::new(800, 480, 1.0);
-        let stats2 = cache
-            .build_from_vt_render_state(
-                &mut render_state,
-                &viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl2,
-            )
+        let stats2 = renderer
+            .with_atlas(|atlas| {
+                cache.build_from_vt_render_state(
+                    &mut render_state,
+                    &viewport,
+                    atlas,
+                    &queue,
+                    &mut dl2,
+                )
+            })
             .expect("second build from clean RenderState");
         assert_eq!(stats2.rebuilt_rows, 0);
         assert_eq!(stats2.cached_rows, stats2.total_rows);
@@ -1428,12 +1695,13 @@ mod tests {
 
         let mut render_state = vt_engine::RenderState::new().expect("create RenderState");
         let _snap = render_state
-            .begin_update(&term, vt_engine::Overscan { above: 0, below: 0 })
-            .expect("begin_update");
-        render_state.end_update().expect("end_update");
+            .start_update(&term, vt_engine::Overscan { above: 0, below: 0 })
+            .expect("start_update")
+            .finish()
+            .expect("finish update");
 
         let palette = omarchy_theme::ThemePalette::default_dark();
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, 1.0);
+        let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(14.0, 1.0));
         let viewport = TerminalViewport {
             rect: Rect::new(0.0, 0.0, 400.0, 140.0),
             clip_rect: Rect::new(0.0, 0.0, 400.0, 140.0).to_clip_rect(),
@@ -1453,14 +1721,16 @@ mod tests {
         let queue = renderer.queue().clone();
         let mut dl = DrawList::new(400, 140, 1.0);
         dl.set_clear_color(viewport.default_bg);
-        let stats = cache
-            .build_from_vt_render_state(
-                &mut render_state,
-                &viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl,
-            )
+        let stats = renderer
+            .with_atlas(|atlas| {
+                cache.build_from_vt_render_state(
+                    &mut render_state,
+                    &viewport,
+                    atlas,
+                    &queue,
+                    &mut dl,
+                )
+            })
             .expect("build inverted VT row");
         assert!(
             stats.bg_quads >= 1,
@@ -1497,8 +1767,7 @@ mod tests {
             .join("icons");
         if icons_dir.is_dir() {
             let loaded = renderer
-                .atlas_mut()
-                .load_icons_from_dir(&icons_dir)
+                .with_atlas(|atlas| atlas.load_icons_from_dir(&icons_dir))
                 .expect("load repo SVG icons");
             assert!(loaded > 0);
         }
@@ -1543,7 +1812,7 @@ mod tests {
         let width = 1280u32;
         let height = 760u32;
         let scale = 1.0f32;
-        let metrics = renderer.atlas_mut().measure_monospace_cell(14.0, scale);
+        let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(14.0, scale));
 
         // Omarchy dark theme palette tokens from docs/gui-spec.md.
         let c_frame = Color::from_hex(0x0e0e0e);
@@ -2010,17 +2279,16 @@ mod tests {
                     ),
                 ],
             );
-            grid.set_cursor(Some(TerminalCursor {
+            grid.set_cursor(Some(VisibleCursor {
                 col: 38,
                 row: 13,
                 shape: CursorShape::Bar,
                 color: c_accent,
                 text_color: c_pane,
-                visible: true,
             }));
 
             let queue = renderer.queue().clone();
-            cache.build_pane(&grid, &viewport, &mut renderer.atlas_mut(), &queue, &mut dl);
+            renderer.with_atlas(|atlas| cache.build_pane(&grid, &viewport, atlas, &queue, &mut dl));
 
             // --- Embedded Kitty Image Placement (ABOVE_TEXT) ---
             let mut kitty_placements = vec![KittyPlacement {
@@ -2275,10 +2543,16 @@ mod tests {
         );
 
         // Verify clean atlas reset bumps generation and invalidates terminal cache cleanly.
-        let gen_before = renderer.atlas().generation();
-        renderer.atlas_mut().reset_mono_plane();
-        assert_eq!(renderer.atlas().generation(), gen_before + 1);
-        assert_eq!(renderer.atlas().reset_count(), 1);
+        renderer.with_atlas(|atlas| {
+            let gen_before = atlas.generation();
+            let mono_before = atlas.mono_generation();
+            let color_before = atlas.color_generation();
+            atlas.reset_mono_plane();
+            assert_eq!(atlas.generation(), gen_before + 1);
+            assert_eq!(atlas.mono_generation(), mono_before + 1);
+            assert_eq!(atlas.color_generation(), color_before);
+            assert_eq!(atlas.reset_count(), 1);
+        });
     }
 
     #[test]
@@ -2288,7 +2562,7 @@ mod tests {
         let line = "fn arrow(a: i32) -> bool { a !== 0 && a => b :: c |> d <!-- --> }";
 
         for &scale in &[1.0f32, 2.0f32] {
-            let metrics = renderer.atlas_mut().measure_monospace_cell(13.0, scale);
+            let metrics = renderer.with_atlas(|atlas| atlas.measure_monospace_cell(13.0, scale));
             let cols = 80u16;
             let phys_w = (f32::from(cols) * metrics.cell_width * scale).ceil() as u32;
             let phys_h = (metrics.cell_height * 3.0 * scale).ceil() as u32;
@@ -2335,13 +2609,9 @@ mod tests {
             let mut pane_cache = TerminalPaneCache::new();
             let queue = renderer.queue().clone();
             let mut dl1 = DrawList::new(phys_w, phys_h, scale);
-            let s1 = pane_cache.build_pane(
-                &snap,
-                &viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl1,
-            );
+            let s1 = renderer.with_atlas(|atlas| {
+                pane_cache.build_pane(&snap, &viewport, atlas, &queue, &mut dl1)
+            });
             assert_eq!(s1.rebuilt_rows, 2);
             assert!(s1.glyphs > 30);
 
@@ -2375,13 +2645,9 @@ mod tests {
             // Second clean frame must reuse RowId cache completely (rebuilt_rows == 0).
             snap.mark_all_clean();
             let mut dl2 = DrawList::new(phys_w, phys_h, scale);
-            let s2 = pane_cache.build_pane(
-                &snap,
-                &viewport,
-                &mut renderer.atlas_mut(),
-                &queue,
-                &mut dl2,
-            );
+            let s2 = renderer.with_atlas(|atlas| {
+                pane_cache.build_pane(&snap, &viewport, atlas, &queue, &mut dl2)
+            });
             assert_eq!(s2.rebuilt_rows, 0);
             assert_eq!(s2.cached_rows, 2);
             assert_eq!(s2.glyphs, s1.glyphs);

@@ -18,6 +18,7 @@ pub mod tabbar;
 pub mod text_input;
 pub mod viewer;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use omarchy_theme::Theme;
@@ -25,18 +26,18 @@ use tr3x_bridge::prompts::PromptSession;
 
 pub use anim::{Spring1D, SpringRect};
 pub use draw::{
-    FocusGuard, FocusTarget, FontKind, FontWeight, HitEntry, HitTarget, ModalKind,
-    PaneHeaderButton, SettingChange, SettingsCategory, ShadowSpec, TabReorderOverlay, TextAlign,
-    TextSpan, UiAction, UiDrawList, UiInteraction, UiPrimitive, UiTextMeasurer, ViewerAction,
-    cap_radius, z_layer,
+    BorderSpec, FocusGuard, FocusOwner, FocusTarget, FontKind, FontWeight, HitEntry, HitTarget,
+    HoveredTarget, ModalKind, OverlayFocusStack, PaneHeaderButton, SettingChange, SettingsCategory,
+    ShadowSpec, TabReorderOverlay, TextAlign, TextHighlight, TextSpan, UiAction, UiDrawList,
+    UiInteraction, UiPrimitive, UiTextMeasurer, ViewerAction, cap_radius, z_layer,
 };
 pub use drawer::{
-    ContextMenuItem, ContextMenuState, HoverPreviewState, render_context_menu,
+    ContextMenuItem, ContextMenuState, HoverPreviewState, LineCol, render_context_menu,
     render_hover_preview, render_pr_drawer_chrome, render_tooltip,
 };
 pub use file_paths::{
-    DetectedFilePath, DetectedLink, ParsedFilePath, ResolvedTarget, TargetKind, classify_extension,
-    classify_path, classify_uri, detect_at_byte_offset, detect_at_char_col,
+    DetectedFilePath, DetectedLink, FileLocation, ParsedFilePath, ResolvedTarget, TargetKind,
+    classify_extension, classify_path, classify_uri, detect_at_byte_offset, detect_at_char_col,
     detect_bare_filename_at_char_col, detect_link_at_char_col, detect_thread_uri_at_char_col,
     detect_url_at_char_col, is_thread_uri, parse_file_uri, parse_path_with_location,
     percent_decode, resolve_bare_filename_in_cwd, resolve_bare_filename_in_viewport,
@@ -46,41 +47,51 @@ pub use layout::{
     ChromeLayoutConfig, ChromeRects, DividerGeometry, DropZone, DropZoneHit, FloatingHitZone,
     FloatingLayerSpec, FloatingPaneGeometry, MinimizedCapsuleGeometry, MinimizedCorner,
     PaneDensity, PaneGeometry, PaneHeaderMode, RectF, SplitAxis, SplitLayoutResult, SplitNode,
-    ToolbarBehavior, ToolbarPosition, VIEWER_DEFAULT_RATIO, VIEWER_MAX_RATIO, VIEWER_MIN_RATIO,
-    ViewerSplitGeometry, clamp_viewer_ratio, compute_chrome_layout, compute_chrome_layout_animated,
-    compute_drag_ratio, compute_viewer_drag_ratio, hit_test_divider, hit_test_drop_zone,
-    hit_test_floating_pane, layout_floating_layers, layout_minimized_capsules, layout_splits,
-    layout_workspace_with_viewer, layout_workspace_with_viewer_animated,
+    ToolbarBehavior, ToolbarPosition, ToolbarRects, VIEWER_DEFAULT_RATIO, VIEWER_MAX_RATIO,
+    VIEWER_MIN_RATIO, ViewerSplitGeometry, ViewerSplitMode, clamp_viewer_ratio,
+    compute_chrome_layout, compute_chrome_layout_animated, compute_drag_ratio,
+    compute_viewer_drag_ratio, hit_test_divider, hit_test_drop_zone, hit_test_floating_pane,
+    layout_floating_layers, layout_minimized_capsules, layout_splits, layout_workspace_with_viewer,
+    layout_workspace_with_viewer_animated,
 };
 pub use modal::{
-    DiagnosticsHostRow, DiagnosticsSnapshot, FilePickerEntry, FilePickerPurpose, FindBarState,
-    IosPairingSnapshot, LocalServerState, ModalContent, ModalKey, ModalKeyOutcome, ModalState,
-    QrMatrix, ServerSettingsSnapshot, SettingsViewSnapshot, TailscalePairState, ToastAnchor,
-    ToastItem, ToastSeverity, WhichKeyState, render_find_bar, render_modal, render_toasts,
-    render_which_key,
+    BoundedScroll, DiagnosticsHostRow, DiagnosticsSnapshot, FilePickerEntry, FilePickerPhase,
+    FilePickerPurpose, FilteredPaletteList, FindBarPhase, FindBarState, FindMatchSummary,
+    IosOpState, IosPairingSnapshot, IosPairingView, ListModalKind, ListSelection, LocalServerState,
+    LocalServerView, ModalContent, ModalKey, ModalKeyOutcome, ModalState, QrMatrix, ReadyPairing,
+    RexPromptMode, RunningServerInfo, RunningServerOp, RunningServerUi, ServerSettingsSnapshot,
+    SettingsFocus, SettingsViewSnapshot, StoppedServerOp, StoppedServerUi, TailscalePairState,
+    ThemePreviewState, ToastAnchor, ToastItem, ToastSeverity, WhichKeyState,
+    diagnostics_max_scroll, render_find_bar, render_modal, render_toasts, render_which_key,
 };
 pub use palette::{PaletteItem, PaletteMatcher, ScoredMatch, highlight_spans};
 pub use pane_chrome::{
-    Osc94Progress, Osc94State, PaneChromeOptions, PaneMeta, PortBadge, ResumeBadge,
-    ScrollbarMetrics, render_workspace_chrome,
+    CopyModeKind, Osc94Progress, Osc94ProgressKind, Osc94State, PaneChromeOptions, PaneMeta,
+    PaneStyle, PortBadge, ResumeBadge, ResumeTrust, ScrollbarMetrics, ScrollbarState,
+    render_workspace_chrome,
 };
 pub use sidebar::{
-    ActivitySortMode, HostConnectionState, SidebarHostView, SidebarScrollMetrics,
-    SidebarSessionView, SidebarState, SidebarTabView, TabIconColorPolicy,
-    compute_sidebar_scroll_metrics, render_sidebar,
+    ActivitySortMode, HostConnectionState, HostKind, SidebarFilter, SidebarHostView,
+    SidebarScrollMetrics, SidebarSessionView, SidebarState, SidebarTabView, SidebarViewMode,
+    TabIconColorPolicy, compute_sidebar_scroll_metrics, render_sidebar,
 };
-pub use tabbar::{TabBarView, render_tab_bar};
-pub use text_input::{ImePreedit, TextInput};
+pub use syntax::{LexLineState, QuoteDelim};
+pub use tabbar::{TabBarPlacement, TabBarSurface, TabBarView, render_tab_bar};
+pub use text_input::{EditPhase, HistoryBrowse, ImePreedit, SelectionState, TextInput};
 pub use viewer::{
-    AudioViewerState, ComputedMediaPlacement, DiffGutterKind, DiffLineKind, GitDiffHunk,
-    GitDiffLine, GitFileDiff, ImageViewerState, MAX_ZOOM, MIN_ZOOM, MarkdownInlineImage,
-    MediaViewportState, PdfViewerState, RenderedRowMap, TEXT_LINE_HEIGHT, TextDocPos,
-    TextViewerState, VideoViewerState, ViewerContent, ViewerImagePlacement, ViewerRenderMetrics,
-    ViewerRenderOutput, ViewerSearchMatch, ViewerSearchState, ViewerState, ViewerTab,
-    ViewerTabKind, ZOOM_STEP_FACTOR, compute_fit_zoom, compute_media_placement,
-    extract_markdown_image_refs, format_file_size, is_closing_markdown_fence, parse_markdown_fence,
-    parse_markdown_image_target, render_viewer, render_viewer_with_measurer, scrub_fraction_from_x,
-    scrub_time_from_x,
+    AudioViewerState, ComputedMediaPlacement, DiffGutterKind, DiffLineKind, GitChangeScope,
+    GitDiffHunk, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus, ImageSurface,
+    ImageViewerState, MAX_ZOOM, MIN_ZOOM, MarkdownInlineImage, MediaTimelineLayout,
+    MediaViewportMode, MediaViewportState, NonEmptyTabs, PageBounds, PdfPageLoadState,
+    PdfPageSurface, PdfViewerState, PlaybackStatus, RenderedRowMap, SearchResults,
+    TEXT_LINE_HEIGHT, TextDocKind, TextDocPos, TextLayoutCache, TextSelection, TextTargetLocation,
+    TextViewMode, TextViewerState, VideoFrameSurface, VideoViewerState, ViewerContent,
+    ViewerContentMetrics, ViewerImagePlacement, ViewerLayout, ViewerMetricsKind, ViewerPaneState,
+    ViewerRenderMetrics, ViewerRenderOutput, ViewerSearchMatch, ViewerSearchPhase,
+    ViewerSearchState, ViewerState, ViewerTab, ViewerTabKind, ViewerTabs, WrapMode,
+    ZOOM_STEP_FACTOR, compute_fit_zoom, compute_media_placement, extract_markdown_image_refs,
+    format_file_size, is_closing_markdown_fence, parse_markdown_fence, parse_markdown_image_target,
+    render_viewer, render_viewer_with_measurer, scrub_fraction_from_x, scrub_time_from_x,
 };
 
 /// Snapshot of workspace state fed into [`UiTree::render`] each frame.
@@ -116,6 +127,106 @@ pub struct UiRenderOutput {
     pub draw_list: UiDrawList,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct HostClickMeta {
+    is_local: bool,
+    collapsed: bool,
+    connected: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionClickMeta {
+    collapsed: bool,
+    muted: bool,
+    is_t3: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TabClickMeta {
+    muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PaneClickMeta {
+    is_floating: bool,
+    is_zoomed: bool,
+}
+
+/// Structured per-frame metadata backing right-click context menus and toolbar toggle queries
+/// without ever scraping rendered [`UiDrawList`] primitives or hit entries.
+#[derive(Debug, Default)]
+struct FrameContextMetadata {
+    hosts: HashMap<String, HostClickMeta>,
+    sessions: HashMap<(String, String), SessionClickMeta>,
+    tabs: HashMap<(String, String, String), TabClickMeta>,
+    panes: HashMap<String, PaneClickMeta>,
+    sidebar_auto_collapsed: bool,
+}
+
+impl FrameContextMetadata {
+    fn sync_from_input(&mut self, input: &UiFrameInput, sidebar_auto_collapsed: bool) {
+        self.hosts.clear();
+        self.sessions.clear();
+        self.tabs.clear();
+        self.panes.clear();
+        self.sidebar_auto_collapsed = sidebar_auto_collapsed;
+
+        for h in &input.hosts {
+            self.hosts.insert(
+                h.host_id.clone(),
+                HostClickMeta {
+                    is_local: h.is_local,
+                    collapsed: h.collapsed,
+                    connected: h.connection != HostConnectionState::Offline,
+                },
+            );
+            for s in &h.sessions {
+                self.sessions.insert(
+                    (h.host_id.clone(), s.session_id.clone()),
+                    SessionClickMeta {
+                        collapsed: s.collapsed,
+                        muted: s.muted,
+                        is_t3: s.is_t3_session(),
+                    },
+                );
+                for t in &s.tabs {
+                    self.tabs.insert(
+                        (h.host_id.clone(), s.session_id.clone(), t.window_id.clone()),
+                        TabClickMeta { muted: t.muted },
+                    );
+                }
+            }
+        }
+
+        for meta in &input.pane_metas {
+            let is_zoomed = input.zoomed_pane.as_deref() == Some(meta.block_id.as_str());
+            let is_floating = input
+                .floating_layers
+                .iter()
+                .any(|fl| fl.id == meta.block_id && !fl.minimized);
+            self.panes.insert(
+                meta.block_id.clone(),
+                PaneClickMeta {
+                    is_floating,
+                    is_zoomed,
+                },
+            );
+        }
+        for fl in &input.floating_layers {
+            let entry = self.panes.entry(fl.id.clone()).or_default();
+            if !fl.minimized {
+                entry.is_floating = true;
+            }
+            if input.zoomed_pane.as_deref() == Some(fl.id.as_str()) {
+                entry.is_zoomed = true;
+            }
+        }
+        if let Some(zoomed) = &input.zoomed_pane {
+            self.panes.entry(zoomed.clone()).or_default().is_zoomed = true;
+        }
+    }
+}
+
 /// Top-level UI chrome state coordinator owned by `omarex`.
 pub struct UiTree {
     pub focus: FocusGuard,
@@ -130,10 +241,8 @@ pub struct UiTree {
     pub which_key: Option<WhichKeyState>,
     pub toasts: Vec<ToastItem>,
     pub toast_anchor: ToastAnchor,
-    /// Latest hovered chrome target for tactile hover pills & icon-button tooltips.
-    pub hovered_hit: Option<HitTarget>,
-    /// Bounding rect of `hovered_hit` (used to anchor hover tooltips cleanly).
-    pub hovered_hit_rect: Option<RectF>,
+    /// Unified hovered chrome target + bounding rect (eliminates target/rect skew).
+    pub hovered: Option<HoveredTarget>,
     /// Currently pressed chrome target between pointer-down and pointer-up.
     pub pressed_hit: Option<HitTarget>,
     /// Last pointer coordinates in logical pixels.
@@ -142,8 +251,8 @@ pub struct UiTree {
     pub tabbar_scroll_x: f32,
     /// Visual overlay for active tab drag-to-reorder.
     pub tab_reorder_overlay: Option<TabReorderOverlay>,
-    /// Latest known online/connecting state per host (for `Disconnect` vs `Connect` menu item).
-    host_connected: std::collections::HashMap<String, bool>,
+    /// Structured metadata from the latest frame for context menus & toolbar toggle logic.
+    frame_meta: FrameContextMetadata,
     /// Spring-physics and slide/fade transition state for border, sidebar, viewer, and modals.
     anim: anim::UiAnimationState,
 }
@@ -170,15 +279,38 @@ impl UiTree {
             which_key: None,
             toasts: Vec::new(),
             toast_anchor: ToastAnchor::default(),
-            hovered_hit: None,
-            hovered_hit_rect: None,
+            hovered: None,
             pressed_hit: None,
             pointer_pos: (0.0, 0.0),
             tabbar_scroll_x: 0.0,
             tab_reorder_overlay: None,
-            host_connected: std::collections::HashMap::new(),
+            frame_meta: FrameContextMetadata::default(),
             anim: anim::UiAnimationState::default(),
         }
+    }
+
+    /// Returns the currently hovered chrome target and its bounding rect, if any.
+    #[must_use]
+    pub fn hovered_target(&self) -> Option<&HoveredTarget> {
+        self.hovered.as_ref()
+    }
+
+    /// Snapshot of currently open chrome overlays for strict priority-ordered focus restoration.
+    #[must_use]
+    pub fn overlay_focus_stack(&self) -> OverlayFocusStack {
+        OverlayFocusStack {
+            context_menu_open: self.context_menu.is_some(),
+            modal: self.modal.as_ref().map(ModalState::kind),
+            find_bar_open: self.find_bar.open,
+            sidebar_filter_open: self.sidebar.filter_open,
+            viewer_search_open: self.viewer.search.open,
+            viewer_open: self.viewer.open,
+        }
+    }
+
+    /// Restores keyboard focus to the highest-priority open overlay (or terminal if none).
+    pub fn restore_focus_for_overlays(&mut self) {
+        self.focus.restore_for_overlays(self.overlay_focus_stack());
     }
 
     /// Advances all UI chrome spring and slide/fade animations to `now`.
@@ -209,7 +341,7 @@ impl UiTree {
     #[must_use]
     pub fn interaction(&self) -> UiInteraction<'_> {
         UiInteraction {
-            hovered: self.hovered_hit.as_ref(),
+            hovered: self.hovered.as_ref().map(|h| &h.target),
             pressed: self.pressed_hit.as_ref(),
         }
     }
@@ -218,17 +350,19 @@ impl UiTree {
     /// `true` only when hover state actually changed (avoiding redundant frames on idle motion).
     pub fn update_pointer_hover(&mut self, draw_list: &UiDrawList, px: f32, py: f32) -> bool {
         self.pointer_pos = (px, py);
-        let entry = draw_list.hit_test_entry(px, py);
-        let new_hit = entry.map(|e| e.target.clone());
-        let new_rect = entry.map(|e| e.rect);
+        let new_hovered = draw_list.hit_test_entry(px, py).map(|e| HoveredTarget {
+            target: e.target.clone(),
+            rect: e.rect,
+        });
+        let target_ref = new_hovered.as_ref().map(|h| &h.target);
 
-        let new_tab = match new_hit.as_ref() {
+        let new_tab = match target_ref {
             Some(HitTarget::TabCard { window_id, .. } | HitTarget::TabClose { window_id, .. }) => {
                 Some(window_id.clone())
             }
             _ => None,
         };
-        let new_session = match new_hit.as_ref() {
+        let new_session = match target_ref {
             Some(
                 HitTarget::SessionRow { session_id, .. }
                 | HitTarget::SessionChevron { session_id, .. }
@@ -238,14 +372,13 @@ impl UiTree {
             ) => Some(session_id.clone()),
             _ => None,
         };
-        let new_menu_idx = match new_hit.as_ref() {
+        let new_menu_idx = match target_ref {
             Some(HitTarget::ContextMenuItem { index }) => Some(*index),
             _ => None,
         };
 
-        let mut changed = self.hovered_hit != new_hit || self.hovered_hit_rect != new_rect;
-        self.hovered_hit = new_hit;
-        self.hovered_hit_rect = new_rect;
+        let mut changed = self.hovered != new_hovered;
+        self.hovered = new_hovered;
 
         if self.sidebar.hovered_tab_window_id != new_tab {
             self.sidebar.hovered_tab_window_id = new_tab;
@@ -255,11 +388,12 @@ impl UiTree {
             self.sidebar.hovered_session_id = new_session;
             changed = true;
         }
-        if let Some(menu) = &mut self.context_menu
-            && menu.hovered_index != new_menu_idx
-        {
-            menu.hovered_index = new_menu_idx;
-            changed = true;
+        if let Some(menu) = &mut self.context_menu {
+            let prev = menu.hovered_index_clamped();
+            menu.set_hovered_index(new_menu_idx);
+            if menu.hovered_index_clamped() != prev {
+                changed = true;
+            }
         }
         changed
     }
@@ -280,7 +414,9 @@ impl UiTree {
 
     /// Applies horizontal scroll delta to an overflowing top/bottom tab strip.
     pub fn scroll_tabbar_by(&mut self, delta_x_px: f32) {
-        self.tabbar_scroll_x = (self.tabbar_scroll_x - delta_x_px).max(0.0);
+        if delta_x_px.is_finite() {
+            self.tabbar_scroll_x = (self.tabbar_scroll_x - delta_x_px).max(0.0);
+        }
     }
 
     /// Applies a background `session_view_changed` active-block update while strictly preserving
@@ -293,8 +429,7 @@ impl UiTree {
     pub fn open_modal(&mut self, modal: ModalState) {
         let kind = modal.kind();
         self.context_menu = None;
-        self.anim.closing_modal = None;
-        self.anim.modal_open_progress = anim::Spring1D::transition_from(0.05, 1.0);
+        self.anim.modal.begin_open();
         self.modal = Some(modal);
         self.focus.focus_modal(kind);
     }
@@ -318,29 +453,31 @@ impl UiTree {
         }
     }
 
-    /// Closes any active modal and restores terminal focus immediately while spawning a
-    /// non-blocking visual fade-out shadow.
+    /// Closes any active modal and restores focus to the next highest open overlay (or terminal),
+    /// while spawning a non-blocking visual fade-out shadow.
     pub fn close_modal(&mut self) {
         if let Some(closed) = self.modal.take() {
-            let start_p = self.anim.modal_open_progress.value.clamp(0.05, 1.0);
-            self.anim.closing_modal = Some((closed, anim::Spring1D::transition_from(start_p, 0.0)));
+            self.anim.modal.begin_close(closed);
         }
-        if matches!(self.focus.current(), FocusTarget::Modal(_)) {
-            self.focus.restore_terminal();
+        if matches!(self.focus.owner(), FocusOwner::Modal(_)) {
+            self.restore_focus_for_overlays();
         }
     }
 
-    /// Opens the inline Find bar (`Ctrl+Shift+F`) and focuses it.
+    /// Opens the inline Find bar (`Ctrl+Shift+F`) and focuses it unless a higher-priority
+    /// `ContextMenu` or `Modal` currently owns keyboard focus.
     pub fn open_find_bar(&mut self) {
-        self.find_bar.open = true;
-        self.find_bar.input.select_all();
-        self.focus.focus_find_bar();
+        self.find_bar.open();
+        if self.context_menu.is_none() && self.modal.is_none() {
+            self.focus.focus_find_bar();
+        }
     }
 
+    /// Closes the inline Find bar and restores focus without stealing focus from a higher overlay.
     pub fn close_find_bar(&mut self) {
-        self.find_bar.open = false;
-        if matches!(self.focus.current(), FocusTarget::FindBar) {
-            self.focus.restore_terminal();
+        self.find_bar.close();
+        if self.focus.owner() == FocusOwner::FindBar {
+            self.restore_focus_for_overlays();
         }
     }
 
@@ -350,41 +487,36 @@ impl UiTree {
         self.focus.focus_context_menu();
     }
 
+    /// Closes the active context menu and restores focus to the highest remaining overlay
+    /// (e.g., an open modal stays focused instead of dropping to Terminal!).
     pub fn close_context_menu(&mut self) {
         self.context_menu = None;
-        if matches!(self.focus.current(), FocusTarget::ContextMenu) {
-            self.focus.restore_terminal();
+        if self.focus.owner() == FocusOwner::ContextMenu {
+            self.restore_focus_for_overlays();
         }
     }
 
-    /// Transfers keyboard focus to the docked right-hand Viewer Pane.
+    /// Transfers keyboard focus to the docked right-hand Viewer Pane unless a higher-priority
+    /// `ContextMenu` or `Modal` is open.
     pub fn focus_viewer(&mut self) {
-        if self.viewer.open {
+        if self.viewer.open && self.context_menu.is_none() && self.modal.is_none() {
             self.focus.focus_viewer();
         }
     }
 
-    /// Closes the docked right-hand Viewer Pane and restores terminal focus immediately while
-    /// preserving a non-blocking slide-out shadow.
+    /// Closes the docked right-hand Viewer Pane and restores focus without stealing focus from
+    /// higher-priority overlays, while preserving a non-blocking slide-out shadow.
     pub fn close_viewer(&mut self) {
         if self.viewer.open {
-            let start_p = self.anim.viewer_progress.value.clamp(0.05, 1.0);
-            if let Some(last_vs) = self.anim.last_viewer_split {
-                self.anim.closing_viewer = Some((
-                    last_vs,
-                    self.viewer.clone(),
-                    anim::Spring1D::transition_from(start_p, 0.0),
-                ));
-            }
+            self.anim.viewer.begin_close(self.viewer.clone());
         }
         self.viewer.close_pane();
         self.viewer.close_search();
-        self.anim.viewer_progress.snap(0.0);
         if matches!(
-            self.focus.current(),
-            FocusTarget::Viewer | FocusTarget::ViewerSearch
+            self.focus.owner(),
+            FocusOwner::Viewer | FocusOwner::ViewerSearch
         ) {
-            self.focus.restore_terminal();
+            self.restore_focus_for_overlays();
         }
     }
 
@@ -394,27 +526,19 @@ impl UiTree {
         let closing_last =
             self.viewer.open && self.viewer.tabs.len() == 1 && self.viewer.tabs[0].id == tab_id;
         if closing_last {
-            let start_p = self.anim.viewer_progress.value.clamp(0.05, 1.0);
-            if let Some(last_vs) = self.anim.last_viewer_split {
-                self.anim.closing_viewer = Some((
-                    last_vs,
-                    self.viewer.clone(),
-                    anim::Spring1D::transition_from(start_p, 0.0),
-                ));
-            }
+            self.anim.viewer.begin_close(self.viewer.clone());
         }
         let removed = self.viewer.close_tab_by_id(tab_id);
-        if closing_last && !self.viewer.open {
-            self.anim.viewer_progress.snap(0.0);
-        }
-        if !self.viewer.open
-            && matches!(
-                self.focus.current(),
-                FocusTarget::Viewer | FocusTarget::ViewerSearch
-            )
-        {
+        if !self.viewer.open {
             self.viewer.close_search();
-            self.focus.restore_terminal();
+            if matches!(
+                self.focus.owner(),
+                FocusOwner::Viewer | FocusOwner::ViewerSearch
+            ) {
+                self.restore_focus_for_overlays();
+            }
+        } else if !self.viewer.search.open && self.focus.owner() == FocusOwner::ViewerSearch {
+            self.restore_focus_for_overlays();
         }
         removed
     }
@@ -472,22 +596,23 @@ impl UiTree {
         let hit_rect = entry.rect;
         let hit = entry.target.clone();
 
-        // Right-click opens contextual menus for panes, tabs, and sessions.
+        // Right-click opens contextual menus for panes, tabs, hosts, and sessions using
+        // structured per-frame metadata (never scraping rendered UiDrawList primitives).
         if right_click {
             match hit {
                 HitTarget::PaneSurface { block_id } | HitTarget::PaneHeader { block_id } => {
-                    let is_floating = draw_list.hits.iter().any(|h| {
-                        matches!(&h.target, HitTarget::FloatingHandle { block_id: b, .. } if b == &block_id)
-                    });
-                    let is_zoomed = draw_list.hits.iter().any(|h| {
-                        matches!(&h.target, HitTarget::PaneZoomBadge { block_id: b } if b == &block_id)
-                    });
+                    let meta = self
+                        .frame_meta
+                        .panes
+                        .get(&block_id)
+                        .copied()
+                        .unwrap_or_default();
                     self.open_context_menu(ContextMenuState::for_pane(
                         px,
                         py,
                         block_id,
-                        is_floating,
-                        is_zoomed,
+                        meta.is_floating,
+                        meta.is_zoomed,
                     ));
                     return UiAction::None;
                 }
@@ -496,48 +621,34 @@ impl UiTree {
                     session_id,
                     window_id,
                 } => {
+                    let muted = self
+                        .frame_meta
+                        .tabs
+                        .get(&(host_id.clone(), session_id.clone(), window_id.clone()))
+                        .is_some_and(|m| m.muted);
                     self.open_context_menu(ContextMenuState::for_tab(
-                        px, py, host_id, session_id, window_id, false,
+                        px, py, host_id, session_id, window_id, muted,
                     ));
                     return UiAction::None;
                 }
                 HitTarget::HostHeader { host_id } | HitTarget::HostNewSession { host_id } => {
-                    let row_rect = draw_list
-                        .hits
-                        .iter()
-                        .find(|h| {
-                            matches!(&h.target, HitTarget::HostHeader { host_id: hid } if hid == &host_id)
-                        })
-                        .map_or(hit_rect, |h| h.rect);
-                    let is_local = host_id == "local"
-                        || draw_list.primitives.iter().any(|p| {
-                            matches!(
-                                p,
-                                UiPrimitive::Icon {
-                                    rect,
-                                    icon: IconId::Terminal,
-                                    ..
-                                } if row_rect.contains(rect.center().0, rect.center().1)
-                            )
-                        });
-                    let collapsed = draw_list.primitives.iter().any(|p| {
-                        matches!(
-                            p,
-                            UiPrimitive::Icon {
-                                rect,
-                                icon: IconId::ChevronRight,
-                                ..
-                            } if row_rect.contains(rect.center().0, rect.center().1)
-                        )
-                    });
-                    let is_connected = self.host_connected.get(&host_id).copied().unwrap_or(true);
+                    let meta =
+                        self.frame_meta
+                            .hosts
+                            .get(&host_id)
+                            .copied()
+                            .unwrap_or(HostClickMeta {
+                                is_local: host_id == "local",
+                                collapsed: false,
+                                connected: true,
+                            });
                     self.open_context_menu(ContextMenuState::for_host(
                         px,
                         py,
                         host_id,
-                        is_local,
-                        collapsed,
-                        is_connected,
+                        meta.is_local,
+                        meta.collapsed,
+                        meta.connected,
                     ));
                     return UiAction::None;
                 }
@@ -549,28 +660,20 @@ impl UiTree {
                     host_id,
                     session_id,
                 } => {
-                    let is_t3 = draw_list.hits.iter().any(|h| {
-                        matches!(
-                            &h.target,
-                            HitTarget::SessionNewT3Thread { host_id: hid, session_id: sid }
-                                if hid == &host_id && sid == &session_id
-                        )
-                    });
-                    let has_visible_tabs = draw_list.hits.iter().any(|h| {
-                        matches!(
-                            &h.target,
-                            HitTarget::TabCard { host_id: hid, session_id: sid, .. }
-                                if hid == &host_id && sid == &session_id
-                        )
-                    });
+                    let meta = self
+                        .frame_meta
+                        .sessions
+                        .get(&(host_id.clone(), session_id.clone()))
+                        .copied()
+                        .unwrap_or_default();
                     self.open_context_menu(ContextMenuState::for_session_with_state(
                         px,
                         py,
                         host_id,
                         session_id,
-                        false,
-                        !has_visible_tabs,
-                        is_t3,
+                        meta.muted,
+                        meta.collapsed,
+                        meta.is_t3,
                     ));
                     return UiAction::None;
                 }
@@ -600,9 +703,9 @@ impl UiTree {
                 if let Some(ModalContent::RexPrompt { session, .. }) =
                     self.modal.as_ref().map(|m| &m.content)
                 {
-                    let reply = session.cancel();
+                    let reply = session.cancel_at(Instant::now());
                     self.close_modal();
-                    return UiAction::ReplyRexPrompt(reply);
+                    return reply.map_or(UiAction::CloseModal, UiAction::ReplyRexPrompt);
                 }
                 if matches!(
                     self.modal.as_ref().map(|m| &m.content),
@@ -620,10 +723,16 @@ impl UiTree {
             HitTarget::ModalOtherRow => {
                 if let Some(ModalContent::RexPrompt { session, .. }) =
                     self.modal.as_ref().map(|m| &m.content)
-                    && let Some(reply) = session.submit_other_text()
                 {
-                    self.close_modal();
-                    return UiAction::ReplyRexPrompt(reply);
+                    let now = Instant::now();
+                    if session.is_expired(now) {
+                        self.close_modal();
+                        return UiAction::CloseModal;
+                    }
+                    if let Some(reply) = session.submit_other_text_at(now) {
+                        self.close_modal();
+                        return UiAction::ReplyRexPrompt(reply);
+                    }
                 }
                 UiAction::None
             }
@@ -667,11 +776,7 @@ impl UiTree {
                 {
                     if self.layout_cfg.toolbar_revealed {
                         self.layout_cfg.toolbar_revealed = false;
-                    } else if draw_list
-                        .hits
-                        .iter()
-                        .any(|h| matches!(h.target, HitTarget::ToolbarHotEdge))
-                    {
+                    } else if self.frame_meta.sidebar_auto_collapsed {
                         self.layout_cfg.toolbar_revealed = true;
                     } else {
                         self.layout_cfg.sidebar_collapsed = true;
@@ -698,7 +803,9 @@ impl UiTree {
             HitTarget::SidebarFilterToggle => {
                 if self.sidebar.filter_open {
                     self.sidebar.close_filter();
-                    self.focus.restore_terminal();
+                    if self.focus.owner() == FocusOwner::SidebarFilter {
+                        self.restore_focus_for_overlays();
+                    }
                 } else {
                     self.sidebar.open_filter();
                     self.focus.focus_sidebar_filter();
@@ -706,7 +813,9 @@ impl UiTree {
                 UiAction::None
             }
             HitTarget::SidebarFilterInput => {
-                self.focus.focus_sidebar_filter();
+                if self.sidebar.filter_open {
+                    self.focus.focus_sidebar_filter();
+                }
                 UiAction::None
             }
             HitTarget::NewSessionButton => UiAction::NewSession { host_id: None },
@@ -816,7 +925,9 @@ impl UiTree {
                 UiAction::CloseMinimizedFloating { block_id }
             }
             HitTarget::FindBarInput => {
-                self.focus.focus_find_bar();
+                if self.find_bar.open {
+                    self.focus.focus_find_bar();
+                }
                 UiAction::None
             }
             HitTarget::FindBarPrev => UiAction::FindPrev,
@@ -845,10 +956,11 @@ impl UiTree {
             }
             HitTarget::ViewerTab { tab_id } => {
                 self.viewer.select_tab_by_id(tab_id);
-                if self.viewer.search.open {
-                    self.viewer.recompute_search();
+                if self.focus.owner() == FocusOwner::ViewerSearch && !self.viewer.search.open {
+                    self.restore_focus_for_overlays();
+                } else {
+                    self.focus_viewer();
                 }
-                self.focus_viewer();
                 UiAction::Viewer(ViewerAction::SelectTab { tab_id })
             }
             HitTarget::ViewerTabClose { tab_id } => {
@@ -919,27 +1031,37 @@ impl UiTree {
                 UiAction::Viewer(ViewerAction::OpenLink { url, base_path })
             }
             HitTarget::ViewerSearchInput => {
-                self.focus.focus_viewer_search();
+                if self.viewer.open && self.viewer.search.open {
+                    self.focus.focus_viewer_search();
+                }
                 UiAction::Viewer(ViewerAction::SearchOpen)
             }
             HitTarget::ViewerSearchPrev => {
-                self.focus.focus_viewer_search();
+                if self.viewer.open && self.viewer.search.open {
+                    self.focus.focus_viewer_search();
+                }
                 self.viewer.prev_search_match();
                 UiAction::Viewer(ViewerAction::SearchPrev)
             }
             HitTarget::ViewerSearchNext => {
-                self.focus.focus_viewer_search();
+                if self.viewer.open && self.viewer.search.open {
+                    self.focus.focus_viewer_search();
+                }
                 self.viewer.next_search_match();
                 UiAction::Viewer(ViewerAction::SearchNext)
             }
             HitTarget::ViewerSearchCaseToggle => {
-                self.focus.focus_viewer_search();
+                if self.viewer.open && self.viewer.search.open {
+                    self.focus.focus_viewer_search();
+                }
                 self.viewer.toggle_search_case();
                 UiAction::Viewer(ViewerAction::SearchToggleCase)
             }
             HitTarget::ViewerSearchClose => {
                 self.viewer.close_search();
-                self.focus_viewer();
+                if self.focus.owner() == FocusOwner::ViewerSearch {
+                    self.restore_focus_for_overlays();
+                }
                 UiAction::Viewer(ViewerAction::SearchClose)
             }
             HitTarget::ViewerZoomOut => {
@@ -1103,14 +1225,9 @@ impl UiTree {
     /// active tab changes (including initial attach/bootstrap), scrolls minimally so the active
     /// tab card sits cleanly inside the visible sidebar viewport.
     pub fn sync_sidebar_scroll(&mut self, input: &UiFrameInput) {
-        self.host_connected.clear();
-        for h in &input.hosts {
-            self.host_connected.insert(
-                h.host_id.clone(),
-                h.connection != HostConnectionState::Offline,
-            );
-        }
         let chrome = compute_chrome_layout(input.viewport_w, input.viewport_h, &self.layout_cfg);
+        self.frame_meta
+            .sync_from_input(input, chrome.sidebar_auto_collapsed);
         let Some(sb_rect) = chrome.sidebar else {
             return;
         };
@@ -1167,45 +1284,17 @@ impl UiTree {
         effective_theme.rounding = cfg.pane_corner_radius();
         let theme = &effective_theme;
 
-        // 1. Taffy outer chrome layout (with smooth sidebar open/close slide)
+        // 1. Taffy outer chrome layout (with explicit SidebarAnim FSM)
         let chrome_target = compute_chrome_layout(input.viewport_w, input.viewport_h, &cfg);
-        let sidebar_target_visible = chrome_target.sidebar.is_some();
-        if !self.anim.sidebar_initialized {
-            self.anim
-                .sidebar_progress
-                .snap(if sidebar_target_visible { 1.0 } else { 0.0 });
-            self.anim.sidebar_initialized = true;
-            self.anim.last_sidebar_auto_collapsed = chrome_target.sidebar_auto_collapsed;
-            self.anim.last_sidebar_is_overlay = chrome_target.toolbar_is_overlay;
-        } else if self.anim.last_sidebar_auto_collapsed != chrome_target.sidebar_auto_collapsed {
-            self.anim
-                .sidebar_progress
-                .snap(if sidebar_target_visible { 1.0 } else { 0.0 });
-            self.anim.last_sidebar_auto_collapsed = chrome_target.sidebar_auto_collapsed;
-        } else {
-            self.anim
-                .sidebar_progress
-                .set_target(if sidebar_target_visible { 1.0 } else { 0.0 });
-            if sidebar_target_visible && self.anim.sidebar_progress.value <= 0.005 {
-                self.anim.sidebar_progress.value = 0.08;
-            }
-        }
-        let sp = self.anim.sidebar_progress.value.clamp(0.0, 1.0);
-        let is_overlay_sidebar = chrome_target.toolbar_is_overlay
-            || (self.anim.last_sidebar_is_overlay && !sidebar_target_visible);
-        let chrome = if !is_overlay_sidebar
-            && cfg.toolbar_position.is_sidebar()
-            && cfg.toolbar_behavior == ToolbarBehavior::Always
-        {
+        self.frame_meta
+            .sync_from_input(input, chrome_target.sidebar_auto_collapsed);
+        let sb_frame = self.anim.sidebar.sync(&cfg, &chrome_target);
+        let sp = sb_frame.progress;
+        let chrome = if sb_frame.use_animated_docked_layout {
             compute_chrome_layout_animated(input.viewport_w, input.viewport_h, &cfg, sp)
         } else {
             chrome_target
         };
-        if let Some(sb_rect) = chrome.sidebar {
-            self.anim.last_sidebar_rect = chrome_target.sidebar.or(Some(sb_rect));
-            self.anim.last_sidebar_is_right = cfg.toolbar_position == ToolbarPosition::Right;
-            self.anim.last_sidebar_is_overlay = chrome.toolbar_is_overlay;
-        }
         draw_list.push_rect(chrome.viewport, tokens.surface_frame, None, 0.0, 0.0, None);
 
         if let Some(edge) = chrome.hot_edge {
@@ -1213,17 +1302,6 @@ impl UiTree {
         }
 
         // 2. Optional docked right-hand Viewer Pane horizontal split inside `chrome.workspace`
-        if !self.anim.viewer_initialized {
-            self.anim
-                .viewer_progress
-                .snap(if self.viewer.open { 1.0 } else { 0.0 });
-            self.anim.viewer_initialized = true;
-        } else {
-            self.anim
-                .viewer_progress
-                .set_target(if self.viewer.open { 1.0 } else { 0.0 });
-        }
-        let vp = self.anim.viewer_progress.value.clamp(0.0, 1.0);
         let target_viewer_split = layout_workspace_with_viewer(
             chrome.workspace,
             self.viewer.open,
@@ -1231,9 +1309,10 @@ impl UiTree {
             self.viewer.split_ratio,
             &cfg,
         );
-        if let Some(vs) = target_viewer_split {
-            self.anim.last_viewer_split = Some(vs);
-        }
+        let vp = self
+            .anim
+            .viewer
+            .sync_open(self.viewer.open, target_viewer_split);
         let viewer_split = if self.viewer.open {
             layout_workspace_with_viewer_animated(
                 chrome.workspace,
@@ -1243,14 +1322,14 @@ impl UiTree {
                 &cfg,
                 vp.max(0.05),
             )
-        } else if let Some((ref closing_vs, _, ref closing_sp)) = self.anim.closing_viewer {
+        } else if let Some((closing_vs, _, closing_p)) = self.anim.viewer.closing_shadow() {
             layout_workspace_with_viewer_animated(
                 chrome.workspace,
                 true,
                 closing_vs.effective_ratio >= 0.999,
                 closing_vs.effective_ratio,
                 &cfg,
-                closing_sp.value,
+                closing_p,
             )
         } else {
             None
@@ -1290,8 +1369,7 @@ impl UiTree {
             )
         };
 
-        // Sync spring-physics active-pane border target (snaps on first pane, window resize,
-        // or split-divider resize; spring-animates on focus switch or zoom toggle).
+        // Sync spring-physics active-pane border target via explicit ActiveBorderAnim FSM.
         let focused_pane = tiled_panes
             .iter()
             .find(|g| {
@@ -1301,40 +1379,12 @@ impl UiTree {
                     .any(|m| m.block_id == g.id && m.focused)
             })
             .or_else(|| tiled_panes.first());
-        let spring_active_border = if let Some(fgeo) = focused_pane {
-            let target = fgeo.card_rect;
-            let same_block = self.anim.active_border_block.as_deref() == Some(fgeo.id.as_str());
-            let zoom_changed = self.anim.active_border_zoomed != input.zoomed_pane;
-            let viewport_changed =
-                self.anim.active_border_viewport != Some((input.viewport_w, input.viewport_h));
+        let spring_active_border = self.anim.active_border.sync(
+            focused_pane.map(|g| (g.id.as_str(), g.card_rect)),
+            (input.viewport_w, input.viewport_h),
+            input.zoomed_pane.as_deref(),
+        );
 
-            match &mut self.anim.active_border_rect {
-                None => {
-                    self.anim.active_border_rect = Some(SpringRect::from_rect(target));
-                }
-                Some(rect) => {
-                    if !same_block || zoom_changed {
-                        rect.set_target(target);
-                    } else if viewport_changed || rect.target() != target {
-                        rect.snap(target);
-                    }
-                }
-            }
-            self.anim.active_border_block = Some(fgeo.id.clone());
-            self.anim.active_border_viewport = Some((input.viewport_w, input.viewport_h));
-            self.anim.active_border_zoomed = input.zoomed_pane.clone();
-            self.anim.active_border_rect.map(|r| r.current())
-        } else {
-            self.anim.active_border_rect = None;
-            self.anim.active_border_block = None;
-            self.anim.active_border_viewport = Some((input.viewport_w, input.viewport_h));
-            self.anim.active_border_zoomed = input.zoomed_pane.clone();
-            None
-        };
-
-        if self.viewer.open {
-            self.anim.closing_viewer = None;
-        }
         let interaction = self.interaction();
         let show_sidebar_expand = cfg.toolbar_position.is_sidebar()
             && chrome.sidebar.is_none()
@@ -1361,8 +1411,8 @@ impl UiTree {
 
         // 2c. Docked right-hand tabbed Viewer Pane (with slide/fade open & non-blocking close shadow)
         let viewer_focused = matches!(
-            self.focus.current(),
-            FocusTarget::Viewer | FocusTarget::ViewerSearch
+            self.focus.owner(),
+            FocusOwner::Viewer | FocusOwner::ViewerSearch
         );
         let viewer_out = if self.viewer.open {
             if let Some(target_vs) = target_viewer_split {
@@ -1380,13 +1430,39 @@ impl UiTree {
                         measurer,
                     )
                 } else {
-                    draw_list.push_clip(chrome.workspace);
+                    draw_list.with_clip(chrome.workspace, |draw_list| {
+                        let start_p = draw_list.primitives.len();
+                        let out = render_viewer_with_measurer(
+                            draw_list,
+                            target_vs,
+                            &self.viewer,
+                            viewer_focused,
+                            self.pane_options.highlight_active_border,
+                            self.pane_options.active_border_opacity,
+                            interaction,
+                            theme,
+                            anim_phase,
+                            measurer,
+                        );
+                        let dx = (1.0 - vp) * target_vs.viewer_rect.w;
+                        draw_list.apply_transition(start_p, dx, 0.0, vp.max(0.05));
+                        out
+                    })
+                }
+            } else {
+                ViewerRenderOutput::default()
+            }
+        } else if let Some((closing_vs, closing_state, p)) = self.anim.viewer.closing_shadow() {
+            if p > 0.005 {
+                let closing_vs = *closing_vs;
+                draw_list.with_clip(chrome.workspace, |draw_list| {
                     let start_p = draw_list.primitives.len();
-                    let out = render_viewer_with_measurer(
-                        &mut draw_list,
-                        target_vs,
-                        &self.viewer,
-                        viewer_focused,
+                    let start_h = draw_list.hits.len();
+                    let _ = render_viewer_with_measurer(
+                        draw_list,
+                        closing_vs,
+                        closing_state,
+                        false,
                         self.pane_options.highlight_active_border,
                         self.pane_options.active_border_opacity,
                         interaction,
@@ -1394,38 +1470,10 @@ impl UiTree {
                         anim_phase,
                         measurer,
                     );
-                    let dx = (1.0 - vp) * target_vs.viewer_rect.w;
-                    draw_list.apply_transition(start_p, dx, 0.0, vp.max(0.05));
-                    draw_list.pop_clip();
-                    out
-                }
-            } else {
-                ViewerRenderOutput::default()
-            }
-        } else if let Some((ref closing_vs, ref closing_state, ref closing_sp)) =
-            self.anim.closing_viewer
-        {
-            let p = closing_sp.value.clamp(0.0, 1.0);
-            if p > 0.005 {
-                draw_list.push_clip(chrome.workspace);
-                let start_p = draw_list.primitives.len();
-                let start_h = draw_list.hits.len();
-                let _ = render_viewer_with_measurer(
-                    &mut draw_list,
-                    *closing_vs,
-                    closing_state,
-                    false,
-                    self.pane_options.highlight_active_border,
-                    self.pane_options.active_border_opacity,
-                    interaction,
-                    theme,
-                    anim_phase,
-                    measurer,
-                );
-                draw_list.hits.truncate(start_h);
-                let dx = (1.0 - p) * closing_vs.viewer_rect.w;
-                draw_list.apply_transition(start_p, dx, 0.0, p);
-                draw_list.pop_clip();
+                    draw_list.hits.truncate(start_h);
+                    let dx = (1.0 - p) * closing_vs.viewer_rect.w;
+                    draw_list.apply_transition(start_p, dx, 0.0, p);
+                });
             }
             ViewerRenderOutput::default()
         } else {
@@ -1468,51 +1516,51 @@ impl UiTree {
                 } else {
                     -(1.0 - sp) * full_rect.w
                 };
-                draw_list.push_clip(if chrome.toolbar_is_overlay {
+                let clip = if chrome.toolbar_is_overlay {
                     chrome.viewport
                 } else {
                     sb_rect
-                });
-                let start_p = draw_list.primitives.len();
-                let start_h = draw_list.hits.len();
-                let scroll = render_sidebar(
-                    &mut draw_list,
-                    full_rect,
-                    chrome.sidebar_resize_handle,
-                    cfg.toolbar_position == ToolbarPosition::Right,
-                    chrome.toolbar_is_overlay,
-                    &input.hosts,
-                    &self.sidebar,
-                    self.focus.current(),
-                    interaction,
-                    theme,
-                    anim_phase,
-                    self.tab_reorder_overlay.as_ref(),
-                );
-                if !sidebar_target_visible {
-                    draw_list.hits.truncate(start_h);
-                }
-                draw_list.apply_transition(start_p, dx, 0.0, sp.max(0.05));
-                draw_list.pop_clip();
-                scroll
+                };
+                draw_list.with_clip(clip, |draw_list| {
+                    let start_p = draw_list.primitives.len();
+                    let start_h = draw_list.hits.len();
+                    let scroll = render_sidebar(
+                        draw_list,
+                        full_rect,
+                        chrome.sidebar_resize_handle,
+                        cfg.toolbar_position == ToolbarPosition::Right,
+                        chrome.toolbar_is_overlay,
+                        &input.hosts,
+                        &self.sidebar,
+                        self.focus.current(),
+                        interaction,
+                        theme,
+                        anim_phase,
+                        self.tab_reorder_overlay.as_ref(),
+                    );
+                    if !sb_frame.target_visible {
+                        draw_list.hits.truncate(start_h);
+                    }
+                    draw_list.apply_transition(start_p, dx, 0.0, sp.max(0.05));
+                    scroll
+                })
             } else {
                 SidebarScrollMetrics::default()
             }
-        } else if !sidebar_target_visible && sp > 0.005 && self.anim.last_sidebar_is_overlay {
-            if let Some(prev_sb) = self.anim.last_sidebar_rect {
-                let dx = if self.anim.last_sidebar_is_right {
-                    (1.0 - sp) * prev_sb.w
-                } else {
-                    -(1.0 - sp) * prev_sb.w
-                };
-                draw_list.push_clip(chrome.viewport);
+        } else if let Some((prev_sb, prev_right, ghost_p)) = sb_frame.closing_overlay_ghost {
+            let dx = if prev_right {
+                (1.0 - ghost_p) * prev_sb.w
+            } else {
+                -(1.0 - ghost_p) * prev_sb.w
+            };
+            draw_list.with_clip(chrome.viewport, |draw_list| {
                 let start_p = draw_list.primitives.len();
                 let start_h = draw_list.hits.len();
                 let _ = render_sidebar(
-                    &mut draw_list,
+                    draw_list,
                     prev_sb,
                     None,
-                    self.anim.last_sidebar_is_right,
+                    prev_right,
                     true,
                     &input.hosts,
                     &self.sidebar,
@@ -1523,9 +1571,8 @@ impl UiTree {
                     None,
                 );
                 draw_list.hits.truncate(start_h);
-                draw_list.apply_transition(start_p, dx, 0.0, sp);
-                draw_list.pop_clip();
-            }
+                draw_list.apply_transition(start_p, dx, 0.0, ghost_p);
+            });
             SidebarScrollMetrics::default()
         } else {
             if let Some(tb_rect) = chrome.tab_bar {
@@ -1614,7 +1661,7 @@ impl UiTree {
 
         // 8. Active centered Modal (Command Palette, Settings, `rex.ui` prompt, etc.)
         if let Some(modal) = &self.modal {
-            let mp = self.anim.modal_open_progress.value.clamp(0.05, 1.0);
+            let mp = self.anim.modal.open_progress();
             let start_p = draw_list.primitives.len();
             render_modal(
                 &mut draw_list,
@@ -1627,22 +1674,21 @@ impl UiTree {
             if mp < 0.995 {
                 draw_list.apply_transition(start_p, 0.0, (1.0 - mp) * 10.0, mp);
             }
-        } else if let Some((ref closing_modal, ref closing_sp)) = self.anim.closing_modal {
-            let p = closing_sp.value.clamp(0.0, 1.0);
-            if p > 0.005 {
-                let start_p = draw_list.primitives.len();
-                let start_h = draw_list.hits.len();
-                render_modal(
-                    &mut draw_list,
-                    chrome.viewport,
-                    closing_modal,
-                    interaction,
-                    theme,
-                    now,
-                );
-                draw_list.hits.truncate(start_h);
-                draw_list.apply_transition(start_p, 0.0, (1.0 - p) * 10.0, p);
-            }
+        } else if let Some((closing_modal, p)) = self.anim.modal.closing_shadow()
+            && p > 0.005
+        {
+            let start_p = draw_list.primitives.len();
+            let start_h = draw_list.hits.len();
+            render_modal(
+                &mut draw_list,
+                chrome.viewport,
+                closing_modal,
+                interaction,
+                theme,
+                now,
+            );
+            draw_list.hits.truncate(start_h);
+            draw_list.apply_transition(start_p, 0.0, (1.0 - p) * 10.0, p);
         }
 
         // 9. Topmost Right-Click Context Menu
@@ -1654,11 +1700,10 @@ impl UiTree {
         if self.context_menu.is_none()
             && self.hover_preview.is_none()
             && self.pressed_hit.is_none()
-            && let Some(hit) = self.hovered_hit.as_ref()
-            && let Some(tip) = hit.tooltip_text()
-            && let Some(anchor) = self.hovered_hit_rect
+            && let Some(hovered) = self.hovered.as_ref()
+            && let Some(tip) = hovered.target.tooltip_text()
         {
-            render_tooltip(&mut draw_list, chrome.viewport, anchor, tip, theme);
+            render_tooltip(&mut draw_list, chrome.viewport, hovered.rect, tip, theme);
         }
 
         UiRenderOutput {
@@ -2115,18 +2160,14 @@ mod tests {
             header: "MODE: RESIZE".into(),
             exclusive: true,
             hints: vec![
-                tr3x_bridge::keymap::WhichKeyHint {
-                    next_key: tr3x_bridge::keymap::KeyChord::parse("left").unwrap(),
-                    display_key: "Left".into(),
-                    action: Some("pane.resize".into()),
-                    is_prefix: false,
-                },
-                tr3x_bridge::keymap::WhichKeyHint {
-                    next_key: tr3x_bridge::keymap::KeyChord::parse("=").unwrap(),
-                    display_key: "=".into(),
-                    action: Some("pane.balance".into()),
-                    is_prefix: false,
-                },
+                tr3x_bridge::keymap::WhichKeyHint::action(
+                    tr3x_bridge::keymap::KeyChord::parse("left").unwrap(),
+                    "pane.resize",
+                ),
+                tr3x_bridge::keymap::WhichKeyHint::action(
+                    tr3x_bridge::keymap::KeyChord::parse("=").unwrap(),
+                    "pane.balance",
+                ),
             ],
         });
         tree.toasts.push(ToastItem {
@@ -3313,12 +3354,51 @@ mod tests {
             }
         );
         assert!(tree.modal.is_some(), "Tab must keep file picker open");
+        // M1: While Loading, Enter and Backspace are gated so stale directories cannot be accepted.
+        assert_eq!(tree.handle_modal_key(ModalKey::Enter), UiAction::None);
+        assert_eq!(tree.handle_modal_key(ModalKey::Backspace), UiAction::None);
+        // Deliver directory response for `/work/src`.
+        let req1 = tree.modal.as_ref().unwrap().file_picker_request_id();
+        assert!(
+            tree.modal
+                .as_mut()
+                .unwrap()
+                .set_file_picker_entries_for_request(
+                    req1,
+                    "/work/src",
+                    vec![FilePickerEntry {
+                        name: "lib.rs".into(),
+                        path: "/work/src/lib.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                    }],
+                    None,
+                )
+        );
 
         let parent = tree.handle_modal_key(ModalKey::Backspace);
         assert_eq!(parent, UiAction::FilePickerParent);
         assert!(
             tree.modal.is_some(),
             "Backspace on empty filter keeps modal open"
+        );
+        // Deliver parent directory response back to `/work`.
+        let req2 = tree.modal.as_ref().unwrap().file_picker_request_id();
+        assert!(
+            tree.modal
+                .as_mut()
+                .unwrap()
+                .set_file_picker_entries_for_request(
+                    req2,
+                    "/work",
+                    vec![FilePickerEntry {
+                        name: "src".into(),
+                        path: "/work/src".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                    }],
+                    None,
+                )
         );
 
         let accept = tree.handle_modal_key(ModalKey::Enter);
@@ -3566,7 +3646,11 @@ mod tests {
             modal.handle_key(ModalKey::Char(ch));
         }
         // Navigating to /work/src clears the filter so child items are visible.
-        modal.set_file_picker_entries(
+        let req_id = modal
+            .begin_file_picker_navigate("/work/src")
+            .expect("begin navigate");
+        assert!(modal.set_file_picker_entries_for_request(
+            req_id,
             "/work/src",
             vec![FilePickerEntry {
                 name: "main.rs".into(),
@@ -3575,7 +3659,7 @@ mod tests {
                 is_symlink: false,
             }],
             None,
-        );
+        ));
         if let ModalContent::FilePicker {
             current_dir,
             input,
@@ -3650,8 +3734,12 @@ mod tests {
     fn settings_connect_ios_tab_renders_qr_matrix_and_emits_pairing_actions() {
         let qr = QrMatrix::encode_text("https://mikeomarchy-rex.tail847d0b.ts.net")
             .expect("encode Tailscale URL into QR matrix");
-        assert!(qr.size >= 25 && qr.size <= 41);
+        assert!(qr.size() >= 25 && qr.size() <= 41);
         assert!(qr.get(0, 0), "top-left QR finder corner must be dark");
+        assert!(
+            !qr.get(qr.size(), 0),
+            "out-of-bounds x == size() must not wrap into row 1"
+        );
 
         let mut tree = UiTree::new();
         let ios = IosPairingSnapshot::ready(
@@ -3860,7 +3948,7 @@ mod tests {
             UiPrimitive::Text { text, .. } if text == "Confirm Stop"
         )));
 
-        // Second click emits SettingChange::ServerStop.
+        // Second click emits SettingChange::ServerStop and enters Busy(Stopping).
         let confirm_hit = confirm_out
             .draw_list
             .hits
@@ -3875,7 +3963,7 @@ mod tests {
             UiAction::UpdateSetting(SettingChange::ServerStop)
         );
 
-        // Restart Server dispatches SettingChange::ServerRestart immediately.
+        // M4: While Stopping is in flight (busy_action = Some), Restart Server must be gated!
         let restart_hit = confirm_out
             .draw_list
             .hits
@@ -3885,6 +3973,17 @@ mod tests {
             )
             .expect("server_restart hit target");
         let (rx, ry) = restart_hit.rect.center();
+        assert_eq!(
+            tree.handle_click(&confirm_out.draw_list, rx, ry, false),
+            UiAction::None
+        );
+
+        // Once the server RPC completes (busy_action cleared), Restart Server dispatches immediately.
+        if let Some(ModalContent::Settings { snapshot, .. }) =
+            tree.modal.as_mut().map(|m| &mut m.content)
+        {
+            snapshot.server.busy_action = None;
+        }
         assert_eq!(
             tree.handle_click(&confirm_out.draw_list, rx, ry, false),
             UiAction::UpdateSetting(SettingChange::ServerRestart)

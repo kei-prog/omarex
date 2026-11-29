@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::ProtoError;
 use crate::control::ControlClient;
 use crate::data_stream::BytesDataStream;
-use crate::types::{TerminalDownloadBeginArgs, TerminalUploadBeginArgs};
+use crate::types::{DownloadBeginKind, TerminalDownloadBeginArgs, TerminalUploadBeginArgs};
 
 /// Streaming chunk size (`64 KiB` — matches Rex's maximum data WebSocket frame payload).
 pub const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
@@ -24,6 +24,52 @@ pub struct UploadBatch {
     pub batch_id: String,
     pub index: u32,
     pub count: u32,
+}
+
+impl UploadBatch {
+    /// Validates batch invariants (`!batch_id.is_empty()`, `count > 0`, `index < count`).
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.batch_id.trim().is_empty() {
+            return Err(ProtoError::Protocol(
+                "upload batch_id must not be empty".into(),
+            ));
+        }
+        if self.count == 0 || self.index >= self.count {
+            return Err(ProtoError::Protocol(format!(
+                "invalid upload batch bounds: index {} out of count {}",
+                self.index, self.count
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// RAII guard that removes a `.part` temporary download file on drop unless disarmed
+/// after a successful atomic `rename` (`FileTransfer.tla`: `NoOrphanTempFileOnTerminal`).
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Progress snapshot reported during upload or download.
@@ -80,6 +126,10 @@ pub fn sanitize_upload_filename(path: &Path) -> Result<String, ProtoError> {
 
 /// Stream a local file to a Rex terminal block via `com.superlogical.terminal.upload_begin`
 /// and `rex.data.bytes.v1` using bounded `64 KiB` chunks (never loads entire file into RAM).
+///
+/// Opens the file descriptor **before** reading `metadata()` so path swaps cannot cause
+/// TOCTOU size mismatches, bounds reads to the announced `total_bytes`, and requires an explicit
+/// server `Close(1000)` before reporting `Ok` (`FileTransfer.tla`).
 pub async fn upload_file<F>(
     control: &ControlClient,
     session_id: &str,
@@ -92,7 +142,13 @@ where
     F: FnMut(TransferProgress),
 {
     let sanitized_name = sanitize_upload_filename(local_path)?;
-    let meta = tokio::fs::metadata(local_path).await?;
+    if let Some(ref b) = batch {
+        b.validate()?;
+    }
+
+    // Open FD first, then fstat to prevent path-swap TOCTOU races.
+    let mut file = tokio::fs::File::open(local_path).await?;
+    let meta = file.metadata().await?;
     if !meta.is_file() {
         return Err(ProtoError::Protocol(format!(
             "upload path is not a regular file: {}",
@@ -124,25 +180,50 @@ where
 
     let mut stream =
         BytesDataStream::connect_with_ticket(control.endpoint(), &begin.ticket).await?;
-    let mut file = tokio::fs::File::open(local_path).await?;
     let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
     let mut uploaded: u64 = 0;
 
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    let stream_res: Result<(), ProtoError> = async {
+        loop {
+            let remaining = total_bytes.saturating_sub(uploaded);
+            if remaining == 0 {
+                // Probe 1 byte to detect concurrent local file growth past announced size.
+                let mut probe = [0u8; 1];
+                let extra = file.read(&mut probe).await?;
+                if extra > 0 {
+                    return Err(ProtoError::Protocol(format!(
+                        "local file grew past announced size ({total_bytes} bytes) during upload"
+                    )));
+                }
+                break;
+            }
+            let read_cap = usize::try_from(remaining)
+                .unwrap_or(TRANSFER_CHUNK_BYTES)
+                .min(TRANSFER_CHUNK_BYTES);
+            let n = file.read(&mut buf[..read_cap]).await?;
+            if n == 0 {
+                return Err(ProtoError::Protocol(format!(
+                    "local file truncated during upload (read {uploaded} of {total_bytes} bytes)"
+                )));
+            }
+            stream.send_chunk(Bytes::copy_from_slice(&buf[..n])).await?;
+            uploaded = uploaded.saturating_add(n as u64);
+            on_progress(TransferProgress {
+                bytes_transferred: uploaded,
+                total_bytes,
+            });
         }
-        stream.send_chunk(Bytes::copy_from_slice(&buf[..n])).await?;
-        uploaded = uploaded.saturating_add(n as u64);
-        on_progress(TransferProgress {
-            bytes_transferred: uploaded,
-            total_bytes,
-        });
-    }
 
-    stream.half_close().await?;
-    stream.wait_for_server_close().await?;
+        stream.half_close().await?;
+        stream.wait_for_server_close().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
+        let _ = stream.close_abort("upload aborted").await;
+        return Err(err);
+    }
 
     Ok(UploadResult {
         sanitized_name,
@@ -152,6 +233,10 @@ where
 
 /// Download a remote file from a Rex terminal block via `com.superlogical.terminal.download_begin`
 /// and `rex.data.bytes.v1` into `cache_dir` using bounded `64 KiB` streaming writes and atomic rename.
+///
+/// Verifies both strict clean EOF (`BytesDataStream::recv_chunk`) AND exact `downloaded == begin.size`
+/// before committing into the version-keyed cache, with an RAII [`TempFileGuard`] ensuring zero
+/// leaked `.part` files on errors, rename failure, or async cancellation (`FileTransfer.tla`).
 #[allow(clippy::too_many_arguments)]
 pub async fn download_file<F>(
     control: &ControlClient,
@@ -179,35 +264,45 @@ where
         )
         .await?;
 
-    if begin.not_modified {
-        return Ok(DownloadResult::NotModified {
-            remote_path: begin.path,
-            version: begin.version,
-        });
-    }
+    let (ticket, path, name, expected_size, modified_at, version) = match begin
+        .into_kind()
+        .map_err(|e| ProtoError::Protocol(e.into()))?
+    {
+        DownloadBeginKind::NotModified { path, version } => {
+            return Ok(DownloadResult::NotModified {
+                remote_path: path,
+                version,
+            });
+        }
+        DownloadBeginKind::Ready {
+            ticket,
+            path,
+            name,
+            size,
+            modified_at,
+            version,
+            ..
+        } => (ticket, path, name, size, modified_at, version),
+    };
 
-    let ticket = begin.ticket.as_deref().ok_or_else(|| {
-        ProtoError::Protocol("download_begin returned neither not_modified nor ticket".into())
-    })?;
-
-    if begin.size > max_bytes {
+    if expected_size > max_bytes {
         return Err(ProtoError::Protocol(format!(
-            "remote file size {} exceeds max download limit {max_bytes}",
-            begin.size
+            "remote file size {expected_size} exceeds max download limit {max_bytes}"
         )));
     }
 
     tokio::fs::create_dir_all(cache_dir).await?;
-    let safe_name = sanitize_upload_filename(Path::new(&begin.name))
-        .unwrap_or_else(|_| "download.bin".to_string());
+    let safe_name =
+        sanitize_upload_filename(Path::new(&name)).unwrap_or_else(|_| "download.bin".to_string());
     let tmp_path = cache_dir.join(format!(".{}.{}.part", Uuid::new_v4(), safe_name));
-    let final_name = match &begin.version {
+    let final_name = match &version {
         Some(ver) => format!("{}-{}", sanitize_cache_key(ver), safe_name),
         None => format!("uncached-{}-{}", Uuid::new_v4(), safe_name),
     };
     let final_path = cache_dir.join(final_name);
 
-    let mut stream = BytesDataStream::connect_with_ticket(control.endpoint(), ticket).await?;
+    let mut stream = BytesDataStream::connect_with_ticket(control.endpoint(), &ticket).await?;
+    let mut temp_guard = TempFileGuard::new(tmp_path.clone());
     let mut file = tokio::fs::File::create(&tmp_path).await?;
     let mut downloaded: u64 = 0;
 
@@ -223,30 +318,39 @@ where
             downloaded = next_total;
             on_progress(TransferProgress {
                 bytes_transferred: downloaded,
-                total_bytes: begin.size,
+                total_bytes: expected_size,
             });
+        }
+        if downloaded != expected_size {
+            return Err(ProtoError::Protocol(format!(
+                "download truncated: received {downloaded} of {expected_size} bytes"
+            )));
         }
         file.flush().await?;
         Ok(())
     }
     .await;
 
+    drop(file);
     if let Err(err) = stream_res {
-        drop(file);
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = stream.close_abort("download aborted").await;
+        // TempFileGuard removes `tmp_path` automatically on drop.
         return Err(err);
     }
 
-    drop(file);
-    tokio::fs::rename(&tmp_path, &final_path).await?;
+    let _ = stream.close_clean().await;
+    if let Some(part) = temp_guard.path() {
+        tokio::fs::rename(part, &final_path).await?;
+    }
+    temp_guard.disarm();
 
     Ok(DownloadResult::Downloaded {
-        remote_path: begin.path,
-        name: begin.name,
+        remote_path: path,
+        name,
         local_path: final_path,
         bytes_downloaded: downloaded,
-        modified_at: begin.modified_at,
-        version: begin.version,
+        modified_at,
+        version,
     })
 }
 

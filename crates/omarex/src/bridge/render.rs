@@ -755,10 +755,7 @@ pub(super) fn resolve_startup_theme_in(
     let material = settings.material.to_theme_material();
     if force_light {
         Theme::from_parts(ThemePalette::default_light(), rounding, material)
-    } else if let Some(pinned) = settings
-        .theme_name
-        .as_deref()
-        .filter(|n| !n.is_empty() && *n != omarchy_theme::OMARCHY_LIVE_THEME_NAME)
+    } else if let Some(pinned) = settings.theme_selection.pinned_name()
         && let Ok(pal) =
             omarchy_theme::load_theme_by_name_in(pinned, user_dir, system_dir, current_dir)
     {
@@ -789,13 +786,21 @@ pub fn render_headless_live_png_with_options(
     controller.set_preferred_session(opts.session_filter.clone());
     controller.set_viewport(opts.width, opts.height, opts.scale_factor);
 
+    /// Explicit polling phase for live headless screenshot capture.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HeadlessPollPhase {
+        Connecting,
+        WaitingForReady,
+        Settling { since: tokio::time::Instant },
+    }
+
     let skip_connect_wait = !controller
         .settings
         .saved_hosts
         .iter()
         .any(|h| h.auto_connect)
         && matches!(&endpoint, RexEndpoint::Unix(p) if !p.exists());
-    let mut host_connected = false;
+    let mut poll_phase = HeadlessPollPhase::Connecting;
     if !skip_connect_wait {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -822,7 +827,6 @@ pub fn render_headless_live_png_with_options(
             let started = tokio::time::Instant::now();
             let deadline = started + Duration::from_secs(4);
             let remote_grace = Duration::from_millis(1600);
-            let mut ready_since: Option<tokio::time::Instant> = None;
             let mut multiwin_secondary_opened = false;
             let mut ports_listed_blocks: HashSet<BlockKey> = HashSet::new();
             let mut active_port_keys: Vec<BlockKey> = Vec::new();
@@ -831,6 +835,11 @@ pub fn render_headless_live_png_with_options(
                 // Once bootstrap + active view + active pane snapshot READY + metadata hydrated
                 // (and any auto-connect remote hosts bootstrapped or grace window elapsed),
                 // settle briefly (~180ms) for trailing history/status/ports metadata, then exit.
+                let host_connected = !matches!(poll_phase, HeadlessPollPhase::Connecting);
+                let ready_since = match poll_phase {
+                    HeadlessPollPhase::Settling { since } => Some(since),
+                    HeadlessPollPhase::Connecting | HeadlessPollPhase::WaitingForReady => None,
+                };
                 let remotes_settled = expected_remote_hosts
                     .iter()
                     .all(|id| bootstrapped_hosts.contains(id))
@@ -867,8 +876,10 @@ pub fn render_headless_live_png_with_options(
                     Ok(Some(ev)) => {
                         let mut local_connect_failed = false;
                         let mut inspect = |e: &RuntimeEvent| {
-                            if matches!(e, RuntimeEvent::HostConnected { .. }) {
-                                host_connected = true;
+                            if matches!(e, RuntimeEvent::HostConnected { .. })
+                                && matches!(poll_phase, HeadlessPollPhase::Connecting)
+                            {
+                                poll_phase = HeadlessPollPhase::WaitingForReady;
                             }
                             if let RuntimeEvent::BootstrapReady { host_id, .. } = e {
                                 bootstrapped_hosts.insert(host_id.clone());
@@ -894,7 +905,7 @@ pub fn render_headless_live_png_with_options(
                             controller.process_runtime_event(more, Instant::now());
                         }
                         let _ = controller.tick(Instant::now());
-                        if host_connected {
+                        if !matches!(poll_phase, HeadlessPollPhase::Connecting) {
                             active_port_keys = controller.query_active_window_ports();
                         }
 
@@ -911,22 +922,31 @@ pub fn render_headless_live_png_with_options(
                         if local_connect_failed {
                             break;
                         }
-                        if ready_since.is_none()
+                        let any_hydrated = controller
+                            .block_states
+                            .values()
+                            .any(|s| s.metadata_hydrated);
+                        if matches!(poll_phase, HeadlessPollPhase::WaitingForReady)
                             && controller.has_ready_active_pane()
-                            && (controller.metadata_hydrated_count > 0
-                                || controller.hydrated_blocks.is_empty())
+                            && (controller.win.metadata_hydrated_count > 0 || !any_hydrated)
                         {
-                            ready_since = Some(tokio::time::Instant::now());
+                            poll_phase = HeadlessPollPhase::Settling {
+                                since: tokio::time::Instant::now(),
+                            };
                         }
                     }
                     Ok(None) => break,
                     Err(_) => {
                         let _ = controller.tick(Instant::now());
-                        if host_connected {
+                        if !matches!(poll_phase, HeadlessPollPhase::Connecting) {
                             active_port_keys = controller.query_active_window_ports();
                         }
-                        if ready_since.is_none() && controller.has_ready_active_pane() {
-                            ready_since = Some(tokio::time::Instant::now());
+                        if matches!(poll_phase, HeadlessPollPhase::WaitingForReady)
+                            && controller.has_ready_active_pane()
+                        {
+                            poll_phase = HeadlessPollPhase::Settling {
+                                since: tokio::time::Instant::now(),
+                            };
                         }
                     }
                 }
@@ -946,13 +966,11 @@ pub fn render_headless_live_png_with_options(
             tokio::time::sleep(Duration::from_millis(30)).await;
         });
     }
+    let host_connected = !matches!(poll_phase, HeadlessPollPhase::Connecting);
 
     let shared = GpuShared::new_headless(&GpuConfig::default())
         .context("failed to initialize headless GpuShared")?;
-    {
-        let mut atlas = shared.atlas();
-        register_all_ui_icons(&mut atlas);
-    }
+    shared.with_atlas(register_all_ui_icons);
 
     let has_live_session = host_connected
         && controller.workspace.active_session.is_some()
@@ -996,13 +1014,15 @@ pub fn render_headless_live_png_with_options(
         need_second_pass = true;
     }
     if opts.scenario == Some(HeadlessScenario::CopyMode)
-        && controller.copy_shines.is_empty()
+        && controller.win.copy_shines.is_empty()
         && let Some(key) = controller.focused_block_key()
     {
-        let shine_now = Instant::now() - Duration::from_millis(90);
+        let shine_now = Instant::now()
+            .checked_sub(Duration::from_millis(90))
+            .unwrap_or_else(Instant::now);
         if !controller.trigger_copy_shine_for_block(&key, shine_now) {
             let (sx, sy, sw, sh) =
-                clamped_copy_shine_rect(controller.viewport_w, controller.viewport_h);
+                clamped_copy_shine_rect(controller.win.viewport_w, controller.win.viewport_h);
             controller.trigger_copy_shine(
                 vec![Rect::new(sx, sy, sw, sh)],
                 ClipRect::UNBOUNDED,
@@ -1094,7 +1114,7 @@ pub(super) fn resolve_scenario_startup_theme_in(
     let base_theme =
         resolve_startup_theme_in(settings, force_light, user_dir, system_dir, current_dir);
     match scenario {
-        HeadlessScenario::SidebarDark if !force_light_flag && !base_theme.is_dark => {
+        HeadlessScenario::SidebarDark if !force_light_flag && !base_theme.is_dark() => {
             Theme::from_parts(
                 ThemePalette::default_dark(),
                 base_theme.rounding,
@@ -1221,8 +1241,12 @@ pub(super) fn apply_scenario_to_live_session(
                     cursor,
                     SelectionMode::Char,
                 );
-                if let Some(cm) = ctrl.copy_mode.as_mut() {
-                    cm.visual = Some((SelectionMode::Char, anchor));
+                if let Some(cm) = ctrl.win.copy_mode.as_mut() {
+                    cm.mode = CopyModeMode::Visual {
+                        mode: SelectionMode::Char,
+                        anchor,
+                        pending_g: false,
+                    };
                     cm.cursor = cursor;
                 }
             }
@@ -1322,7 +1346,7 @@ fn connect(host: &str) -> Result<Session, Error> {
                         if ctrl
                             .workspace
                             .block(&bk)
-                            .is_some_and(|b| !b.listening_ports.is_empty())
+                            .is_some_and(|b| !b.listening_ports().is_empty())
                         {
                             has_live_ports = true;
                             break;
@@ -1472,24 +1496,27 @@ fn connect(host: &str) -> Result<Session, Error> {
             };
 
             let key1 = BlockKey::new(&sk.host_id, &sk.session_id, &first_bid);
-            if !ctrl.pane_store.is_ready(&key1) {
-                let term1 = vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
-                    .expect("create split terminal 1");
+            if !ctrl.pane_store.is_ready(&key1)
+                && let Ok(term1) =
+                    vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
+            {
                 term1.write(b"\x1b[1;34m~/Work/omarex\x1b[0m \x1b[32mmain\x1b[0m cargo build\r\n");
                 let _ = ctrl.pane_store.insert_terminal(key1, term1);
             }
-            let term2 = vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
-                .expect("create split terminal 2");
-            term2.write(
-                b"\x1b[1;35m[Split Pane 2]\x1b[0m git status --short\r\n\
-                  \x1b[32m M\x1b[0m crates/gpu-renderer/src/lib.rs\r\n\
-                  \x1b[32m M\x1b[0m crates/omarex/src/app.rs\r\n\
-                  \x1b[32m M\x1b[0m crates/omarex/src/bridge/render.rs\r\n",
-            );
-            let _ = ctrl.pane_store.insert_terminal(
-                BlockKey::new(&sk.host_id, &sk.session_id, second_bid),
-                term2,
-            );
+            if let Ok(term2) =
+                vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
+            {
+                term2.write(
+                    b"\x1b[1;35m[Split Pane 2]\x1b[0m git status --short\r\n\
+                      \x1b[32m M\x1b[0m crates/gpu-renderer/src/lib.rs\r\n\
+                      \x1b[32m M\x1b[0m crates/omarex/src/app.rs\r\n\
+                      \x1b[32m M\x1b[0m crates/omarex/src/bridge/render.rs\r\n",
+                );
+                let _ = ctrl.pane_store.insert_terminal(
+                    BlockKey::new(&sk.host_id, &sk.session_id, second_bid),
+                    term2,
+                );
+            }
             let _ = ctrl.pane_store.apply_theme_all(&ctrl.theme.palette);
         }
         HeadlessScenario::FloatingPr => {
@@ -1542,17 +1569,19 @@ fn connect(host: &str) -> Result<Session, Error> {
                     owner: None,
                 }],
             });
-            let term_pr = vt_engine::Terminal::new(80, 24, vt_engine::TerminalConfig::default())
-                .expect("create floating pr terminal");
-            term_pr.write(
-                b"\x1b[1;33mPR #142\x1b[0m True Multi-Window & 5-Zone DnD\r\n\
-                  \x1b[32m+420\x1b[0m \x1b[31m-118\x1b[0m across 9 files\r\n\
-                  Checks: \x1b[32mclippy OK\x1b[0m | \x1b[32mfmt OK\x1b[0m | \x1b[32mtests OK\x1b[0m\r\n",
-            );
-            let _ = ctrl.pane_store.insert_terminal(
-                BlockKey::new(&sk.host_id, &sk.session_id, "block:pr"),
-                term_pr,
-            );
+            if let Ok(term_pr) =
+                vt_engine::Terminal::new(80, 24, vt_engine::TerminalConfig::default())
+            {
+                term_pr.write(
+                    b"\x1b[1;33mPR #142\x1b[0m True Multi-Window & 5-Zone DnD\r\n\
+                      \x1b[32m+420\x1b[0m \x1b[31m-118\x1b[0m across 9 files\r\n\
+                      Checks: \x1b[32mclippy OK\x1b[0m | \x1b[32mfmt OK\x1b[0m | \x1b[32mtests OK\x1b[0m\r\n",
+                );
+                let _ = ctrl.pane_store.insert_terminal(
+                    BlockKey::new(&sk.host_id, &sk.session_id, "block:pr"),
+                    term_pr,
+                );
+            }
             let _ = ctrl.pane_store.apply_theme_all(&ctrl.theme.palette);
             ctrl.ui.focus.focus_terminal(Some("block:pr".to_owned()));
         }
@@ -1758,7 +1787,7 @@ fn seed_multi_window_workspace(ctrl: &mut OmarexController) {
     let mut host = HostEntry::new(
         LOCAL_HOST_ID,
         "This Machine",
-        RexEndpoint::parse("unix:///tmp/headless-multiwin.sock").unwrap(),
+        RexEndpoint::Unix(PathBuf::from("/tmp/headless-multiwin.sock")),
     );
     host.status = HostStatus::Connected {
         client_id: "client:1".into(),
@@ -1861,28 +1890,28 @@ fn seed_multi_window_workspace(ctrl: &mut OmarexController) {
         now,
     );
 
-    let term1 = vt_engine::Terminal::new(90, 32, vt_engine::TerminalConfig::default())
-        .expect("create term1");
-    term1.write(
-        b"\x1b[1;36m[Window 1 - Work]\x1b[0m cargo test --workspace\r\n\
-          \x1b[32m  ok\x1b[0m gpu-renderer::Arc<GpuShared> initialized\r\n\
-          \x1b[32m  ok\x1b[0m fn transfer(a -> b) => Result<()>\r\n",
-    );
-    let term2 = vt_engine::Terminal::new(90, 32, vt_engine::TerminalConfig::default())
-        .expect("create term2");
-    term2.write(
-        b"\x1b[1;33m[Window 2 - Torn Tab]\x1b[0m session.transfer_window\r\n\
-          \x1b[35m  streams\x1b[0m reopened on target_session_id\r\n\
-          \x1b[32m  atlas\x1b[0m shared GlyphAtlas + ImageTextureCache\r\n",
-    );
-    let _ = ctrl.pane_store.insert_terminal(
-        BlockKey::new(LOCAL_HOST_ID, "session:work", "block:1"),
-        term1,
-    );
-    let _ = ctrl.pane_store.insert_terminal(
-        BlockKey::new(LOCAL_HOST_ID, "session:torn", "block:2"),
-        term2,
-    );
+    if let Ok(term1) = vt_engine::Terminal::new(90, 32, vt_engine::TerminalConfig::default()) {
+        term1.write(
+            b"\x1b[1;36m[Window 1 - Work]\x1b[0m cargo test --workspace\r\n\
+              \x1b[32m  ok\x1b[0m gpu-renderer::Arc<GpuShared> initialized\r\n\
+              \x1b[32m  ok\x1b[0m fn transfer(a -> b) => Result<()>\r\n",
+        );
+        let _ = ctrl.pane_store.insert_terminal(
+            BlockKey::new(LOCAL_HOST_ID, "session:work", "block:1"),
+            term1,
+        );
+    }
+    if let Ok(term2) = vt_engine::Terminal::new(90, 32, vt_engine::TerminalConfig::default()) {
+        term2.write(
+            b"\x1b[1;33m[Window 2 - Torn Tab]\x1b[0m session.transfer_window\r\n\
+              \x1b[35m  streams\x1b[0m reopened on target_session_id\r\n\
+              \x1b[32m  atlas\x1b[0m shared GlyphAtlas + ImageTextureCache\r\n",
+        );
+        let _ = ctrl.pane_store.insert_terminal(
+            BlockKey::new(LOCAL_HOST_ID, "session:torn", "block:2"),
+            term2,
+        );
+    }
     ctrl.drain_pending_commands();
 }
 
@@ -1895,7 +1924,7 @@ pub(super) fn seed_scenario_state(
     let mut local_host = HostEntry::new(
         LOCAL_HOST_ID,
         "This Machine",
-        RexEndpoint::parse("unix:///tmp/headless-scenario.sock").unwrap(),
+        RexEndpoint::Unix(PathBuf::from("/tmp/headless-scenario.sock")),
     );
     local_host.status = HostStatus::Connected {
         client_id: "client:1".into(),
@@ -1960,7 +1989,11 @@ pub(super) fn seed_scenario_state(
     let mut remote_host = HostEntry::new(
         "remote:mac",
         "macbook-pro",
-        RexEndpoint::parse("ssh://mike@macbook-pro").unwrap(),
+        RexEndpoint::Ssh {
+            user: Some("mike".into()),
+            host: "macbook-pro".into(),
+            port: None,
+        },
     );
     remote_host.is_local = false;
     remote_host.status = HostStatus::Connected {
@@ -2126,34 +2159,33 @@ pub(super) fn seed_scenario_state(
     ctrl.ui.layout_cfg.toolbar_behavior = ToolbarBehavior::Always;
     ctrl.ui.layout_cfg.pane_header_mode = PaneHeaderMode::Always;
 
-    let term1 = vt_engine::Terminal::new(110, 36, vt_engine::TerminalConfig::default())
-        .expect("create scenario terminal 1");
-    if scenario == HeadlessScenario::CopyMode {
-        for idx in 1..=45 {
-            let line = format!(
-                "\x1b[36m[{idx:02}]\x1b[0m fn process_event(ev: Event) -> Result<Status> {{ match ev {{ Ok => \"ready\" }} }}\r\n"
-            );
-            term1.write(line.as_bytes());
-        }
-    } else {
-        term1.write(
-            b"\x1b[1;34m~/Work/omarex\x1b[0m \x1b[32mmain\x1b[0m \xee\x82\xb0 cargo test --workspace\r\n\
-              \x1b[32m   Compiling\x1b[0m gpu-renderer v0.1.0\r\n\
-              \x1b[32m   Compiling\x1b[0m ui-chrome v0.1.0\r\n\
-              \x1b[32m   Compiling\x1b[0m omarex v0.1.0\r\n\
-              \x1b[1;32m    Finished\x1b[0m `test` profile: a -> b, x => y, ptr !== null, mod::item |> run\r\n\
-              \x1b[33m$ \x1b[0m",
-        );
-    }
     let key1 = BlockKey::new(LOCAL_HOST_ID, "session:work", "block:1");
-    let _ = ctrl.pane_store.insert_terminal(key1.clone(), term1);
+    if let Ok(term1) = vt_engine::Terminal::new(110, 36, vt_engine::TerminalConfig::default()) {
+        if scenario == HeadlessScenario::CopyMode {
+            for idx in 1..=45 {
+                let line = format!(
+                    "\x1b[36m[{idx:02}]\x1b[0m fn process_event(ev: Event) -> Result<Status> {{ match ev {{ Ok => \"ready\" }} }}\r\n"
+                );
+                term1.write(line.as_bytes());
+            }
+        } else {
+            term1.write(
+                b"\x1b[1;34m~/Work/omarex\x1b[0m \x1b[32mmain\x1b[0m \xee\x82\xb0 cargo test --workspace\r\n\
+                  \x1b[32m   Compiling\x1b[0m gpu-renderer v0.1.0\r\n\
+                  \x1b[32m   Compiling\x1b[0m ui-chrome v0.1.0\r\n\
+                  \x1b[32m   Compiling\x1b[0m omarex v0.1.0\r\n\
+                  \x1b[1;32m    Finished\x1b[0m `test` profile: a -> b, x => y, ptr !== null, mod::item |> run\r\n\
+                  \x1b[33m$ \x1b[0m",
+            );
+        }
+        let _ = ctrl.pane_store.insert_terminal(key1.clone(), term1);
+    }
 
     if matches!(
         scenario,
         HeadlessScenario::SplitPanes | HeadlessScenario::DndSplit | HeadlessScenario::ProgramResume
-    ) {
-        let term2 = vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
-            .expect("create scenario terminal 2");
+    ) && let Ok(term2) = vt_engine::Terminal::new(90, 36, vt_engine::TerminalConfig::default())
+    {
         if scenario == HeadlessScenario::ProgramResume {
             term2.write(
                 b"\x1b[1;36m[OSC 7577]\x1b[0m Program Resume status\r\n\
@@ -2176,17 +2208,18 @@ pub(super) fn seed_scenario_state(
     }
 
     if scenario == HeadlessScenario::FloatingPr {
-        let term_pr = vt_engine::Terminal::new(80, 24, vt_engine::TerminalConfig::default())
-            .expect("create floating pr terminal");
-        term_pr.write(
-            b"\x1b[1;33mPR #142\x1b[0m True Multi-Window & 5-Zone DnD\r\n\
-              \x1b[32m+420\x1b[0m \x1b[31m-118\x1b[0m across 9 files\r\n\
-              Checks: \x1b[32mclippy OK\x1b[0m | \x1b[32mfmt OK\x1b[0m | \x1b[32mtests OK\x1b[0m\r\n",
-        );
-        let _ = ctrl.pane_store.insert_terminal(
-            BlockKey::new(LOCAL_HOST_ID, "session:work", "block:pr"),
-            term_pr,
-        );
+        if let Ok(term_pr) = vt_engine::Terminal::new(80, 24, vt_engine::TerminalConfig::default())
+        {
+            term_pr.write(
+                b"\x1b[1;33mPR #142\x1b[0m True Multi-Window & 5-Zone DnD\r\n\
+                  \x1b[32m+420\x1b[0m \x1b[31m-118\x1b[0m across 9 files\r\n\
+                  Checks: \x1b[32mclippy OK\x1b[0m | \x1b[32mfmt OK\x1b[0m | \x1b[32mtests OK\x1b[0m\r\n",
+            );
+            let _ = ctrl.pane_store.insert_terminal(
+                BlockKey::new(LOCAL_HOST_ID, "session:work", "block:pr"),
+                term_pr,
+            );
+        }
         ctrl.ui.focus.focus_terminal(Some("block:pr".to_owned()));
     } else {
         ctrl.ui.focus.focus_terminal(Some("block:1".to_owned()));
@@ -2205,15 +2238,20 @@ pub(super) fn seed_scenario_state(
                 ScreenPoint { col: 44, row: 35 },
                 SelectionMode::Char,
             );
-            if let Some(cm) = ctrl.copy_mode.as_mut() {
-                cm.visual = Some((SelectionMode::Char, ScreenPoint { col: 5, row: 32 }));
+            if let Some(cm) = ctrl.win.copy_mode.as_mut() {
+                cm.mode = CopyModeMode::Visual {
+                    mode: SelectionMode::Char,
+                    anchor: ScreenPoint { col: 5, row: 32 },
+                    pending_g: false,
+                };
                 cm.cursor = ScreenPoint { col: 44, row: 35 };
             }
-            let (sx, sy, sw, sh) = clamped_copy_shine_rect(ctrl.viewport_w, ctrl.viewport_h);
+            let (sx, sy, sw, sh) =
+                clamped_copy_shine_rect(ctrl.win.viewport_w, ctrl.win.viewport_h);
             ctrl.trigger_copy_shine(
                 vec![Rect::new(sx, sy, sw, sh)],
                 ClipRect::UNBOUNDED,
-                now - Duration::from_millis(90),
+                now.checked_sub(Duration::from_millis(90)).unwrap_or(now),
             );
         }
         HeadlessScenario::SyntaxViewer => {
@@ -2404,7 +2442,7 @@ fn sample_ports_response() -> TerminalPortsResponse {
 }
 
 pub(super) fn activate_dnd_split_overlay(ctrl: &mut OmarexController) {
-    let Some(out) = ctrl.last_ui_output.as_ref() else {
+    let Some(out) = ctrl.win.last_ui_output.as_ref() else {
         return;
     };
     let Some(target) = out.tiled_panes.get(1).or_else(|| out.tiled_panes.first()) else {
@@ -2427,14 +2465,18 @@ pub(super) fn activate_dnd_split_overlay(ctrl: &mut OmarexController) {
     let Some(key) = key else {
         return;
     };
-    ctrl.active_drag = Some(ActiveDrag::PaneMove {
-        host_id: key.host_id,
-        session_id: key.session_id,
-        block_id: key.block_id,
-        start_px: (100.0, 100.0),
-        activated: true,
-        hover_target: Some((target.id.clone(), hit)),
-    });
+    ctrl.win.gesture = PointerGesture::Dragging {
+        button: PointerButton::Left,
+        drag: ActiveDrag::PaneMove {
+            host_id: key.host_id,
+            session_id: key.session_id,
+            block_id: key.block_id,
+            phase: PaneMovePhase::Dragging {
+                hover_target: Some((target.id.clone(), hit)),
+            },
+        },
+        pending_plain_link: None,
+    };
 }
 
 impl OmarexController {

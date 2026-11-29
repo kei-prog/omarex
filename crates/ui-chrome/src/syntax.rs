@@ -1,6 +1,8 @@
 //! Zero-dependency stateful multi-line / multi-token syntax highlighter for the viewer pane,
 //! mapped directly to the active Omarchy [`Theme`] palette (`terminal.ansi` + [`UiTokens`]).
 
+use std::num::NonZeroU8;
+
 use omarchy_theme::{Rgba, Theme, UiTokens};
 
 use crate::draw::TextSpan;
@@ -88,12 +90,46 @@ pub struct SyntaxToken {
     pub kind: TokenKind,
 }
 
+/// Quote delimiter for Python multi-line triple-quoted strings (`"""` or `'''`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteDelim {
+    Double,
+    Single,
+}
+
+impl QuoteDelim {
+    #[must_use]
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Double => b'"',
+            Self::Single => b'\'',
+        }
+    }
+
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            b'"' => Some(Self::Double),
+            b'\'' => Some(Self::Single),
+            _ => None,
+        }
+    }
+}
+
 /// Persistent multi-line lexer state carried across consecutive source lines.
+///
+/// Multi-line constructs are mutually exclusive by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LexLineState {
-    pub block_comment_depth: u8,
-    pub triple_quote: Option<u8>,
-    pub raw_string_hashes: Option<usize>,
+pub enum LexLineState {
+    #[default]
+    Normal,
+    BlockComment {
+        depth: NonZeroU8,
+    },
+    TripleQuotedString(QuoteDelim),
+    RawString {
+        hashes: usize,
+    },
 }
 
 /// Expands `\t` tabs to 4 ASCII spaces so monospace column layout, selection, and token byte
@@ -160,50 +196,72 @@ pub fn tokenize_single_line(
     let mut i = 0usize;
 
     // 1. Continue open multi-line construct from previous line.
-    if state.block_comment_depth > 0 {
-        let start = 0;
-        let allow_nested = lang == SyntaxLanguage::Rust;
-        while i < len {
-            if allow_nested && bytes[i..].starts_with(b"/*") {
-                state.block_comment_depth = state.block_comment_depth.saturating_add(1);
-                i += 2;
-            } else if bytes[i..].starts_with(b"*/") {
-                state.block_comment_depth -= 1;
-                i += 2;
-                if state.block_comment_depth == 0 {
+    match *state {
+        LexLineState::Normal => {}
+        LexLineState::BlockComment { mut depth } => {
+            let start = 0;
+            let allow_nested = lang == SyntaxLanguage::Rust;
+            let mut closed = false;
+            while i < len {
+                if allow_nested && bytes[i..].starts_with(b"/*") {
+                    depth = depth.saturating_add(1);
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    i += 2;
+                    if let Some(next) = NonZeroU8::new(depth.get() - 1) {
+                        depth = next;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += char_len_at(line, i);
+                }
+            }
+            *state = if closed {
+                LexLineState::Normal
+            } else {
+                LexLineState::BlockComment { depth }
+            };
+            push_token(&mut tokens, start, i, TokenKind::Comment);
+        }
+        LexLineState::TripleQuotedString(q) => {
+            let qb = q.byte();
+            let delim = [qb, qb, qb];
+            let start = 0;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 1 + char_len_at(line, i + 1);
+                } else if bytes[i..].starts_with(&delim) {
+                    i += 3;
+                    closed = true;
+                    break;
+                } else {
+                    i += char_len_at(line, i);
+                }
+            }
+            if closed {
+                *state = LexLineState::Normal;
+            }
+            push_token(&mut tokens, start, i, TokenKind::String);
+        }
+        LexLineState::RawString { hashes } => {
+            let start = 0;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'"' && count_hashes(&bytes[i + 1..]) >= hashes {
+                    i += 1 + hashes;
+                    closed = true;
                     break;
                 }
-            } else {
                 i += char_len_at(line, i);
             }
-        }
-        push_token(&mut tokens, start, i, TokenKind::Comment);
-    } else if let Some(q) = state.triple_quote {
-        let delim = [q, q, q];
-        let start = 0;
-        while i < len {
-            if bytes[i] == b'\\' && i + 1 < len {
-                i += 1 + char_len_at(line, i + 1);
-            } else if bytes[i..].starts_with(&delim) {
-                i += 3;
-                state.triple_quote = None;
-                break;
-            } else {
-                i += char_len_at(line, i);
+            if closed {
+                *state = LexLineState::Normal;
             }
+            push_token(&mut tokens, start, i, TokenKind::String);
         }
-        push_token(&mut tokens, start, i, TokenKind::String);
-    } else if let Some(hashes) = state.raw_string_hashes {
-        let start = 0;
-        while i < len {
-            if bytes[i] == b'"' && count_hashes(&bytes[i + 1..]) >= hashes {
-                i += 1 + hashes;
-                state.raw_string_hashes = None;
-                break;
-            }
-            i += char_len_at(line, i);
-        }
-        push_token(&mut tokens, start, i, TokenKind::String);
     }
 
     let mut after_member_dot = false;
@@ -234,22 +292,30 @@ pub fn tokenize_single_line(
         if supports_block_comments(lang) && bytes[i..].starts_with(b"/*") {
             let start = i;
             i += 2;
-            state.block_comment_depth = 1;
+            let mut depth = NonZeroU8::MIN;
+            let mut closed = false;
             let allow_nested = lang == SyntaxLanguage::Rust;
             while i < len {
                 if allow_nested && bytes[i..].starts_with(b"/*") {
-                    state.block_comment_depth = state.block_comment_depth.saturating_add(1);
+                    depth = depth.saturating_add(1);
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
-                    state.block_comment_depth -= 1;
                     i += 2;
-                    if state.block_comment_depth == 0 {
+                    if let Some(next) = NonZeroU8::new(depth.get() - 1) {
+                        depth = next;
+                    } else {
+                        closed = true;
                         break;
                     }
                 } else {
                     i += char_len_at(line, i);
                 }
             }
+            *state = if closed {
+                LexLineState::Normal
+            } else {
+                LexLineState::BlockComment { depth }
+            };
             push_token(&mut tokens, start, i, TokenKind::Comment);
             after_member_dot = false;
             continue;
@@ -319,23 +385,28 @@ pub fn tokenize_single_line(
         // Python triple-quoted strings `"""..."""` / `'''...'''`
         if lang == SyntaxLanguage::Python
             && (bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''"))
+            && let Some(q_delim) = QuoteDelim::from_byte(b)
         {
-            let q = b;
-            let delim = [q, q, q];
+            let delim = [b, b, b];
             let start = i;
             i += 3;
-            state.triple_quote = Some(q);
+            let mut closed = false;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
                     i += 1 + char_len_at(line, i + 1);
                 } else if bytes[i..].starts_with(&delim) {
                     i += 3;
-                    state.triple_quote = None;
+                    closed = true;
                     break;
                 } else {
                     i += char_len_at(line, i);
                 }
             }
+            *state = if closed {
+                LexLineState::Normal
+            } else {
+                LexLineState::TripleQuotedString(q_delim)
+            };
             push_token(&mut tokens, start, i, TokenKind::String);
             after_member_dot = false;
             continue;
@@ -347,15 +418,22 @@ pub fn tokenize_single_line(
         {
             let start = i;
             i = raw_end;
-            state.raw_string_hashes = Some(open_hashes);
+            let mut closed = false;
             while i < len {
                 if bytes[i] == b'"' && count_hashes(&bytes[i + 1..]) >= open_hashes {
                     i += 1 + open_hashes;
-                    state.raw_string_hashes = None;
+                    closed = true;
                     break;
                 }
                 i += char_len_at(line, i);
             }
+            *state = if closed {
+                LexLineState::Normal
+            } else {
+                LexLineState::RawString {
+                    hashes: open_hashes,
+                }
+            };
             push_token(&mut tokens, start, i, TokenKind::String);
             after_member_dot = false;
             continue;

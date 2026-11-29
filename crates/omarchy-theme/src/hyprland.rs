@@ -1,8 +1,8 @@
 //! Zero-polling Hyprland IPC client for live `decoration:rounding` tracking.
 //!
-//! Queries `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock` once at
-//! startup and subscribes to `.socket2.sock` for `configreloaded>>` events — zero
-//! subprocess forks and zero idle polling.
+//! Queries `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock` on every
+//! connect/reconnect and subscribes to `.socket2.sock` for `configreloaded>>` events —
+//! zero subprocess forks and zero idle polling.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -18,6 +18,8 @@ use crate::{ThemeError, ThemeEvent};
 
 const ROUNDING_QUERY: &[u8] = b"j/getoption decoration:rounding";
 const IPC_TIMEOUT: Duration = Duration::from_millis(500);
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 struct HyprOptionInt {
@@ -90,18 +92,48 @@ pub fn query_current_rounding_or_zero() -> f32 {
     query_rounding_sync(&dir).unwrap_or(0.0)
 }
 
-/// Keeps the Hyprland `.socket2.sock` event listener alive; dropping cancels it.
-pub struct HyprlandWatcherHandle {
-    task: Option<tokio::task::JoinHandle<()>>,
+/// Explicit state machine phase of the Hyprland `.socket2.sock` rounding watcher.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HyprlandWatcherPhase {
+    /// Not currently connected to `.socket2.sock`; will retry after `backoff`.
+    Disconnected { backoff: Duration },
+    /// Connected to `.socket2.sock` after synchronizing `last_rounding` via `query_rounding`.
+    Connected { last_rounding: f32 },
 }
 
-impl Drop for HyprlandWatcherHandle {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
+/// Keeps the Hyprland `.socket2.sock` event listener alive; dropping cancels it.
+pub struct HyprlandWatcherHandle(Option<tokio::task::JoinHandle<()>>);
+
+impl HyprlandWatcherHandle {
+    /// Returns `true` while the background listener task is attached.
+    pub fn is_running(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Cancels and detaches the background listener task.
+    pub fn shutdown(&mut self) {
+        if let Some(task) = self.0.take() {
             task.abort();
         }
     }
 }
+
+impl Drop for HyprlandWatcherHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum HyprlandTraceEvent {
+    Connect { emitted_rounding: f32 },
+    Disconnect,
+    HandleReloadEvent { emitted_rounding: f32 },
+}
+
+#[cfg(test)]
+pub(crate) type HyprlandTraceHook = std::sync::Arc<dyn Fn(HyprlandTraceEvent) + Send + Sync>;
 
 /// Starts listening on Hyprland's live `.socket2.sock` if running under Hyprland.
 ///
@@ -124,27 +156,149 @@ pub fn spawn_hyprland_rounding_watcher_in(
     initial_rounding: f32,
     events: mpsc::Sender<ThemeEvent>,
 ) -> HyprlandWatcherHandle {
+    #[cfg(test)]
+    {
+        spawn_hyprland_rounding_watcher_inner(
+            socket_dir,
+            initial_rounding,
+            events,
+            INITIAL_RECONNECT_BACKOFF,
+            None,
+        )
+    }
+    #[cfg(not(test))]
+    {
+        spawn_hyprland_rounding_watcher_inner(
+            socket_dir,
+            initial_rounding,
+            events,
+            INITIAL_RECONNECT_BACKOFF,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_hyprland_rounding_watcher_traced(
+    socket_dir: PathBuf,
+    initial_rounding: f32,
+    events: mpsc::Sender<ThemeEvent>,
+    initial_backoff: Duration,
+    trace: HyprlandTraceHook,
+) -> HyprlandWatcherHandle {
+    spawn_hyprland_rounding_watcher_inner(
+        socket_dir,
+        initial_rounding,
+        events,
+        initial_backoff,
+        Some(trace),
+    )
+}
+
+fn spawn_hyprland_rounding_watcher_inner(
+    socket_dir: PathBuf,
+    initial_rounding: f32,
+    events: mpsc::Sender<ThemeEvent>,
+    initial_backoff: Duration,
+    #[cfg(test)] trace: Option<HyprlandTraceHook>,
+) -> HyprlandWatcherHandle {
+    enum HyprlandLoopState {
+        Disconnected {
+            backoff: Duration,
+        },
+        Connected {
+            last_rounding: f32,
+            reader: BufReader<UnixStream>,
+        },
+    }
+
     let task = tokio::spawn(async move {
-        let mut last_rounding = initial_rounding;
-        let mut backoff = Duration::from_millis(250);
+        let mut last_emitted = if initial_rounding.is_finite() {
+            initial_rounding.max(0.0)
+        } else {
+            0.0
+        };
+        let mut state = HyprlandLoopState::Disconnected {
+            backoff: initial_backoff,
+        };
         let event_sock = socket_dir.join(".socket2.sock");
 
         loop {
-            match UnixStream::connect(&event_sock).await {
-                Ok(stream) => {
-                    backoff = Duration::from_millis(250);
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) => break, // EOF — Hyprland closed or restarted socket2
-                            Ok(_) => {
-                                if is_config_reloaded_event(&line)
-                                    && let Ok(next) = query_rounding(&socket_dir).await
-                                    && (next - last_rounding).abs() > f32::EPSILON
+            match &mut state {
+                HyprlandLoopState::Disconnected { backoff } => {
+                    let cur_backoff = *backoff;
+                    if events.is_closed() {
+                        return;
+                    }
+                    match UnixStream::connect(&event_sock).await {
+                        Ok(stream) => {
+                            // Unconditionally re-query rounding on every connect/reconnect so
+                            // `configreloaded>>` events missed while disconnected are never lost.
+                            if let Ok(next) = query_rounding(&socket_dir).await
+                                && (next - last_emitted).abs() > f32::EPSILON
+                            {
+                                last_emitted = next;
+                                if events
+                                    .send(ThemeEvent::RoundingChanged(next))
+                                    .await
+                                    .is_err()
                                 {
-                                    last_rounding = next;
+                                    return;
+                                }
+                            }
+                            state = HyprlandLoopState::Connected {
+                                last_rounding: last_emitted,
+                                reader: BufReader::new(stream),
+                            };
+                            #[cfg(test)]
+                            if let Some(hook) = &trace {
+                                hook(HyprlandTraceEvent::Connect {
+                                    emitted_rounding: last_emitted,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                path = %event_sock.display(),
+                                "hyprland socket2 connect failed; backing off"
+                            );
+                            if events.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(cur_backoff).await;
+                            state = HyprlandLoopState::Disconnected {
+                                backoff: (cur_backoff * 2).min(MAX_RECONNECT_BACKOFF),
+                            };
+                        }
+                    }
+                }
+                HyprlandLoopState::Connected {
+                    last_rounding,
+                    reader,
+                } => {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => {
+                            // EOF — Hyprland closed or restarted socket2.
+                            state = HyprlandLoopState::Disconnected {
+                                backoff: initial_backoff,
+                            };
+                            #[cfg(test)]
+                            if let Some(hook) = &trace {
+                                hook(HyprlandTraceEvent::Disconnect);
+                            }
+                            if events.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(initial_backoff).await;
+                        }
+                        Ok(_) => {
+                            if is_config_reloaded_event(&line) {
+                                if let Ok(next) = query_rounding(&socket_dir).await
+                                    && (next - *last_rounding).abs() > f32::EPSILON
+                                {
+                                    *last_rounding = next;
+                                    last_emitted = next;
                                     if events
                                         .send(ThemeEvent::RoundingChanged(next))
                                         .await
@@ -153,32 +307,35 @@ pub fn spawn_hyprland_rounding_watcher_in(
                                         return;
                                     }
                                 }
+                                #[cfg(test)]
+                                if let Some(hook) = &trace {
+                                    hook(HyprlandTraceEvent::HandleReloadEvent {
+                                        emitted_rounding: last_emitted,
+                                    });
+                                }
                             }
-                            Err(err) => {
-                                tracing::debug!(error = %err, "hyprland socket2 read error");
-                                break;
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "hyprland socket2 read error");
+                            state = HyprlandLoopState::Disconnected {
+                                backoff: initial_backoff,
+                            };
+                            #[cfg(test)]
+                            if let Some(hook) = &trace {
+                                hook(HyprlandTraceEvent::Disconnect);
                             }
+                            if events.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(initial_backoff).await;
                         }
                     }
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        path = %event_sock.display(),
-                        "hyprland socket2 connect failed; backing off"
-                    );
-                }
             }
-
-            if events.is_closed() {
-                return;
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     });
 
-    HyprlandWatcherHandle { task: Some(task) }
+    HyprlandWatcherHandle(Some(task))
 }
 
 fn is_config_reloaded_event(line: &str) -> bool {

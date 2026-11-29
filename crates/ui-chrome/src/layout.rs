@@ -34,7 +34,12 @@ impl RectF {
 
     #[must_use]
     pub fn is_empty(self) -> bool {
-        self.w <= 0.0 || self.h <= 0.0
+        !self.is_finite() || self.w <= 0.0 || self.h <= 0.0
+    }
+
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
     }
 
     #[must_use]
@@ -247,6 +252,26 @@ impl ChromeLayoutConfig {
     }
 }
 
+/// Explicit mutually-exclusive toolbar layout result (structurally enforces that sidebar and
+/// tab bar never coexist, resize handle exists iff sidebar exists, and hot-edge exists only when hidden).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ToolbarRects {
+    Hidden {
+        hot_edge: Option<RectF>,
+        auto_collapsed: bool,
+    },
+    Sidebar {
+        rect: RectF,
+        resize_handle: RectF,
+        overlay: bool,
+        auto_collapsed: bool,
+    },
+    TabBar {
+        rect: RectF,
+        overlay: bool,
+    },
+}
+
 /// Top-level window chrome geometry computed via `taffy`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ChromeRects {
@@ -266,6 +291,205 @@ pub struct ChromeRects {
     /// True when the sidebar was auto-collapsed solely because `viewport_w < 720px`
     /// (and will automatically restore once widened back unless manually collapsed).
     pub sidebar_auto_collapsed: bool,
+}
+
+impl ChromeRects {
+    /// Constructs a consistent `ChromeRects` from the explicit [`ToolbarRects`] state.
+    #[must_use]
+    pub const fn from_toolbar(viewport: RectF, workspace: RectF, toolbar: ToolbarRects) -> Self {
+        match toolbar {
+            ToolbarRects::Hidden {
+                hot_edge,
+                auto_collapsed,
+            } => Self {
+                viewport,
+                sidebar: None,
+                sidebar_resize_handle: None,
+                tab_bar: None,
+                workspace,
+                hot_edge,
+                toolbar_is_overlay: false,
+                sidebar_auto_collapsed: auto_collapsed,
+            },
+            ToolbarRects::Sidebar {
+                rect,
+                resize_handle,
+                overlay,
+                auto_collapsed,
+            } => Self {
+                viewport,
+                sidebar: Some(rect),
+                sidebar_resize_handle: Some(resize_handle),
+                tab_bar: None,
+                workspace,
+                hot_edge: None,
+                toolbar_is_overlay: overlay,
+                sidebar_auto_collapsed: auto_collapsed,
+            },
+            ToolbarRects::TabBar { rect, overlay } => Self {
+                viewport,
+                sidebar: None,
+                sidebar_resize_handle: None,
+                tab_bar: Some(rect),
+                workspace,
+                hot_edge: None,
+                toolbar_is_overlay: overlay,
+                sidebar_auto_collapsed: false,
+            },
+        }
+    }
+
+    /// Returns the explicit mutually-exclusive [`ToolbarRects`] view of this chrome layout.
+    #[must_use]
+    pub fn toolbar(&self) -> ToolbarRects {
+        if let Some(rect) = self.sidebar {
+            let resize_handle = self
+                .sidebar_resize_handle
+                .unwrap_or_else(|| RectF::new(rect.right(), rect.y, 0.0, rect.h));
+            ToolbarRects::Sidebar {
+                rect,
+                resize_handle,
+                overlay: self.toolbar_is_overlay,
+                auto_collapsed: self.sidebar_auto_collapsed,
+            }
+        } else if let Some(rect) = self.tab_bar {
+            ToolbarRects::TabBar {
+                rect,
+                overlay: self.toolbar_is_overlay,
+            }
+        } else {
+            ToolbarRects::Hidden {
+                hot_edge: self.hot_edge,
+                auto_collapsed: self.sidebar_auto_collapsed,
+            }
+        }
+    }
+}
+
+fn solve_taffy_chrome(
+    vw: f32,
+    vh: f32,
+    toolbar_position: ToolbarPosition,
+    toolbar_docked: bool,
+    sidebar_w: f32,
+    tab_bar_h: f32,
+) -> Result<(RectF, Option<RectF>), taffy::TaffyError> {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let workspace_node = tree.new_leaf(Style {
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        size: Size {
+            width: auto(),
+            height: auto(),
+        },
+        ..Style::DEFAULT
+    })?;
+
+    let toolbar_node = if toolbar_docked {
+        let size = if toolbar_position.is_sidebar() {
+            Size {
+                width: length(sidebar_w),
+                height: percent(1.0),
+            }
+        } else {
+            Size {
+                width: percent(1.0),
+                height: length(tab_bar_h),
+            }
+        };
+        Some(tree.new_leaf(Style {
+            flex_shrink: 0.0,
+            size,
+            ..Style::DEFAULT
+        })?)
+    } else {
+        None
+    };
+
+    let (flex_direction, children): (FlexDirection, Vec<NodeId>) =
+        match (toolbar_position, toolbar_node) {
+            (ToolbarPosition::Left, Some(tb)) => (FlexDirection::Row, vec![tb, workspace_node]),
+            (ToolbarPosition::Right, Some(tb)) => (FlexDirection::Row, vec![workspace_node, tb]),
+            (ToolbarPosition::Top, Some(tb)) => (FlexDirection::Column, vec![tb, workspace_node]),
+            (ToolbarPosition::Bottom, Some(tb)) => {
+                (FlexDirection::Column, vec![workspace_node, tb])
+            }
+            (pos, None) => (
+                if pos.is_sidebar() {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                vec![workspace_node],
+            ),
+        };
+
+    let root = tree.new_with_children(
+        Style {
+            display: Display::Flex,
+            flex_direction,
+            size: Size {
+                width: length(vw),
+                height: length(vh),
+            },
+            ..Style::DEFAULT
+        },
+        &children,
+    )?;
+
+    tree.compute_layout(
+        root,
+        Size {
+            width: AvailableSpace::Definite(vw),
+            height: AvailableSpace::Definite(vh),
+        },
+    )?;
+
+    let workspace = RectF::from_taffy(tree.layout(workspace_node)?, 0.0, 0.0);
+    let docked_toolbar = match toolbar_node {
+        Some(tb) => Some(RectF::from_taffy(tree.layout(tb)?, 0.0, 0.0)),
+        None => None,
+    };
+    Ok((workspace, docked_toolbar))
+}
+
+fn fallback_chrome_rects(
+    vw: f32,
+    vh: f32,
+    toolbar_position: ToolbarPosition,
+    toolbar_docked: bool,
+    sidebar_w: f32,
+    tab_bar_h: f32,
+) -> (RectF, Option<RectF>) {
+    if !toolbar_docked {
+        return (RectF::new(0.0, 0.0, vw, vh), None);
+    }
+    match toolbar_position {
+        ToolbarPosition::Left => {
+            let w = sidebar_w.min(vw);
+            (
+                RectF::new(w, 0.0, (vw - w).max(0.0), vh),
+                Some(RectF::new(0.0, 0.0, w, vh)),
+            )
+        }
+        ToolbarPosition::Right => {
+            let w = sidebar_w.min(vw);
+            let x = (vw - w).max(0.0);
+            (RectF::new(0.0, 0.0, x, vh), Some(RectF::new(x, 0.0, w, vh)))
+        }
+        ToolbarPosition::Top => {
+            let h = tab_bar_h.min(vh);
+            (
+                RectF::new(0.0, h, vw, (vh - h).max(0.0)),
+                Some(RectF::new(0.0, 0.0, vw, h)),
+            )
+        }
+        ToolbarPosition::Bottom => {
+            let h = tab_bar_h.min(vh);
+            let y = (vh - h).max(0.0);
+            (RectF::new(0.0, 0.0, vw, y), Some(RectF::new(0.0, y, vw, h)))
+        }
+    }
 }
 
 /// Computes outer window chrome geometry using a `taffy::TaffyTree`.
@@ -294,10 +518,22 @@ pub fn compute_chrome_layout_animated(
     cfg: &ChromeLayoutConfig,
     sidebar_progress: f32,
 ) -> ChromeRects {
-    let vw = viewport_w.max(0.0);
-    let vh = viewport_h.max(0.0);
+    let vw = if viewport_w.is_finite() {
+        viewport_w.max(0.0)
+    } else {
+        0.0
+    };
+    let vh = if viewport_h.is_finite() {
+        viewport_h.max(0.0)
+    } else {
+        0.0
+    };
     let viewport = RectF::new(0.0, 0.0, vw, vh);
-    let sp = sidebar_progress.clamp(0.0, 1.0);
+    let sp = if sidebar_progress.is_finite() {
+        sidebar_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     let sidebar_auto_collapsed = cfg.is_sidebar_auto_collapsed(vw);
 
@@ -331,100 +567,34 @@ pub fn compute_chrome_layout_animated(
     } else {
         docked_sidebar_w
     };
-    let tab_bar_h = cfg.tab_bar_height.max(0.0).min(vh * 0.5);
-
-    // Solve docked layout through Taffy flexbox.
-    let mut tree: TaffyTree<()> = TaffyTree::new();
-    let workspace_node = tree
-        .new_leaf(Style {
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            size: Size {
-                width: auto(),
-                height: auto(),
-            },
-            ..Style::DEFAULT
-        })
-        .expect("taffy leaf");
-
-    let toolbar_node = if toolbar_docked {
-        let size = if cfg.toolbar_position.is_sidebar() {
-            Size {
-                width: length(sidebar_w),
-                height: percent(1.0),
-            }
-        } else {
-            Size {
-                width: percent(1.0),
-                height: length(tab_bar_h),
-            }
-        };
-        Some(
-            tree.new_leaf(Style {
-                flex_shrink: 0.0,
-                size,
-                ..Style::DEFAULT
-            })
-            .expect("taffy toolbar leaf"),
-        )
+    let raw_tab_h = if cfg.tab_bar_height.is_finite() {
+        cfg.tab_bar_height.max(0.0)
     } else {
-        None
+        38.0
     };
+    let tab_bar_h = raw_tab_h.min(vh * 0.5);
 
-    let (flex_direction, children): (FlexDirection, Vec<NodeId>) =
-        match (cfg.toolbar_position, toolbar_node) {
-            (ToolbarPosition::Left, Some(tb)) => (FlexDirection::Row, vec![tb, workspace_node]),
-            (ToolbarPosition::Right, Some(tb)) => (FlexDirection::Row, vec![workspace_node, tb]),
-            (ToolbarPosition::Top, Some(tb)) => (FlexDirection::Column, vec![tb, workspace_node]),
-            (ToolbarPosition::Bottom, Some(tb)) => {
-                (FlexDirection::Column, vec![workspace_node, tb])
-            }
-            (pos, None) => (
-                if pos.is_sidebar() {
-                    FlexDirection::Row
-                } else {
-                    FlexDirection::Column
-                },
-                vec![workspace_node],
-            ),
-        };
-
-    let root = tree
-        .new_with_children(
-            Style {
-                display: Display::Flex,
-                flex_direction,
-                size: Size {
-                    width: length(vw),
-                    height: length(vh),
-                },
-                ..Style::DEFAULT
-            },
-            &children,
-        )
-        .expect("taffy root");
-
-    tree.compute_layout(
-        root,
-        Size {
-            width: AvailableSpace::Definite(vw),
-            height: AvailableSpace::Definite(vh),
-        },
+    let (workspace, docked_toolbar) = solve_taffy_chrome(
+        vw,
+        vh,
+        cfg.toolbar_position,
+        toolbar_docked,
+        sidebar_w,
+        tab_bar_h,
     )
-    .expect("taffy compute_layout");
+    .unwrap_or_else(|_| {
+        fallback_chrome_rects(
+            vw,
+            vh,
+            cfg.toolbar_position,
+            toolbar_docked,
+            sidebar_w,
+            tab_bar_h,
+        )
+    });
 
-    let workspace = RectF::from_taffy(
-        tree.layout(workspace_node).expect("workspace layout"),
-        0.0,
-        0.0,
-    );
-
-    let toolbar_rect = if let Some(tb) = toolbar_node {
-        Some(RectF::from_taffy(
-            tree.layout(tb).expect("toolbar layout"),
-            0.0,
-            0.0,
-        ))
+    let toolbar_rect = if let Some(tb) = docked_toolbar {
+        Some(tb)
     } else if toolbar_overlay {
         Some(match cfg.toolbar_position {
             ToolbarPosition::Left => RectF::new(0.0, 0.0, sidebar_w, vh),
@@ -436,51 +606,52 @@ pub fn compute_chrome_layout_animated(
         None
     };
 
-    let (sidebar, tab_bar) = if cfg.toolbar_position.is_sidebar() {
-        (toolbar_rect, None)
+    let toolbar = if let Some(rect) = toolbar_rect {
+        if cfg.toolbar_position.is_sidebar() {
+            let half = ChromeLayoutConfig::RESIZE_HANDLE_WIDTH * 0.5;
+            let edge_x = match cfg.toolbar_position {
+                ToolbarPosition::Left => rect.right() - half,
+                ToolbarPosition::Right => rect.x - half,
+                _ => rect.right() - half,
+            };
+            let resize_handle = RectF::new(
+                edge_x.max(0.0),
+                rect.y,
+                ChromeLayoutConfig::RESIZE_HANDLE_WIDTH,
+                rect.h,
+            );
+            ToolbarRects::Sidebar {
+                rect,
+                resize_handle,
+                overlay: toolbar_overlay,
+                auto_collapsed: sidebar_auto_collapsed,
+            }
+        } else {
+            ToolbarRects::TabBar {
+                rect,
+                overlay: toolbar_overlay,
+            }
+        }
     } else {
-        (None, toolbar_rect)
-    };
-
-    let sidebar_resize_handle = sidebar.map(|sb| {
-        let half = ChromeLayoutConfig::RESIZE_HANDLE_WIDTH * 0.5;
-        let edge_x = match cfg.toolbar_position {
-            ToolbarPosition::Left => sb.right() - half,
-            ToolbarPosition::Right => sb.x - half,
-            _ => sb.right() - half,
+        let hot_edge = if cfg.toolbar_behavior == ToolbarBehavior::OnHover || sidebar_auto_collapsed
+        {
+            let t = ChromeLayoutConfig::HOT_EDGE_THICKNESS;
+            Some(match cfg.toolbar_position {
+                ToolbarPosition::Left => RectF::new(0.0, 0.0, t.min(vw), vh),
+                ToolbarPosition::Right => RectF::new((vw - t).max(0.0), 0.0, t.min(vw), vh),
+                ToolbarPosition::Top => RectF::new(0.0, 0.0, vw, t.min(vh)),
+                ToolbarPosition::Bottom => RectF::new(0.0, (vh - t).max(0.0), vw, t.min(vh)),
+            })
+        } else {
+            None
         };
-        RectF::new(
-            edge_x.max(0.0),
-            sb.y,
-            ChromeLayoutConfig::RESIZE_HANDLE_WIDTH,
-            sb.h,
-        )
-    });
-
-    let hot_edge = if (cfg.toolbar_behavior == ToolbarBehavior::OnHover || sidebar_auto_collapsed)
-        && toolbar_rect.is_none()
-    {
-        let t = ChromeLayoutConfig::HOT_EDGE_THICKNESS;
-        Some(match cfg.toolbar_position {
-            ToolbarPosition::Left => RectF::new(0.0, 0.0, t.min(vw), vh),
-            ToolbarPosition::Right => RectF::new((vw - t).max(0.0), 0.0, t.min(vw), vh),
-            ToolbarPosition::Top => RectF::new(0.0, 0.0, vw, t.min(vh)),
-            ToolbarPosition::Bottom => RectF::new(0.0, (vh - t).max(0.0), vw, t.min(vh)),
-        })
-    } else {
-        None
+        ToolbarRects::Hidden {
+            hot_edge,
+            auto_collapsed: sidebar_auto_collapsed,
+        }
     };
 
-    ChromeRects {
-        viewport,
-        sidebar,
-        sidebar_resize_handle,
-        tab_bar,
-        workspace,
-        hot_edge,
-        toolbar_is_overlay: toolbar_overlay,
-        sidebar_auto_collapsed,
-    }
+    ChromeRects::from_toolbar(viewport, workspace, toolbar)
 }
 
 /// Default width fraction of `chrome.workspace` occupied by the docked right-hand viewer pane.
@@ -501,6 +672,19 @@ pub fn clamp_viewer_ratio(ratio: f32) -> f32 {
     }
 }
 
+/// Explicit split vs maximized viewer layout mode (structurally prevents mismatched
+/// `divider_visual_rect` / `divider_hit_rect` Options).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewerSplitMode {
+    Split {
+        terminal_workspace: RectF,
+        divider_visual: RectF,
+        divider_hit: RectF,
+        ratio: f32,
+    },
+    Maximized,
+}
+
 /// Resolved pixel geometry for splitting `chrome.workspace` horizontally into
 /// `[Terminal Workspace | Draggable Divider | Right-Hand Viewer Pane]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -517,6 +701,132 @@ pub struct ViewerSplitGeometry {
     pub effective_ratio: f32,
     /// Corner radius applied to the viewer card (`0.0` in `Compact`, up to `16.0` in `Comfortable`).
     pub corner_radius: f32,
+}
+
+impl ViewerSplitGeometry {
+    #[must_use]
+    pub const fn from_mode(
+        workspace: RectF,
+        viewer_rect: RectF,
+        corner_radius: f32,
+        mode: ViewerSplitMode,
+    ) -> Self {
+        match mode {
+            ViewerSplitMode::Maximized => Self {
+                terminal_workspace: RectF::new(workspace.x, workspace.y, 0.0, workspace.h),
+                divider_visual_rect: None,
+                divider_hit_rect: None,
+                viewer_rect,
+                effective_ratio: 1.0,
+                corner_radius,
+            },
+            ViewerSplitMode::Split {
+                terminal_workspace,
+                divider_visual,
+                divider_hit,
+                ratio,
+            } => Self {
+                terminal_workspace,
+                divider_visual_rect: Some(divider_visual),
+                divider_hit_rect: Some(divider_hit),
+                viewer_rect,
+                effective_ratio: ratio,
+                corner_radius,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> ViewerSplitMode {
+        match (self.divider_visual_rect, self.divider_hit_rect) {
+            (Some(divider_visual), Some(divider_hit)) => ViewerSplitMode::Split {
+                terminal_workspace: self.terminal_workspace,
+                divider_visual,
+                divider_hit,
+                ratio: self.effective_ratio,
+            },
+            _ => ViewerSplitMode::Maximized,
+        }
+    }
+}
+
+fn solve_taffy_viewer_split(
+    workspace: RectF,
+    divider_w: f32,
+    viewer_outer_w: f32,
+) -> Result<(RectF, RectF, RectF), taffy::TaffyError> {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let term_node = tree.new_leaf(Style {
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        size: Size {
+            width: auto(),
+            height: percent(1.0),
+        },
+        ..Style::DEFAULT
+    })?;
+    let div_node = tree.new_leaf(Style {
+        flex_shrink: 0.0,
+        size: Size {
+            width: length(divider_w),
+            height: percent(1.0),
+        },
+        ..Style::DEFAULT
+    })?;
+    let viewer_node = tree.new_leaf(Style {
+        flex_shrink: 0.0,
+        size: Size {
+            width: length(viewer_outer_w),
+            height: percent(1.0),
+        },
+        ..Style::DEFAULT
+    })?;
+    let root = tree.new_with_children(
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            size: Size {
+                width: length(workspace.w),
+                height: length(workspace.h),
+            },
+            ..Style::DEFAULT
+        },
+        &[term_node, div_node, viewer_node],
+    )?;
+
+    tree.compute_layout(
+        root,
+        Size {
+            width: AvailableSpace::Definite(workspace.w),
+            height: AvailableSpace::Definite(workspace.h),
+        },
+    )?;
+
+    Ok((
+        RectF::from_taffy(tree.layout(term_node)?, workspace.x, workspace.y),
+        RectF::from_taffy(tree.layout(div_node)?, workspace.x, workspace.y),
+        RectF::from_taffy(tree.layout(viewer_node)?, workspace.x, workspace.y),
+    ))
+}
+
+fn fallback_viewer_split(
+    workspace: RectF,
+    divider_w: f32,
+    viewer_outer_w: f32,
+) -> (RectF, RectF, RectF) {
+    let div_w = divider_w.min(workspace.w);
+    let viewer_w = viewer_outer_w.min((workspace.w - div_w).max(0.0));
+    let term_w = (workspace.w - div_w - viewer_w).max(0.0);
+    (
+        RectF::new(workspace.x, workspace.y, term_w, workspace.h),
+        RectF::new(workspace.x + term_w, workspace.y, div_w, workspace.h),
+        RectF::new(
+            workspace.x + term_w + div_w,
+            workspace.y,
+            viewer_w,
+            workspace.h,
+        ),
+    )
 }
 
 /// Computes horizontal split geometry inside `workspace` when the docked right-hand viewer pane is open.
@@ -553,7 +863,11 @@ pub fn layout_workspace_with_viewer_animated(
     cfg: &ChromeLayoutConfig,
     viewer_progress: f32,
 ) -> Option<ViewerSplitGeometry> {
-    let vp = viewer_progress.clamp(0.0, 1.0);
+    let vp = if viewer_progress.is_finite() {
+        viewer_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if !viewer_open || workspace.is_empty() || vp <= 0.005 {
         return None;
     }
@@ -562,14 +876,12 @@ pub fn layout_workspace_with_viewer_animated(
     let corner_radius = cfg.pane_corner_radius();
 
     if viewer_maximized && vp >= 0.995 {
-        return Some(ViewerSplitGeometry {
-            terminal_workspace: RectF::new(workspace.x, workspace.y, 0.0, workspace.h),
-            divider_visual_rect: None,
-            divider_hit_rect: None,
-            viewer_rect: workspace.inset_uniform(margin),
-            effective_ratio: 1.0,
+        return Some(ViewerSplitGeometry::from_mode(
+            workspace,
+            workspace.inset_uniform(margin),
             corner_radius,
-        });
+            ViewerSplitMode::Maximized,
+        ));
     }
 
     let clamped = if viewer_maximized {
@@ -581,101 +893,36 @@ pub fn layout_workspace_with_viewer_animated(
     let avail_w = (workspace.w - divider_w).max(0.0);
     let viewer_outer_w = (avail_w * clamped * vp).round().clamp(0.0, avail_w);
 
-    let mut tree: TaffyTree<()> = TaffyTree::new();
-    let term_node = tree
-        .new_leaf(Style {
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            size: Size {
-                width: auto(),
-                height: percent(1.0),
-            },
-            ..Style::DEFAULT
-        })
-        .expect("taffy viewer terminal leaf");
-    let div_node = tree
-        .new_leaf(Style {
-            flex_shrink: 0.0,
-            size: Size {
-                width: length(divider_w),
-                height: percent(1.0),
-            },
-            ..Style::DEFAULT
-        })
-        .expect("taffy viewer divider leaf");
-    let viewer_node = tree
-        .new_leaf(Style {
-            flex_shrink: 0.0,
-            size: Size {
-                width: length(viewer_outer_w),
-                height: percent(1.0),
-            },
-            ..Style::DEFAULT
-        })
-        .expect("taffy viewer pane leaf");
-    let root = tree
-        .new_with_children(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                size: Size {
-                    width: length(workspace.w),
-                    height: length(workspace.h),
-                },
-                ..Style::DEFAULT
-            },
-            &[term_node, div_node, viewer_node],
-        )
-        .expect("taffy viewer root");
-
-    tree.compute_layout(
-        root,
-        Size {
-            width: AvailableSpace::Definite(workspace.w),
-            height: AvailableSpace::Definite(workspace.h),
-        },
-    )
-    .expect("taffy viewer compute_layout");
-
-    let terminal_workspace = RectF::from_taffy(
-        tree.layout(term_node).expect("viewer terminal layout"),
-        workspace.x,
-        workspace.y,
-    );
-    let div_raw = RectF::from_taffy(
-        tree.layout(div_node).expect("viewer divider layout"),
-        workspace.x,
-        workspace.y,
-    );
-    let viewer_outer = RectF::from_taffy(
-        tree.layout(viewer_node).expect("viewer pane layout"),
-        workspace.x,
-        workspace.y,
-    );
+    let (terminal_workspace, div_raw, viewer_outer) =
+        solve_taffy_viewer_split(workspace, divider_w, viewer_outer_w)
+            .unwrap_or_else(|_| fallback_viewer_split(workspace, divider_w, viewer_outer_w));
 
     let viewer_rect = viewer_outer.inset(0.0, margin, margin, margin);
-    let divider_visual_rect = RectF::new(
+    let divider_visual = RectF::new(
         div_raw.x,
         workspace.y + margin,
         div_raw.w,
         (workspace.h - margin * 2.0).max(0.0),
     );
     let hit_w = ChromeLayoutConfig::RESIZE_HANDLE_WIDTH.max(8.0);
-    let divider_hit_rect = RectF::new(
+    let divider_hit = RectF::new(
         (div_raw.x + div_raw.w * 0.5 - hit_w * 0.5).clamp(workspace.x, workspace.right()),
         workspace.y,
         hit_w.min(workspace.w),
         workspace.h,
     );
 
-    Some(ViewerSplitGeometry {
-        terminal_workspace,
-        divider_visual_rect: Some(divider_visual_rect),
-        divider_hit_rect: Some(divider_hit_rect),
+    Some(ViewerSplitGeometry::from_mode(
+        workspace,
         viewer_rect,
-        effective_ratio: clamped,
         corner_radius,
-    })
+        ViewerSplitMode::Split {
+            terminal_workspace,
+            divider_visual,
+            divider_hit,
+            ratio: clamped,
+        },
+    ))
 }
 
 /// Converts a pointer X coordinate dragged inside `workspace` into a clamped right-hand viewer

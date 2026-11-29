@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use omarchy_theme::ThemeEvent;
@@ -13,11 +14,11 @@ use tr3x_bridge::{
     parse_client_command, reply_to_proto,
 };
 use ui_chrome::{
-    FilePickerPurpose, FocusTarget, HitTarget, IconId, IosPairingSnapshot, LocalServerState,
-    ModalKind, ModalState, PaletteItem, PaneDensity, PaneHeaderButton, PaneHeaderMode, QrMatrix,
-    ServerSettingsSnapshot, SettingChange, SettingsCategory, SettingsViewSnapshot,
-    TailscalePairState, ToastSeverity, ToolbarBehavior, ToolbarPosition, UiAction, ViewerAction,
-    ViewerContent, WhichKeyState, classify_path, parse_path_with_location,
+    FilePickerPurpose, FindMatchSummary, FocusTarget, HitTarget, IconId, IosPairingSnapshot,
+    LocalServerState, ModalKind, ModalState, PaletteItem, PaneDensity, PaneHeaderButton,
+    PaneHeaderMode, QrMatrix, ServerSettingsSnapshot, SettingChange, SettingsCategory,
+    SettingsViewSnapshot, TailscalePairState, ToastSeverity, ToolbarBehavior, ToolbarPosition,
+    UiAction, ViewerAction, ViewerContent, WhichKeyState, classify_path, parse_path_with_location,
 };
 use vt_engine::ScrollViewport;
 
@@ -32,6 +33,24 @@ use crate::workspace::{
 
 use super::*;
 
+fn find_match_summary(
+    query: &str,
+    total_matches: usize,
+    selected_index: Option<usize>,
+) -> FindMatchSummary {
+    if query.is_empty() {
+        FindMatchSummary::EmptyQuery
+    } else if let Some(total) = NonZeroUsize::new(total_matches) {
+        let current = selected_index
+            .and_then(|i| NonZeroUsize::new(i.saturating_add(1)))
+            .unwrap_or(NonZeroUsize::MIN)
+            .min(total);
+        FindMatchSummary::Matched { current, total }
+    } else {
+        FindMatchSummary::NoMatches
+    }
+}
+
 impl OmarexController {
     // =========================================================================
     // 3. UiAction & ClientCommand Dispatcher
@@ -39,14 +58,17 @@ impl OmarexController {
 
     /// Executes any high-level [`UiAction`] emitted by `UiTree` (clicks, modals, menus, shortcuts).
     pub fn dispatch_ui_action(&mut self, action: UiAction, now: Instant) {
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
         match action {
-            UiAction::None | UiAction::CloseModal => {}
+            UiAction::None => {}
+            UiAction::CloseModal => {
+                self.cleanup_modal_companion(true, now);
+            }
 
             UiAction::ToggleSidebar => {
                 // UiTree::handle_click already toggled `sidebar_collapsed` for button click;
                 // snap visible terminal grids immediately to the new viewport width.
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
 
             UiAction::ToggleActivityMode | UiAction::ToggleActivitySort => {}
@@ -72,7 +94,7 @@ impl OmarexController {
                 session_id,
             } => {
                 self.activate_session(SessionKey::new(host_id, session_id), &HashMap::new());
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
 
             UiAction::ToggleSessionMute {
@@ -129,17 +151,30 @@ impl OmarexController {
                     session_id: session_id.clone(),
                     window_id,
                 });
-                if !window_known {
+                if !window_known
+                    && self
+                        .workspace
+                        .begin_unsolicited_view_fetch(&host_id, &session_id)
+                {
                     self.send_command(HostCommand::FetchView {
                         host_id: host_id.clone(),
                         session_id: session_id.clone(),
                     });
                 }
                 self.open_active_window_streams(&sk, &HashMap::new());
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
                 if let Some(bid) = primary_block {
                     self.ui.focus.focus_terminal(Some(bid.clone()));
                     let key = BlockKey::new(host_id, session_id, bid);
+                    if self
+                        .win
+                        .copy_mode
+                        .as_ref()
+                        .is_some_and(|cm| cm.block_key != key)
+                    {
+                        self.win.copy_mode = None;
+                    }
+                    self.workspace.clear_bell(&key);
                     self.workspace.invalidate_sent_resize(&key);
                     self.maybe_claim_ownership(&key, OwnershipTrigger::ExplicitInteractOrFit);
                 }
@@ -214,14 +249,15 @@ impl OmarexController {
                 let sk = SessionKey::new(host_id.clone(), session_id.clone());
                 if self.workspace.active_session.as_ref() != Some(&sk) {
                     self.activate_session(sk, &HashMap::new());
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                 }
                 self.send_server_action_for_session(&host_id, Some(&session_id), "t3_new", None);
             }
 
             UiAction::StartRenameHost { host_id } => {
                 if host_id != LOCAL_HOST_ID {
-                    self.pending_rename_target = Some(PendingRenameTarget::Host { host_id });
+                    self.win.pending_context_rename_target =
+                        Some(PendingRenameTarget::Host { host_id });
                     self.open_modal_kind(ModalKind::Rename);
                 }
             }
@@ -236,14 +272,28 @@ impl OmarexController {
                     for sid in &sids {
                         self.pane_store.evict_session(&host_id, sid, None);
                     }
-                    self.opened_streams.retain(|k| k.host_id != host_id);
-                    self.hydrated_blocks.retain(|k| k.host_id != host_id);
-                    self.block_activity_at.retain(|k, _| k.host_id != host_id);
-                    self.block_updated_unix.retain(|k, _| k.host_id != host_id);
-                    self.block_osc94.retain(|k, _| k.host_id != host_id);
+                    self.block_states.retain(|k, _| k.host_id != host_id);
+                    self.block_transfers.retain(|k, _| k.host_id != host_id);
+                    self.teardown_tunnels_for_host(&host_id);
+                    if self
+                        .win
+                        .copy_mode
+                        .as_ref()
+                        .is_some_and(|cm| cm.block_key.host_id == host_id)
+                    {
+                        self.win.copy_mode = None;
+                    }
+                    if self
+                        .win
+                        .terminal_hover
+                        .as_ref()
+                        .is_some_and(|h| h.cell.0.host_id == host_id)
+                    {
+                        self.win.terminal_hover = None;
+                    }
                     self.other_app_attached_sessions.remove(&host_id);
                     if let Some(host) = self.workspace.host_mut(&host_id) {
-                        host.status = HostStatus::Disconnected;
+                        host.mark_disconnected(HostStatus::Disconnected);
                         host.sessions.clear();
                         host.session_order.clear();
                     }
@@ -262,7 +312,7 @@ impl OmarexController {
                             })
                         {
                             self.activate_session(fallback_sk, &HashMap::new());
-                            self.force_immediate_resize = true;
+                            self.win.force_immediate_resize = true;
                         }
                     }
                     self.send_command(HostCommand::RemoveHost { host_id });
@@ -311,11 +361,25 @@ impl OmarexController {
                     self.collapsed_hosts.remove(&host_id);
                     self.collapsed_sessions.retain(|(h, _)| h != &host_id);
                     self.unread_windows.retain(|(h, _, _)| h != &host_id);
-                    self.opened_streams.retain(|k| k.host_id != host_id);
-                    self.hydrated_blocks.retain(|k| k.host_id != host_id);
-                    self.block_activity_at.retain(|k, _| k.host_id != host_id);
-                    self.block_updated_unix.retain(|k, _| k.host_id != host_id);
-                    self.block_osc94.retain(|k, _| k.host_id != host_id);
+                    self.block_states.retain(|k, _| k.host_id != host_id);
+                    self.block_transfers.retain(|k, _| k.host_id != host_id);
+                    self.teardown_tunnels_for_host(&host_id);
+                    if self
+                        .win
+                        .copy_mode
+                        .as_ref()
+                        .is_some_and(|cm| cm.block_key.host_id == host_id)
+                    {
+                        self.win.copy_mode = None;
+                    }
+                    if self
+                        .win
+                        .terminal_hover
+                        .as_ref()
+                        .is_some_and(|h| h.cell.0.host_id == host_id)
+                    {
+                        self.win.terminal_hover = None;
+                    }
                     self.other_app_attached_sessions.remove(&host_id);
 
                     self.settings.saved_hosts.retain(|h| h.id != host_id);
@@ -331,7 +395,7 @@ impl OmarexController {
                             })
                     {
                         self.activate_session(fallback_sk, &HashMap::new());
-                        self.force_immediate_resize = true;
+                        self.win.force_immediate_resize = true;
                     }
                 }
             }
@@ -340,7 +404,16 @@ impl OmarexController {
                 if let Some(sk) = self.workspace.active_session.clone() {
                     let key =
                         BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), block_id.clone());
+                    if self
+                        .win
+                        .copy_mode
+                        .as_ref()
+                        .is_some_and(|cm| cm.block_key != key)
+                    {
+                        self.win.copy_mode = None;
+                    }
                     self.ui.focus.focus_terminal(Some(block_id.clone()));
+                    self.workspace.clear_bell(&key);
                     self.send_command(HostCommand::FocusBlock {
                         host_id: sk.host_id,
                         session_id: sk.session_id,
@@ -394,14 +467,18 @@ impl OmarexController {
             }
 
             UiAction::BeginSidebarResize => {
-                self.active_drag = Some(ActiveDrag::SidebarResize {
-                    on_right: self.ui.layout_cfg.toolbar_position == ToolbarPosition::Right,
-                });
+                self.win.gesture = PointerGesture::Dragging {
+                    button: PointerButton::Left,
+                    drag: ActiveDrag::SidebarResize {
+                        on_right: self.ui.layout_cfg.toolbar_position == ToolbarPosition::Right,
+                    },
+                    pending_plain_link: None,
+                };
             }
 
             UiAction::BeginSplitDividerDrag { split_path } => {
                 if let Some(sk) = self.workspace.active_session.clone()
-                    && let Some(out) = &self.last_ui_output
+                    && let Some(out) = &self.win.last_ui_output
                     && let Some(div) = out
                         .dividers
                         .iter()
@@ -409,29 +486,37 @@ impl OmarexController {
                         .cloned()
                 {
                     let split_target = self.resolve_split_target_at_path(&sk, &split_path);
-                    self.active_drag = Some(ActiveDrag::SplitDivider {
-                        host_id: sk.host_id,
-                        session_id: sk.session_id,
-                        divider: div,
-                        split_target,
-                    });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::SplitDivider {
+                            host_id: sk.host_id,
+                            session_id: sk.session_id,
+                            divider: div,
+                            split_target,
+                        },
+                        pending_plain_link: None,
+                    };
                 }
             }
 
             UiAction::BeginFloatingDrag { block_id, zone } => {
                 if let Some((sk, layer_id)) = self.find_layer_for_block(&block_id)
                     && let Some(bounds) = self.find_layer_bounds(&sk, &layer_id)
-                    && let Some(out) = &self.last_ui_output
+                    && let Some(out) = &self.win.last_ui_output
                 {
-                    self.active_drag = Some(ActiveDrag::FloatingLayer {
-                        host_id: sk.host_id,
-                        session_id: sk.session_id,
-                        layer_id,
-                        zone,
-                        start_px: self.pointer_pos,
-                        start_bounds: bounds,
-                        workspace: out.chrome.workspace,
-                    });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::FloatingLayer {
+                            host_id: sk.host_id,
+                            session_id: sk.session_id,
+                            layer_id,
+                            zone,
+                            start_px: self.win.pointer_pos,
+                            start_bounds: bounds,
+                            workspace: out.chrome.workspace,
+                        },
+                        pending_plain_link: None,
+                    };
                 }
             }
 
@@ -441,17 +526,17 @@ impl OmarexController {
 
             UiAction::RunCommand { action_id } => match action_id.as_str() {
                 "__viewer_open_ctx_target" => {
-                    if let Some((key, target)) = self.context_menu_terminal_target.take() {
+                    if let Some((key, target)) = self.win.context_menu_terminal_target.take() {
                         self.open_terminal_target(&key, &target, false, now);
                     }
                 }
                 "__viewer_open_ctx_external" => {
-                    if let Some((key, target)) = self.context_menu_terminal_target.take() {
+                    if let Some((key, target)) = self.win.context_menu_terminal_target.take() {
                         self.open_terminal_target(&key, &target, true, now);
                     }
                 }
                 "__viewer_copy_ctx_target" => {
-                    if let Some((_, target)) = self.context_menu_terminal_target.take()
+                    if let Some((_, target)) = self.win.context_menu_terminal_target.take()
                         && let Some(text) = target.copyable_string()
                     {
                         if self.clipboard_enabled {
@@ -470,9 +555,14 @@ impl OmarexController {
                         call_id,
                         reason: "replied".to_owned(),
                     });
-                let host_id = self
-                    .active_prompt_host
-                    .take()
+                let companion_host = match std::mem::take(&mut self.win.modal_companion) {
+                    ModalCompanion::RexPrompt { host_id, .. } => Some(host_id),
+                    other => {
+                        self.win.modal_companion = other;
+                        None
+                    }
+                };
+                let host_id = companion_host
                     .or_else(|| {
                         self.workspace
                             .active_session
@@ -688,8 +778,11 @@ impl OmarexController {
                 if let Some(key) = self.focused_block_key()
                     && let Ok(summary) = self.pane_store.search_query(&key, &query)
                 {
-                    self.ui.find_bar.total_matches = summary.total_matches;
-                    self.ui.find_bar.current_match = summary.selected_index.map_or(0, |i| i + 1);
+                    self.ui.find_bar.set_match_summary(find_match_summary(
+                        &query,
+                        summary.total_matches,
+                        summary.selected_index,
+                    ));
                 }
             }
 
@@ -723,8 +816,11 @@ impl OmarexController {
                     && let Some(key) = self.focused_block_key()
                     && let Ok(summary) = self.pane_store.search_query(&key, &query)
                 {
-                    self.ui.find_bar.total_matches = summary.total_matches;
-                    self.ui.find_bar.current_match = summary.selected_index.map_or(0, |i| i + 1);
+                    self.ui.find_bar.set_match_summary(find_match_summary(
+                        &query,
+                        summary.total_matches,
+                        summary.selected_index,
+                    ));
                 }
             }
 
@@ -736,7 +832,7 @@ impl OmarexController {
 
             UiAction::ActivateToast { id } | UiAction::DismissToast { id } => {
                 self.ui.toasts.retain(|t| t.id != id);
-                self.toast_deadlines.remove(&id);
+                self.win.toast_deadlines.remove(&id);
             }
 
             UiAction::CopySelection { block_id } => {
@@ -911,7 +1007,7 @@ impl OmarexController {
                 if let Some(sk) = self.workspace.active_session.clone() {
                     let key = BlockKey::new(sk.host_id, sk.session_id, block_id);
                     if self.pane_store.scroll_to_bottom(&key).is_ok() {
-                        self.needs_redraw = true;
+                        self.win.needs_redraw = true;
                     }
                 }
             }
@@ -928,21 +1024,32 @@ impl OmarexController {
             }
 
             UiAction::FilePickerParent => {
-                if let Some(sess) = &self.file_picker_session {
+                let parent_opt = if let ModalCompanion::FilePicker(sess) = &self.win.modal_companion
+                {
                     let cur = Path::new(&sess.current_dir);
                     let parent = cur
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "/".to_owned());
-                    if parent != sess.current_dir {
-                        self.request_file_picker_dir(parent);
-                    }
+                    (parent != sess.current_dir).then_some(parent)
+                } else {
+                    None
+                };
+                if let Some(parent) = parent_opt {
+                    self.request_file_picker_dir(parent);
                 }
             }
 
             UiAction::FilePickerAccept { path } => {
-                if let Some(sess) = self.file_picker_session.take() {
+                let sess_opt = match std::mem::take(&mut self.win.modal_companion) {
+                    ModalCompanion::FilePicker(sess) => Some(sess),
+                    other => {
+                        self.win.modal_companion = other;
+                        None
+                    }
+                };
+                if let Some(sess) = sess_opt {
                     let escaped = super::input::shell_escape_path(Path::new(&path));
                     match sess.purpose {
                         FilePickerPurpose::InsertPath => {
@@ -973,11 +1080,7 @@ impl OmarexController {
             }
 
             UiAction::ThemePickerCancel => {
-                if let Some((prev_name, prev_palette)) = self.theme_preview_rollback.take() {
-                    self.settings.theme_name = prev_name;
-                    self.apply_theme_palette(prev_palette);
-                }
-                self.theme_preview_cache.clear();
+                self.cleanup_modal_companion(false, now);
             }
 
             UiAction::CopyDiagnosticsBundle => {
@@ -1005,8 +1108,14 @@ impl OmarexController {
                 self.ui.focus_viewer();
             }
             ViewerAction::BeginDividerDrag => {
-                if let Some(workspace) = self.last_ui_output.as_ref().map(|o| o.chrome.workspace) {
-                    self.active_drag = Some(ActiveDrag::ViewerDivider { workspace });
+                if let Some(workspace) =
+                    self.win.last_ui_output.as_ref().map(|o| o.chrome.workspace)
+                {
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::ViewerDivider { workspace },
+                        pending_plain_link: None,
+                    };
                 }
             }
             ViewerAction::SelectTab { tab_id } => {
@@ -1014,18 +1123,31 @@ impl OmarexController {
                 self.ui.focus_viewer();
             }
             ViewerAction::CloseTab { tab_id } => {
-                self.media_backend.close_tab(tab_id);
+                self.win.media_backend.close_tab(tab_id);
                 self.release_viewer_tab_textures(tab_id);
-                self.pending_tab_jump_lines.remove(&tab_id);
+                self.win.viewer_tab_load_gens.remove(&tab_id);
+                self.win.pending_tab_jump_lines.remove(&tab_id);
+                let mut cancelled_ids = Vec::new();
+                self.win.pending_viewer_downloads.retain(|tid, dl| {
+                    if dl.tab_id == tab_id {
+                        cancelled_ids.push(tid.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for tid in cancelled_ids {
+                    self.cancelled_viewer_downloads.insert(tid);
+                }
                 self.ui.close_viewer_tab(tab_id);
                 if !self.ui.viewer.open {
                     if matches!(
                         self.ui.focus.current(),
                         FocusTarget::Viewer | FocusTarget::ViewerSearch
                     ) {
-                        self.ui.focus.restore_terminal();
+                        self.ui.restore_focus_for_overlays();
                     }
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                 }
             }
             ViewerAction::CopyPath { path } => {
@@ -1033,6 +1155,7 @@ impl OmarexController {
                     set_system_clipboard_text(&path);
                 }
                 if let Some(bc_rect) = self
+                    .win
                     .last_ui_output
                     .as_ref()
                     .and_then(|o| o.viewer_metrics.breadcrumb_path_rect)
@@ -1053,6 +1176,7 @@ impl OmarexController {
                     set_system_clipboard_text(&path_line);
                 }
                 if let Some(bc_rect) = self
+                    .win
                     .last_ui_output
                     .as_ref()
                     .and_then(|o| o.viewer_metrics.breadcrumb_path_rect)
@@ -1116,7 +1240,7 @@ impl OmarexController {
             }
             ViewerAction::ToggleMaximize => {
                 self.ui.viewer.toggle_maximized();
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             ViewerAction::ClosePane => {
                 for tab in &mut self.ui.viewer.tabs {
@@ -1124,16 +1248,16 @@ impl OmarexController {
                         && vid.playing
                     {
                         vid.playing = false;
-                        self.media_backend.video_pause(tab.id);
+                        self.win.media_backend.video_pause(tab.id);
                     } else if let ViewerContent::Audio(aud) = &mut tab.content
                         && aud.playing
                     {
                         aud.playing = false;
-                        self.media_backend.audio_pause(tab.id);
+                        self.win.media_backend.audio_pause(tab.id);
                     }
                 }
                 self.ui.close_viewer();
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             ViewerAction::ToggleWrap => {
                 self.ui.viewer.toggle_wrap();
@@ -1223,14 +1347,18 @@ impl OmarexController {
             }
             ViewerAction::BeginPan => {
                 self.ui.focus_viewer();
-                self.active_drag = Some(ActiveDrag::ViewerPan {
-                    last_px: self.pointer_pos,
-                });
+                self.win.gesture = PointerGesture::Dragging {
+                    button: PointerButton::Left,
+                    drag: ActiveDrag::ViewerPan {
+                        last_px: self.win.pointer_pos,
+                    },
+                    pending_plain_link: None,
+                };
             }
             ViewerAction::ToggleVideoPlayPause { tab_id } => {
                 self.ui.focus_viewer();
-                let toggled_backend = self.media_backend.video_toggle_play(tab_id);
-                if let Some(state) = self.media_backend.video_state(tab_id) {
+                let toggled_backend = self.win.media_backend.video_toggle_play(tab_id);
+                if let Some(state) = self.win.media_backend.video_state(tab_id) {
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Video(vid) = &mut tab.content
                     {
@@ -1252,14 +1380,19 @@ impl OmarexController {
                     && let ViewerContent::Video(vid) = &mut tab.content
                 {
                     let secs = vid.seek_to_fraction(fraction);
-                    self.media_backend.video_seek(tab_id, secs);
+                    self.win.media_backend.video_seek(tab_id, secs);
                 }
                 if let Some(bar_rect) = self
+                    .win
                     .last_ui_output
                     .as_ref()
                     .and_then(|o| o.viewer_metrics.seek_bar_rect)
                 {
-                    self.active_drag = Some(ActiveDrag::ViewerVideoSeek { tab_id, bar_rect });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::ViewerVideoSeek { tab_id, bar_rect },
+                        pending_plain_link: None,
+                    };
                 }
             }
             ViewerAction::ToggleVideoMute { tab_id } => {
@@ -1267,7 +1400,7 @@ impl OmarexController {
                     && let ViewerContent::Video(vid) = &mut tab.content
                 {
                     vid.muted = !vid.muted;
-                    self.media_backend.video_set_muted(tab_id, vid.muted);
+                    self.win.media_backend.video_set_muted(tab_id, vid.muted);
                 }
             }
             ViewerAction::ToggleVideoLoop { tab_id } => {
@@ -1275,13 +1408,13 @@ impl OmarexController {
                     && let ViewerContent::Video(vid) = &mut tab.content
                 {
                     vid.looping = !vid.looping;
-                    self.media_backend.video_set_loop(tab_id, vid.looping);
+                    self.win.media_backend.video_set_loop(tab_id, vid.looping);
                 }
             }
             ViewerAction::ToggleAudioPlayPause { tab_id } => {
                 self.ui.focus_viewer();
-                let toggled_backend = self.media_backend.audio_toggle_play(tab_id);
-                if let Some(state) = self.media_backend.audio_state(tab_id) {
+                let toggled_backend = self.win.media_backend.audio_toggle_play(tab_id);
+                if let Some(state) = self.win.media_backend.audio_state(tab_id) {
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Audio(aud) = &mut tab.content
                     {
@@ -1303,14 +1436,19 @@ impl OmarexController {
                     && let ViewerContent::Audio(aud) = &mut tab.content
                 {
                     let secs = aud.seek_to_fraction(fraction);
-                    self.media_backend.audio_seek(tab_id, secs);
+                    self.win.media_backend.audio_seek(tab_id, secs);
                 }
                 if let Some(bar_rect) = self
+                    .win
                     .last_ui_output
                     .as_ref()
                     .and_then(|o| o.viewer_metrics.seek_bar_rect)
                 {
-                    self.active_drag = Some(ActiveDrag::ViewerAudioSeek { tab_id, bar_rect });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::ViewerAudioSeek { tab_id, bar_rect },
+                        pending_plain_link: None,
+                    };
                 }
             }
             ViewerAction::ToggleAudioMute { tab_id } => {
@@ -1318,7 +1456,7 @@ impl OmarexController {
                     && let ViewerContent::Audio(aud) = &mut tab.content
                 {
                     aud.muted = !aud.muted;
-                    self.media_backend.audio_set_muted(tab_id, aud.muted);
+                    self.win.media_backend.audio_set_muted(tab_id, aud.muted);
                 }
             }
             ViewerAction::ToggleAudioLoop { tab_id } => {
@@ -1326,7 +1464,7 @@ impl OmarexController {
                     && let ViewerContent::Audio(aud) = &mut tab.content
                 {
                     aud.looping = !aud.looping;
-                    self.media_backend.audio_set_loop(tab_id, aud.looping);
+                    self.win.media_backend.audio_set_loop(tab_id, aud.looping);
                 }
             }
             ViewerAction::PdfPrevPage { tab_id } => {
@@ -1337,7 +1475,7 @@ impl OmarexController {
                 {
                     let target = pdf.current_page - 1;
                     pdf.loading_page = true;
-                    if !self.media_backend.pdf_goto_page(tab_id, target) {
+                    if !self.win.media_backend.pdf_goto_page(tab_id, target) {
                         pdf.current_page = target;
                         pdf.loading_page = false;
                     }
@@ -1351,7 +1489,7 @@ impl OmarexController {
                 {
                     let target = pdf.current_page + 1;
                     pdf.loading_page = true;
-                    if !self.media_backend.pdf_goto_page(tab_id, target) {
+                    if !self.win.media_backend.pdf_goto_page(tab_id, target) {
                         pdf.current_page = target;
                         pdf.loading_page = false;
                     }
@@ -1364,14 +1502,18 @@ impl OmarexController {
                 {
                     txt.scroll_to_fraction(fraction);
                 }
-                if let Some(track_rect) = self.last_ui_output.as_ref().and_then(|out| {
+                if let Some(track_rect) = self.win.last_ui_output.as_ref().and_then(|out| {
                     out.draw_list
                         .hits
                         .iter()
                         .find(|h| matches!(h.target, HitTarget::ViewerScrollbarTrack))
                         .map(|h| h.rect)
                 }) {
-                    self.active_drag = Some(ActiveDrag::ViewerScrollbar { track_rect });
+                    self.win.gesture = PointerGesture::Dragging {
+                        button: PointerButton::Left,
+                        drag: ActiveDrag::ViewerScrollbar { track_rect },
+                        pending_plain_link: None,
+                    };
                 }
             }
         }
@@ -1512,7 +1654,7 @@ impl OmarexController {
                     ToolbarPosition::Top => SidebarPosition::Top,
                     ToolbarPosition::Bottom => SidebarPosition::Bottom,
                 };
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             SettingChange::ToolbarBehavior(beh) => {
                 self.ui.layout_cfg.toolbar_behavior = beh;
@@ -1521,7 +1663,7 @@ impl OmarexController {
                     ToolbarBehavior::OnHover => SidebarBehavior::OnHover,
                     ToolbarBehavior::Hidden => SidebarBehavior::Hidden,
                 };
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             SettingChange::PaneDensity(den) => {
                 self.ui.layout_cfg.density = den;
@@ -1529,7 +1671,7 @@ impl OmarexController {
                     PaneDensity::Comfortable => LayoutDensity::Comfortable,
                     PaneDensity::Compact => LayoutDensity::Compact,
                 };
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             SettingChange::PaneHeaderMode(mode) => {
                 self.ui.layout_cfg.pane_header_mode = mode;
@@ -1538,7 +1680,7 @@ impl OmarexController {
                     PaneHeaderMode::OnHover => SavedPaneHeaderMode::OnHover,
                     PaneHeaderMode::Hidden => SavedPaneHeaderMode::Hidden,
                 };
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             SettingChange::ToggleTranslucentMaterial => {
                 self.settings.material = match self.settings.material {
@@ -1580,7 +1722,7 @@ impl OmarexController {
             SettingChange::FontSizePt(pt) => {
                 self.settings.font_size_pt = pt;
                 self.settings.sanitize();
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             SettingChange::OpenThemePicker => {
                 self.open_modal_kind(ModalKind::ThemePicker);
@@ -1623,8 +1765,9 @@ impl OmarexController {
                     ts.state.eq_ignore_ascii_case("disabled") || ts.state.is_empty()
                 });
                 let allow_members = local_ts.is_some_and(|ts| ts.allow_tailnet_members);
-                self.tailscale_action_busy = true;
-                self.tailscale_last_error = None;
+                self.tailscale_action = AsyncActionState::InFlight(
+                    if is_disabled { "enable" } else { "disable" }.to_owned(),
+                );
                 if is_disabled {
                     self.send_command(HostCommand::EnableTailscale {
                         host_id: LOCAL_HOST_ID.to_owned(),
@@ -1635,7 +1778,7 @@ impl OmarexController {
                         host_id: LOCAL_HOST_ID.to_owned(),
                     });
                 }
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::IosToggleAllowTailnetMembers => {
@@ -1647,13 +1790,12 @@ impl OmarexController {
                     .host(LOCAL_HOST_ID)
                     .and_then(|h| h.tailscale_status.as_ref())
                     .is_some_and(|ts| ts.allow_tailnet_members);
-                self.tailscale_action_busy = true;
-                self.tailscale_last_error = None;
+                self.tailscale_action = AsyncActionState::InFlight("allow_members".to_owned());
                 self.send_command(HostCommand::EnableTailscale {
                     host_id: LOCAL_HOST_ID.to_owned(),
                     allow_tailnet_members: !current_allow,
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::IosOpenLoginUrl => {
@@ -1676,12 +1818,11 @@ impl OmarexController {
                         }
                     }
                 } else if !self.read_only {
-                    self.tailscale_action_busy = true;
-                    self.tailscale_last_error = None;
+                    self.tailscale_action = AsyncActionState::InFlight("login".to_owned());
                     self.send_command(HostCommand::LoginTailscale {
                         host_id: LOCAL_HOST_ID.to_owned(),
                     });
-                    self.mark_shared_settings_changed(false);
+                    self.refresh_open_settings_modals(&mut []);
                 }
                 return;
             }
@@ -1689,85 +1830,78 @@ impl OmarexController {
                 if self.read_only {
                     return;
                 }
-                self.tailscale_action_busy = true;
-                self.tailscale_last_error = None;
+                self.tailscale_action = AsyncActionState::InFlight("refresh".to_owned());
                 self.send_command(HostCommand::RefreshServerStatus {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerStart => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Starting…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Starting…".to_owned());
                 self.send_command(HostCommand::StartLocalServer {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerStop => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Stopping…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Stopping…".to_owned());
                 self.send_command(HostCommand::StopLocalServer {
                     host_id: LOCAL_HOST_ID.to_owned(),
                     if_idle: false,
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerRestart => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Restarting…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Restarting…".to_owned());
                 self.send_command(HostCommand::RestartLocalServer {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerReloadConfig => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Reloading…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Reloading…".to_owned());
                 self.send_command(HostCommand::ReloadConfig {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerRefreshStatus => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Refreshing…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Refreshing…".to_owned());
                 self.send_command(HostCommand::RefreshServerStatus {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
             SettingChange::ServerReconnect => {
                 if self.read_only {
                     return;
                 }
-                self.server_action_busy = Some("Connecting…".to_owned());
-                self.server_last_error = None;
+                self.server_action = AsyncActionState::InFlight("Connecting…".to_owned());
                 self.send_command(HostCommand::ReconnectLocalServer {
                     host_id: LOCAL_HOST_ID.to_owned(),
                 });
-                self.mark_shared_settings_changed(false);
+                self.refresh_open_settings_modals(&mut []);
                 return;
             }
         }
@@ -1783,6 +1917,9 @@ impl OmarexController {
     }
 
     pub(super) fn open_modal_kind(&mut self, kind: ModalKind) {
+        if kind != ModalKind::RexPrompt {
+            self.cleanup_modal_companion(true, Instant::now());
+        }
         match kind {
             ModalKind::CommandPalette => {
                 let items: Vec<PaletteItem> = self
@@ -1899,86 +2036,87 @@ impl OmarexController {
                 self.open_file_picker(FilePickerPurpose::InsertPath);
             }
             ModalKind::Rename => {
-                let (target_id, title, current) = match self.pending_rename_target.take() {
-                    Some(PendingRenameTarget::Host { host_id }) => {
-                        let cur = self.host_display_label(&host_id);
-                        (format!("__rename_host:{host_id}"), "Edit Host", cur)
-                    }
-                    Some(PendingRenameTarget::Window {
-                        host_id,
-                        session_id,
-                        window_id,
-                    }) => {
-                        let cur = self
-                            .workspace
-                            .session(&SessionKey::new(&host_id, &session_id))
-                            .and_then(|s| s.view.as_ref())
-                            .and_then(|v| {
-                                v.windows
-                                    .iter()
-                                    .find(|w| w.window_id.as_deref() == Some(window_id.as_str()))
-                            })
-                            .map(|w| w.label.clone())
-                            .unwrap_or_default();
-                        (
-                            format!("__rename_window:{host_id}|{session_id}|{window_id}"),
-                            "Rename Tab",
-                            cur,
-                        )
-                    }
-                    Some(PendingRenameTarget::Block {
-                        host_id,
-                        session_id,
-                        block_id,
-                    }) => {
-                        let cur = self
-                            .workspace
-                            .session(&SessionKey::new(&host_id, &session_id))
-                            .and_then(|s| s.view.as_ref())
-                            .and_then(|v| {
-                                v.windows
-                                    .iter()
-                                    .flat_map(|w| w.layers.iter())
-                                    .flat_map(|l| l.blocks.iter())
-                                    .find(|b| b.block_id.as_deref() == Some(block_id.as_str()))
-                            })
-                            .map(|b| b.label.clone())
-                            .unwrap_or_default();
-                        (
-                            format!("__rename_block:{host_id}|{session_id}|{block_id}"),
-                            "Rename Pane",
-                            cur,
-                        )
-                    }
-                    Some(PendingRenameTarget::Session {
-                        host_id,
-                        session_id,
-                    }) => {
-                        let cur = self
-                            .workspace
-                            .session(&SessionKey::new(&host_id, &session_id))
-                            .map(|s| s.label.clone())
-                            .unwrap_or_default();
-                        (
-                            format!("__rename_session:{host_id}|{session_id}"),
-                            "Rename Session",
-                            cur,
-                        )
-                    }
-                    None => self
-                        .workspace
-                        .active_session
-                        .as_ref()
-                        .and_then(|sk| self.workspace.session(sk).map(|s| (sk, s)))
-                        .map(|(sk, s)| {
+                let (target_id, title, current) =
+                    match self.win.pending_context_rename_target.take() {
+                        Some(PendingRenameTarget::Host { host_id }) => {
+                            let cur = self.host_display_label(&host_id);
+                            (format!("__rename_host:{host_id}"), "Edit Host", cur)
+                        }
+                        Some(PendingRenameTarget::Window {
+                            host_id,
+                            session_id,
+                            window_id,
+                        }) => {
+                            let cur = self
+                                .workspace
+                                .session(&SessionKey::new(&host_id, &session_id))
+                                .and_then(|s| s.view.as_ref())
+                                .and_then(|v| {
+                                    v.windows.iter().find(|w| {
+                                        w.window_id.as_deref() == Some(window_id.as_str())
+                                    })
+                                })
+                                .map(|w| w.label.clone())
+                                .unwrap_or_default();
                             (
-                                format!("__rename_session:{}|{}", sk.host_id, sk.session_id),
-                                "Rename Session",
-                                s.label.clone(),
+                                format!("__rename_window:{host_id}|{session_id}|{window_id}"),
+                                "Rename Tab",
+                                cur,
                             )
-                        })
-                        .unwrap_or_else(|| (String::new(), "Rename Session", String::new())),
-                };
+                        }
+                        Some(PendingRenameTarget::Block {
+                            host_id,
+                            session_id,
+                            block_id,
+                        }) => {
+                            let cur = self
+                                .workspace
+                                .session(&SessionKey::new(&host_id, &session_id))
+                                .and_then(|s| s.view.as_ref())
+                                .and_then(|v| {
+                                    v.windows
+                                        .iter()
+                                        .flat_map(|w| w.layers.iter())
+                                        .flat_map(|l| l.blocks.iter())
+                                        .find(|b| b.block_id.as_deref() == Some(block_id.as_str()))
+                                })
+                                .map(|b| b.label.clone())
+                                .unwrap_or_default();
+                            (
+                                format!("__rename_block:{host_id}|{session_id}|{block_id}"),
+                                "Rename Pane",
+                                cur,
+                            )
+                        }
+                        Some(PendingRenameTarget::Session {
+                            host_id,
+                            session_id,
+                        }) => {
+                            let cur = self
+                                .workspace
+                                .session(&SessionKey::new(&host_id, &session_id))
+                                .map(|s| s.label.clone())
+                                .unwrap_or_default();
+                            (
+                                format!("__rename_session:{host_id}|{session_id}"),
+                                "Rename Session",
+                                cur,
+                            )
+                        }
+                        None => self
+                            .workspace
+                            .active_session
+                            .as_ref()
+                            .and_then(|sk| self.workspace.session(sk).map(|s| (sk, s)))
+                            .map(|(sk, s)| {
+                                (
+                                    format!("__rename_session:{}|{}", sk.host_id, sk.session_id),
+                                    "Rename Session",
+                                    s.label.clone(),
+                                )
+                            })
+                            .unwrap_or_else(|| (String::new(), "Rename Session", String::new())),
+                    };
                 self.ui
                     .open_modal(ModalState::open_rename(target_id, title, current));
             }
@@ -2162,6 +2300,7 @@ impl OmarexController {
                     self.ui.focus.current(),
                     FocusTarget::Modal(ModalKind::CommandPalette)
                 ) {
+                    self.cleanup_modal_companion(true, now);
                     self.ui.close_modal();
                 } else {
                     self.open_modal_kind(ModalKind::CommandPalette);
@@ -2212,7 +2351,7 @@ impl OmarexController {
             }
             ClientCommand::ToggleSidebar => {
                 self.ui.layout_cfg.sidebar_collapsed = !self.ui.layout_cfg.sidebar_collapsed;
-                self.force_immediate_resize = true;
+                self.win.force_immediate_resize = true;
             }
             ClientCommand::ToggleTabStyle => {
                 let next = match self.ui.layout_cfg.toolbar_position {
@@ -2239,11 +2378,18 @@ impl OmarexController {
             }
             ClientCommand::DismissNotice => {
                 if let Some(dismissed) = self.ui.toasts.pop() {
-                    self.toast_deadlines.remove(&dismissed.id);
+                    self.win.toast_deadlines.remove(&dismissed.id);
                 }
             }
             ClientCommand::RefreshSessions => {
-                if let Some(sk) = self.workspace.active_session.clone() {
+                if let Some(sk) = self.workspace.active_session.clone()
+                    && (self
+                        .workspace
+                        .begin_unsolicited_view_fetch(&sk.host_id, &sk.session_id)
+                        || self
+                            .workspace
+                            .take_retry_view_fetch(&sk.host_id, &sk.session_id))
+                {
                     self.send_command(HostCommand::FetchView {
                         host_id: sk.host_id,
                         session_id: sk.session_id,
@@ -2251,24 +2397,26 @@ impl OmarexController {
                 }
             }
             ClientCommand::NavigateBack => {
-                if self.nav_index > 0 {
-                    self.nav_index -= 1;
-                    if let Some((h, s, b)) = self.nav_history.get(self.nav_index).cloned() {
-                        self.activate_session(SessionKey::new(h, s), &HashMap::new());
-                        if let Some(bid) = b {
-                            self.ui.focus.focus_terminal(Some(bid));
-                        }
+                if let Some(entry) = self.win.nav.go_back() {
+                    self.activate_session_with_nav(
+                        SessionKey::new(entry.host_id, entry.session_id),
+                        &HashMap::new(),
+                        false,
+                    );
+                    if let Some(bid) = entry.block_id {
+                        self.ui.focus.focus_terminal(Some(bid));
                     }
                 }
             }
             ClientCommand::NavigateForward => {
-                if self.nav_index + 1 < self.nav_history.len() {
-                    self.nav_index += 1;
-                    if let Some((h, s, b)) = self.nav_history.get(self.nav_index).cloned() {
-                        self.activate_session(SessionKey::new(h, s), &HashMap::new());
-                        if let Some(bid) = b {
-                            self.ui.focus.focus_terminal(Some(bid));
-                        }
+                if let Some(entry) = self.win.nav.go_forward() {
+                    self.activate_session_with_nav(
+                        SessionKey::new(entry.host_id, entry.session_id),
+                        &HashMap::new(),
+                        false,
+                    );
+                    if let Some(bid) = entry.block_id {
+                        self.ui.focus.focus_terminal(Some(bid));
                     }
                 }
             }
@@ -2302,6 +2450,7 @@ impl OmarexController {
                         });
                         items.push(item);
                     }
+                    self.cleanup_modal_companion(true, now);
                     self.ui.open_modal(ModalState::open_list(
                         ModalKind::CommandPalette,
                         "New Session on Host",
@@ -2660,19 +2809,23 @@ impl OmarexController {
             ClientCommand::FocusNextPane => self.cycle_pane_focus(1, now),
             ClientCommand::FocusPrevPane => self.cycle_pane_focus(-1, now),
             ClientCommand::EnterKeyMode { mode } => {
-                let hints = self.actions.keymap_mut().enter_mode(&mode);
-                self.ui.which_key = Some(WhichKeyState {
-                    header: format!("MODE: {}", mode.to_uppercase()),
-                    exclusive: false,
-                    hints,
-                });
+                let hints = self.actions.enter_mode(&mode);
+                if self.actions.keymap().active_mode().is_some() {
+                    self.ui.which_key = Some(WhichKeyState {
+                        header: format!("MODE: {}", mode.to_uppercase()),
+                        exclusive: false,
+                        hints,
+                    });
+                } else {
+                    self.refresh_which_key_overlay();
+                }
             }
             ClientCommand::ExitKeyMode => {
-                self.actions.keymap_mut().exit_mode();
+                self.actions.exit_mode();
                 self.refresh_which_key_overlay();
             }
             ClientCommand::ExitAllKeyModes => {
-                self.actions.keymap_mut().exit_all_modes();
+                self.actions.exit_all_modes();
                 self.ui.which_key = None;
             }
             ClientCommand::ServerAction { action, args } => {
@@ -2728,7 +2881,12 @@ impl OmarexController {
                 }
             }
             ClientCommand::QuickLook => {
-                if let Some((key, target)) = self.hovered_terminal_target.clone() {
+                if let Some((key, target)) = self
+                    .win
+                    .terminal_hover
+                    .as_ref()
+                    .map(|h| (h.cell.0.clone(), h.target.clone()))
+                {
                     self.open_terminal_target(&key, &target, false, now);
                 } else if !self.ui.viewer.tabs.is_empty() {
                     if self.ui.viewer.open {
@@ -2736,7 +2894,7 @@ impl OmarexController {
                     } else {
                         self.ui.viewer.open = true;
                         self.ui.focus_viewer();
-                        self.force_immediate_resize = true;
+                        self.win.force_immediate_resize = true;
                     }
                 }
             }
@@ -2814,7 +2972,7 @@ impl OmarexController {
     }
 
     fn focus_adjacent_pane(&mut self, dir: PaneDirection, now: Instant) {
-        let Some(out) = &self.last_ui_output else {
+        let Some(out) = &self.win.last_ui_output else {
             return;
         };
         if out.tiled_panes.len() <= 1 {
@@ -2855,7 +3013,7 @@ impl OmarexController {
     }
 
     fn cycle_pane_focus(&mut self, delta: isize, now: Instant) {
-        let next_id = self.last_ui_output.as_ref().and_then(|out| {
+        let next_id = self.win.last_ui_output.as_ref().and_then(|out| {
             if out.tiled_panes.len() <= 1 {
                 return None;
             }
@@ -2895,6 +3053,7 @@ impl OmarexController {
     }
 
     pub(super) fn open_settings_at(&mut self, category: SettingsCategory) {
+        self.cleanup_modal_companion(true, Instant::now());
         let snap = self.settings_view_snapshot();
         self.ui
             .open_modal(ModalState::open_settings_category(snap, category));
@@ -2914,24 +3073,24 @@ impl OmarexController {
         let Some(host) = self.workspace.host(LOCAL_HOST_ID) else {
             return IosPairingSnapshot {
                 state: TailscalePairState::ServerDisconnected,
-                busy: self.tailscale_action_busy,
-                last_error: self.tailscale_last_error.clone(),
+                busy: self.tailscale_action.is_busy(),
+                last_error: self.tailscale_action.last_error(),
                 ..IosPairingSnapshot::default()
             };
         };
         if !matches!(host.status, HostStatus::Connected { .. }) {
             return IosPairingSnapshot {
                 state: TailscalePairState::ServerDisconnected,
-                busy: self.tailscale_action_busy,
-                last_error: self.tailscale_last_error.clone(),
+                busy: self.tailscale_action.is_busy(),
+                last_error: self.tailscale_action.last_error(),
                 ..IosPairingSnapshot::default()
             };
         }
         let Some(ts) = &host.tailscale_status else {
             return IosPairingSnapshot {
                 state: TailscalePairState::Unsupported,
-                busy: self.tailscale_action_busy,
-                last_error: self.tailscale_last_error.clone(),
+                busy: self.tailscale_action.is_busy(),
+                last_error: self.tailscale_action.last_error(),
                 ..IosPairingSnapshot::default()
             };
         };
@@ -2966,8 +3125,8 @@ impl OmarexController {
             account_login: ts.account.as_ref().map(|a| a.login_name.clone()),
             dns_name: ts.dns_name.clone(),
             allow_tailnet_members: ts.allow_tailnet_members,
-            busy: self.tailscale_action_busy,
-            last_error: self.tailscale_last_error.clone(),
+            busy: self.tailscale_action.is_busy(),
+            last_error: self.tailscale_action.last_error(),
             qr_modules,
         }
     }
@@ -2977,8 +3136,8 @@ impl OmarexController {
             return ServerSettingsSnapshot {
                 state: LocalServerState::Stopped,
                 endpoint: RexEndpoint::discover_default().to_string(),
-                busy_action: self.server_action_busy.clone(),
-                last_error: self.server_last_error.clone(),
+                busy_action: self.server_action.busy_label(),
+                last_error: self.server_action.last_error(),
                 ..ServerSettingsSnapshot::default()
             };
         };
@@ -3030,8 +3189,8 @@ impl OmarexController {
             endpoint: host.endpoint.to_string(),
             resumable_trusted_count: trusted,
             resumable_untrusted_count: untrusted,
-            busy_action: self.server_action_busy.clone(),
-            last_error: self.server_last_error.clone(),
+            busy_action: self.server_action.busy_label(),
+            last_error: self.server_action.last_error(),
             confirm_stop: false,
         }
     }
@@ -3045,7 +3204,7 @@ impl OmarexController {
             self.ui.pane_options.program_color_header,
         )
         .with_extras(
-            self.settings.theme_name.clone(),
+            self.settings.theme_selection.to_wire_name(),
             &self.settings.font_family,
             self.settings.font_size_pt,
             self.settings.chime_enabled,
@@ -3083,25 +3242,30 @@ impl OmarexController {
     }
 
     fn load_theme_cached(&mut self, name: &str) -> Result<omarchy_theme::ThemePalette, String> {
-        if let Some(pal) = self.theme_preview_cache.get(name) {
+        if let ModalCompanion::ThemePicker { preview_cache, .. } = &self.win.modal_companion
+            && let Some(pal) = preview_cache.get(name)
+        {
             return Ok(pal.clone());
         }
         let pal = omarchy_theme::load_theme_by_name(name).map_err(|e| e.to_string())?;
-        self.theme_preview_cache
-            .insert(name.to_owned(), pal.clone());
+        if let ModalCompanion::ThemePicker { preview_cache, .. } = &mut self.win.modal_companion {
+            preview_cache.insert(name.to_owned(), pal.clone());
+        }
         Ok(pal)
     }
 
     fn open_theme_picker_modal(&mut self) {
-        self.theme_preview_rollback =
-            Some((self.settings.theme_name.clone(), self.theme.palette.clone()));
-        self.theme_preview_cache.clear();
+        self.cleanup_modal_companion(true, Instant::now());
+        self.win.modal_companion = ModalCompanion::ThemePicker {
+            rollback_selection: self.settings.theme_selection.clone(),
+            rollback_palette: self.theme.palette.clone(),
+            preview_cache: HashMap::new(),
+        };
         let catalog = omarchy_theme::list_available_themes();
         let active_name = self
             .settings
-            .theme_name
-            .as_deref()
-            .filter(|n| !n.is_empty())
+            .theme_selection
+            .pinned_name()
             .unwrap_or(omarchy_theme::OMARCHY_LIVE_THEME_NAME);
         let items: Vec<PaletteItem> = catalog
             .into_iter()
@@ -3116,12 +3280,15 @@ impl OmarexController {
                 } else {
                     mode_tag.to_owned()
                 });
-                item.subtitle = if entry.is_builtin {
-                    Some("Built-in".to_owned())
-                } else if entry.is_user_override {
-                    Some("~/.config/omarchy/themes".to_owned())
-                } else {
-                    Some("/usr/share/omarchy/themes".to_owned())
+                item.subtitle = match &entry.origin {
+                    omarchy_theme::ThemeOrigin::BuiltinFallback => Some("Built-in".to_owned()),
+                    omarchy_theme::ThemeOrigin::UserOverride { .. } => {
+                        Some("~/.config/omarchy/themes".to_owned())
+                    }
+                    omarchy_theme::ThemeOrigin::Live { .. }
+                    | omarchy_theme::ThemeOrigin::System { .. } => {
+                        Some("/usr/share/omarchy/themes".to_owned())
+                    }
                 };
                 item
             })
@@ -3139,13 +3306,10 @@ impl OmarexController {
     fn commit_theme_by_name(&mut self, name: &str) {
         match self.load_theme_cached(name) {
             Ok(pal) => {
-                self.theme_preview_rollback = None;
-                self.theme_preview_cache.clear();
-                self.settings.theme_name = if name == omarchy_theme::OMARCHY_LIVE_THEME_NAME {
-                    None
-                } else {
-                    Some(name.to_owned())
-                };
+                if matches!(self.win.modal_companion, ModalCompanion::ThemePicker { .. }) {
+                    self.win.modal_companion = ModalCompanion::None;
+                }
+                self.settings.theme_selection = ThemeSelection::from_name(Some(name));
                 self.apply_theme_palette(pal);
                 self.mark_shared_settings_changed(false);
                 self.save_settings_best_effort();
@@ -3168,21 +3332,19 @@ impl OmarexController {
             return;
         };
         let _ = self.pane_store.copy_mode_clear_selection(&key);
-        self.copy_mode = Some(CopyModeState {
+        self.win.copy_mode = Some(CopyModeState {
             block_key: key,
             cursor,
-            visual: None,
-            search_active: false,
-            search_query: String::new(),
-            pending_g: false,
+            mode: CopyModeMode::Normal { pending_g: false },
         });
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
-    fn open_file_picker(&mut self, purpose: FilePickerPurpose) {
+    pub(super) fn open_file_picker(&mut self, purpose: FilePickerPurpose) {
         let Some(key) = self.focused_block_key() else {
             return;
         };
+        self.cleanup_modal_companion(true, Instant::now());
         let start_dir = self
             .workspace
             .block(&key)
@@ -3210,11 +3372,12 @@ impl OmarexController {
         };
         self.next_file_picker_request_id = self.next_file_picker_request_id.saturating_add(1);
         let req_id = self.next_file_picker_request_id;
-        self.file_picker_session = Some(FilePickerSession {
+        self.win.modal_companion = ModalCompanion::FilePicker(FilePickerSession {
             purpose,
             key: key.clone(),
             current_dir: start_dir.clone(),
             request_id: req_id,
+            modal_request_id: 0,
         });
 
         let has_host = self.host_manager.is_some()
@@ -3239,6 +3402,10 @@ impl OmarexController {
                             false,
                         );
                         modal.set_file_picker_error(err);
+                        let modal_req_id = modal.file_picker_request_id();
+                        if let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion {
+                            sess.modal_request_id = modal_req_id;
+                        }
                         self.ui.open_modal(modal);
                     } else {
                         let resolved = if resp.path.is_empty() {
@@ -3246,19 +3413,22 @@ impl OmarexController {
                         } else {
                             resp.path.clone()
                         };
-                        if let Some(sess) = &mut self.file_picker_session {
-                            sess.current_dir = resolved.clone();
-                        }
                         let entries = super::events::file_picker_entries_from_list_dir(
                             &resolved, &resp, purpose,
                         );
-                        self.ui.open_modal(ModalState::open_file_picker(
+                        let modal = ModalState::open_file_picker(
                             purpose,
-                            resolved,
+                            resolved.clone(),
                             remote_host,
                             entries,
                             false,
-                        ));
+                        );
+                        let modal_req_id = modal.file_picker_request_id();
+                        if let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion {
+                            sess.current_dir = resolved;
+                            sess.modal_request_id = modal_req_id;
+                        }
+                        self.ui.open_modal(modal);
                     }
                 }
                 Err(err) => {
@@ -3270,19 +3440,23 @@ impl OmarexController {
                         false,
                     );
                     modal.set_file_picker_error(err);
+                    let modal_req_id = modal.file_picker_request_id();
+                    if let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion {
+                        sess.modal_request_id = modal_req_id;
+                    }
                     self.ui.open_modal(modal);
                 }
             }
             return;
         }
 
-        self.ui.open_modal(ModalState::open_file_picker(
-            purpose,
-            start_dir.clone(),
-            remote_host,
-            Vec::new(),
-            true,
-        ));
+        let modal =
+            ModalState::open_file_picker(purpose, start_dir.clone(), remote_host, Vec::new(), true);
+        let modal_req_id = modal.file_picker_request_id();
+        if let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion {
+            sess.modal_request_id = modal_req_id;
+        }
+        self.ui.open_modal(modal);
         self.send_command(HostCommand::ListDir {
             key,
             path: start_dir,
@@ -3294,14 +3468,31 @@ impl OmarexController {
     }
 
     fn request_file_picker_dir(&mut self, dir: String) {
-        let Some(sess) = self.file_picker_session.as_mut() else {
-            return;
+        // Ensure direct `UiAction::FilePickerDescend`/`FilePickerParent` dispatches enter `Loading`
+        // (disabling stale Enter clicks) without double-bumping when `ModalState` key/click already
+        // transitioned into `Loading`.
+        let modal_req_id = if let Some(modal) = &mut self.ui.modal {
+            if !matches!(
+                modal.file_picker_phase(),
+                Some(ui_chrome::FilePickerPhase::Loading { .. })
+            ) {
+                let _ = modal.begin_file_picker_navigate(&dir);
+            }
+            modal.file_picker_request_id()
+        } else {
+            0
         };
-        self.next_file_picker_request_id = self.next_file_picker_request_id.saturating_add(1);
-        let req_id = self.next_file_picker_request_id;
-        sess.request_id = req_id;
-        let purpose = sess.purpose;
-        let key = sess.key.clone();
+
+        let (purpose, key, req_id) = {
+            let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion else {
+                return;
+            };
+            self.next_file_picker_request_id = self.next_file_picker_request_id.saturating_add(1);
+            let req_id = self.next_file_picker_request_id;
+            sess.request_id = req_id;
+            sess.modal_request_id = modal_req_id;
+            (sess.purpose, sess.key.clone(), req_id)
+        };
 
         let has_host = self.host_manager.is_some()
             && self
@@ -3313,7 +3504,7 @@ impl OmarexController {
                 Ok(resp) => {
                     if let Some(err) = super::events::list_dir_status_error(resp.status) {
                         if let Some(modal) = &mut self.ui.modal {
-                            modal.set_file_picker_error(err);
+                            let _ = modal.set_file_picker_error_for_request(modal_req_id, err);
                         }
                     } else {
                         let resolved = if resp.path.is_empty() {
@@ -3321,20 +3512,25 @@ impl OmarexController {
                         } else {
                             resp.path.clone()
                         };
-                        if let Some(s) = &mut self.file_picker_session {
-                            s.current_dir = resolved.clone();
-                        }
                         let entries = super::events::file_picker_entries_from_list_dir(
                             &resolved, &resp, purpose,
                         );
-                        if let Some(modal) = &mut self.ui.modal {
-                            modal.set_file_picker_entries(resolved, entries, None);
+                        if let Some(modal) = &mut self.ui.modal
+                            && modal.set_file_picker_entries_for_request(
+                                modal_req_id,
+                                resolved.clone(),
+                                entries,
+                                None,
+                            )
+                            && let ModalCompanion::FilePicker(s) = &mut self.win.modal_companion
+                        {
+                            s.current_dir = resolved;
                         }
                     }
                 }
                 Err(err) => {
                     if let Some(modal) = &mut self.ui.modal {
-                        modal.set_file_picker_error(err);
+                        let _ = modal.set_file_picker_error_for_request(modal_req_id, err);
                     }
                 }
             }
@@ -3360,7 +3556,7 @@ impl OmarexController {
         let raw_addr = self
             .workspace
             .block(&key)
-            .and_then(|b| b.listening_ports.iter().find(|p| p.port == port))
+            .and_then(|b| b.listening_ports().iter().find(|p| p.port == port))
             .map(|p| p.address.clone())
             .unwrap_or_else(|| "127.0.0.1".to_owned());
         let host = normalize_tunnel_host(&raw_addr);
@@ -3379,7 +3575,7 @@ impl OmarexController {
             .iter()
             .find(|t| t.source_block == key && t.remote_port == port)
         {
-            if let Some(lp) = existing.local_port {
+            if let Some(lp) = existing.local_port() {
                 let url = format!("http://127.0.0.1:{lp}");
                 if !self.read_only {
                     let _ = open::that_detached(&url);
@@ -3402,11 +3598,9 @@ impl OmarexController {
             tunnel_id,
             source_block: key.clone(),
             tunnel_session_id: key.session_id.clone(),
-            tunnel_block_id: None,
             remote_host: host.clone(),
             remote_port: port,
-            local_port: None,
-            error: None,
+            phase: TunnelPhase::Starting,
         });
         self.send_command(HostCommand::StartPortTunnel {
             tunnel_id,

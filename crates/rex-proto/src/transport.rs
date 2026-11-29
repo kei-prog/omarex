@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Once};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -16,12 +17,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Response as WsHandshakeResponse;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::ProtoError;
-use crate::endpoint::RexEndpoint;
+use crate::endpoint::{ApiPath, RexEndpoint};
+
+/// Default timeout for establishing a transport connection + WebSocket HTTP 101 upgrade.
+pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum incoming WebSocket message size (16 MiB, generously above Rex's 1 MiB control limit).
 const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -225,15 +230,63 @@ impl RexWsStreamHalf {
     }
 }
 
-/// Dial a Rex WebSocket endpoint (`/api/control` or `/api/data`) with the required subprotocol.
-pub async fn dial_websocket(
+/// Verifies that the server's HTTP 101 WebSocket upgrade response negotiated the requested
+/// `Sec-WebSocket-Protocol` subprotocol.
+pub(crate) fn verify_negotiated_subprotocol(
+    resp: &WsHandshakeResponse,
+    expected: &str,
+) -> Result<(), ProtoError> {
+    let negotiated = resp
+        .headers()
+        .get("Sec-WebSocket-Protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    match negotiated {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(ProtoError::Protocol(format!(
+            "server negotiated unexpected WebSocket subprotocol `{actual}` (expected `{expected}`)"
+        ))),
+        None => Err(ProtoError::Protocol(format!(
+            "server omitted Sec-WebSocket-Protocol header (expected `{expected}`)"
+        ))),
+    }
+}
+
+/// Dial a typed Rex WebSocket [`ApiPath`] with [`DEFAULT_DIAL_TIMEOUT`] and strict
+/// `Sec-WebSocket-Protocol` negotiation verification.
+pub async fn dial_websocket_path(
     endpoint: &RexEndpoint,
-    api_path: &str,
+    api_path: ApiPath,
     subprotocol: &str,
 ) -> Result<RexWsStream, ProtoError> {
-    let uri = endpoint.ws_uri(api_path);
+    dial_websocket_path_with_timeout(endpoint, api_path, subprotocol, DEFAULT_DIAL_TIMEOUT).await
+}
+
+/// Dial a typed Rex WebSocket [`ApiPath`] with an explicit connect+upgrade timeout.
+pub async fn dial_websocket_path_with_timeout(
+    endpoint: &RexEndpoint,
+    api_path: ApiPath,
+    subprotocol: &str,
+    timeout: Duration,
+) -> Result<RexWsStream, ProtoError> {
+    let uri = endpoint.ws_uri_for(api_path);
+    tokio::time::timeout(timeout, dial_websocket_uri(endpoint, &uri, subprotocol))
+        .await
+        .map_err(|_| {
+            ProtoError::Timeout(format!(
+                "timed out dialing {endpoint}{} after {}s",
+                api_path.as_str(),
+                timeout.as_secs()
+            ))
+        })?
+}
+
+async fn dial_websocket_uri(
+    endpoint: &RexEndpoint,
+    uri: &str,
+    subprotocol: &str,
+) -> Result<RexWsStream, ProtoError> {
     let mut request = uri
-        .as_str()
         .into_client_request()
         .map_err(|e| ProtoError::Endpoint(format!("invalid websocket URI `{uri}`: {e}")))?;
 
@@ -250,10 +303,11 @@ pub async fn dial_websocket(
             let stream = UnixStream::connect(path).await.map_err(|e| {
                 ProtoError::Transport(format!("failed to connect to {}: {e}", path.display()))
             })?;
-            let (ws, _resp) =
+            let (ws, resp) =
                 tokio_tungstenite::client_async_with_config(request, stream, ws_config)
                     .await
                     .map_err(|e| ProtoError::Transport(format!("unix WS handshake failed: {e}")))?;
+            verify_negotiated_subprotocol(&resp, subprotocol)?;
             Ok(RexWsStream::Unix(Box::new(ws)))
         }
         RexEndpoint::Tcp {
@@ -268,12 +322,13 @@ pub async fn dial_websocket(
             } else {
                 Some(Connector::Plain)
             };
-            let (ws, _resp) =
+            let (ws, resp) =
                 tokio_tungstenite::client_async_tls_with_config(request, tcp, ws_config, connector)
                     .await
                     .map_err(|e| {
                         ProtoError::Transport(format!("TCP/TLS WS handshake failed: {e}"))
                     })?;
+            verify_negotiated_subprotocol(&resp, subprotocol)?;
             Ok(RexWsStream::Tcp(Box::new(ws)))
         }
         RexEndpoint::Ssh { user, host, port } => {
@@ -310,11 +365,43 @@ pub async fn dial_websocket(
                 stdin,
                 stdout,
             };
-            let (ws, _resp) =
-                tokio_tungstenite::client_async_with_config(request, stdio, ws_config)
-                    .await
-                    .map_err(|e| ProtoError::Transport(format!("ssh WS handshake failed: {e}")))?;
+            let (ws, resp) = tokio_tungstenite::client_async_with_config(request, stdio, ws_config)
+                .await
+                .map_err(|e| ProtoError::Transport(format!("ssh WS handshake failed: {e}")))?;
+            verify_negotiated_subprotocol(&resp, subprotocol)?;
             Ok(RexWsStream::Ssh(Box::new(ws)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    #[test]
+    fn verifies_negotiated_subprotocol_strictly() {
+        let ok = Response::builder()
+            .status(101)
+            .header("Sec-WebSocket-Protocol", "rex.control.v1")
+            .body(None)
+            .unwrap();
+        assert!(verify_negotiated_subprotocol(&ok, "rex.control.v1").is_ok());
+
+        let wrong = Response::builder()
+            .status(101)
+            .header("Sec-WebSocket-Protocol", "rex.data.terminal.v1")
+            .body(None)
+            .unwrap();
+        assert!(matches!(
+            verify_negotiated_subprotocol(&wrong, "rex.control.v1"),
+            Err(ProtoError::Protocol(_))
+        ));
+
+        let missing = Response::builder().status(101).body(None).unwrap();
+        assert!(matches!(
+            verify_negotiated_subprotocol(&missing, "rex.control.v1"),
+            Err(ProtoError::Protocol(_))
+        ));
     }
 }

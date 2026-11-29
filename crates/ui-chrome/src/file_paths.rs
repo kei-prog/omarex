@@ -3,8 +3,47 @@
 //! Replaces `orex`'s expensive per-mouseover `QRegularExpression` scanning with a single-pass
 //! byte-slice scanner over the hovered wrapped line.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+/// Validated 1-based source location (structurally forbids `column` or `end_line` without `line`,
+/// `Some(0)`, simultaneous `end_line + column`, and inverted ranges `end < start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileLocation {
+    Line(NonZeroU32),
+    LineCol { line: NonZeroU32, col: NonZeroU32 },
+    LineRange { start: NonZeroU32, end: NonZeroU32 },
+}
+
+impl FileLocation {
+    /// Normalizes a raw `(line, end_line, column)` triple into a valid [`FileLocation`].
+    #[must_use]
+    pub fn from_raw(line: Option<u32>, end_line: Option<u32>, column: Option<u32>) -> Option<Self> {
+        let start = NonZeroU32::new(line?)?;
+        if let Some(end) = end_line.and_then(NonZeroU32::new) {
+            let (lo, hi) = if end >= start {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            return Some(Self::LineRange { start: lo, end: hi });
+        }
+        if let Some(col) = column.and_then(NonZeroU32::new) {
+            return Some(Self::LineCol { line: start, col });
+        }
+        Some(Self::Line(start))
+    }
+
+    #[must_use]
+    pub const fn to_raw(self) -> (Option<u32>, Option<u32>, Option<u32>) {
+        match self {
+            Self::Line(l) => (Some(l.get()), None, None),
+            Self::LineCol { line, col } => (Some(line.get()), None, Some(col.get())),
+            Self::LineRange { start, end } => (Some(start.get()), Some(end.get()), None),
+        }
+    }
+}
 
 /// A file path (with optional line & column) detected under a hovered terminal column/byte offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +58,13 @@ pub struct DetectedFilePath<'a> {
     pub byte_span: Range<usize>,
     /// Unicode character index span in `line_text` (matching terminal column offsets for ASCII/BMP).
     pub char_span: Range<usize>,
+}
+
+impl DetectedFilePath<'_> {
+    #[must_use]
+    pub fn location(&self) -> Option<FileLocation> {
+        FileLocation::from_raw(self.line, None, self.column)
+    }
 }
 
 /// Detects a clickable file path around `hover_char_col` (0-based char index) in a wrapped terminal line.
@@ -464,6 +510,13 @@ pub struct ParsedFilePath {
     pub column: Option<u32>,
 }
 
+impl ParsedFilePath {
+    #[must_use]
+    pub fn location(&self) -> Option<FileLocation> {
+        FileLocation::from_raw(self.line, self.end_line, self.column)
+    }
+}
+
 /// Coarse semantic kind of a detected link or filesystem target (for badges, tooltips & routing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetKind {
@@ -572,6 +625,26 @@ impl ResolvedTarget {
         }
     }
 
+    #[must_use]
+    pub fn location(&self) -> Option<FileLocation> {
+        match self {
+            Self::TextCode {
+                line,
+                end_line,
+                col,
+                ..
+            }
+            | Self::Markdown {
+                line,
+                end_line,
+                col,
+                ..
+            } => FileLocation::from_raw(*line, *end_line, *col),
+            Self::Pdf { page, .. } => FileLocation::from_raw(*page, None, None),
+            _ => None,
+        }
+    }
+
     /// Returns `true` when this target can be displayed inside OmaRex's built-in viewer pane.
     #[must_use]
     pub const fn is_in_app_viewable(&self) -> bool {
@@ -648,7 +721,12 @@ fn parse_hash_location(fragment: &str) -> Option<(u32, Option<u32>, Option<u32>)
             .or_else(|| end_s.strip_prefix('l'))
             .unwrap_or(end_s);
         let end_line = parse_positive_u32(end_clean)?;
-        return Some((start_line, Some(end_line), None));
+        let (lo, hi) = if end_line >= start_line {
+            (start_line, end_line)
+        } else {
+            (end_line, start_line)
+        };
+        return Some((lo, Some(hi), None));
     }
 
     // Column form: `L12C5`, `L12c5`, or `L12:5`
@@ -836,6 +914,8 @@ pub fn classify_path(
     end_line: Option<u32>,
     col: Option<u32>,
 ) -> ResolvedTarget {
+    let (norm_line, norm_end_line, norm_col) = FileLocation::from_raw(line, end_line, col)
+        .map_or((None, None, None), FileLocation::to_raw);
     match classify_extension(path) {
         TargetKind::Image => ResolvedTarget::Image {
             path: path.to_owned(),
@@ -848,19 +928,19 @@ pub fn classify_path(
         },
         TargetKind::Pdf => ResolvedTarget::Pdf {
             path: path.to_owned(),
-            page: line,
+            page: norm_line,
         },
         TargetKind::Markdown => ResolvedTarget::Markdown {
             path: path.to_owned(),
-            line,
-            end_line,
-            col,
+            line: norm_line,
+            end_line: norm_end_line,
+            col: norm_col,
         },
         TargetKind::TextCode => ResolvedTarget::TextCode {
             path: path.to_owned(),
-            line,
-            end_line,
-            col,
+            line: norm_line,
+            end_line: norm_end_line,
+            col: norm_col,
         },
         _ => ResolvedTarget::OtherFile {
             path: path.to_owned(),

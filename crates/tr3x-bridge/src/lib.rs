@@ -6,6 +6,9 @@ pub mod prompts;
 pub mod proto_bridge;
 pub mod t3_session;
 
+#[cfg(test)]
+mod formal_tests;
+
 use std::collections::HashMap;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -15,19 +18,21 @@ use thiserror::Error;
 
 pub use keymap::{
     ClientKeymapResponse, KeyBinding, KeyChord, KeyMode, KeyResolution, KeymapConfigMeta,
-    KeymapEngine, KeymapOptions, Modifiers, WhichKeyHint, WireActionDescriptor, WireKeyBinding,
-    canonicalize_key_name, omarex_default_bindings,
+    KeymapEngine, KeymapInputState, KeymapOptions, KeymapSyncState, Modifiers, PendingModeSequence,
+    WhichKeyHint, WhichKeyTarget, WireActionDescriptor, WireKeyBinding, canonicalize_key_name,
+    omarex_default_bindings,
 };
 pub use perform::{
-    CLIENT_CALL_PROXY_TIMEOUT, ClientActionItem, ClientActionResponse, ClientCallRequest,
-    ClientCommand, ClientInfo, ClientPerformRequest, ClientPrincipal, ClientRequester,
-    PaneDirection, ProxyCallPlan, SplitDirection, authorize_principal, dispatch_queued_actions,
-    handle_perform_request, parse_client_command, plan_remote_call,
+    AuthorizedPrincipal, CLIENT_CALL_PROXY_TIMEOUT, ClientActionItem, ClientActionResponse,
+    ClientCallRequest, ClientCommand, ClientInfo, ClientPerformRequest, ClientPrincipal,
+    ClientRequester, PaneDirection, ProxyCallPlan, ProxyCallTracker, SplitDirection,
+    authorize_principal, dispatch_queued_actions, handle_perform_request,
+    parse_authorized_principal, parse_client_command, plan_remote_call,
 };
 pub use prompts::{
-    ClientReplyError, ClientReplyPayload, FilteredPromptRow, PromptEndedEvent, PromptIcon,
-    PromptItem, PromptKind, PromptManager, PromptOpenOutcome, PromptRequest, PromptSession,
-    PromptSpec,
+    ClientReplyBody, ClientReplyError, ClientReplyPayload, FilteredPromptRow,
+    MAX_PROMPT_TIMEOUT_MS, PromptBody, PromptEndedEvent, PromptIcon, PromptItem, PromptKind,
+    PromptManager, PromptManagerState, PromptOpenOutcome, PromptRequest, PromptSession, PromptSpec,
 };
 pub use proto_bridge::{
     BlockCardContext, OMAREX_DEFAULT_KEYMAP_LAYER, ProtoPromptOutcome, WindowTabCard,
@@ -35,17 +40,17 @@ pub use proto_bridge::{
     build_proto_keymap_request, build_proto_keymap_request_with_overrides,
     build_session_tab_card_metadata, build_session_tab_cards, build_window_tab_card,
     chord_key_to_rex_code, dispatch_proto_queued_actions, extract_project_name_from_pwd,
-    friendly_terminal_title, handle_proto_perform_request, is_placeholder_window_label,
-    key_event_from_chord, keymap_changed_needs_refresh, keymap_response_from_proto,
-    on_proto_prompt_ended, on_proto_prompt_requested, plan_proto_remote_call,
-    program_status_from_proto, program_statuses_from_response, proxy_reply_error, proxy_reply_ok,
-    reply_to_proto,
+    friendly_terminal_title, handle_proto_perform_request, into_proxy_reply_error,
+    into_proxy_reply_ok, is_placeholder_window_label, key_event_from_chord,
+    keymap_changed_needs_refresh, keymap_response_from_proto, on_proto_prompt_ended,
+    on_proto_prompt_requested, plan_proto_remote_call, program_status_from_proto,
+    program_statuses_from_response, reply_to_proto,
 };
 pub use t3_session::{
-    BlockedKind, FloatingRect, PR_DRAWER_WIDE_COLS, PriorityDot, ProgramState, ProgramStatusRecord,
-    ProviderKind, RolledUpStatus, T3BlockTag, TabCardMetadata, WorkingIndicator, build_tab_card,
-    format_relative_age, is_pr_layer, is_t3_session, parse_t3_block_tag, pr_drawer_rect,
-    rollup_records, sanitize_status_text, t3_session_machine,
+    BlockedKind, FloatingRect, PR_DRAWER_WIDE_COLS, PriorityDot, ProgramActivity, ProgramState,
+    ProgramStatusRecord, ProgressPct, ProviderKind, RolledUpStatus, T3BlockTag, TabCardMetadata,
+    WorkingIndicator, build_tab_card, format_relative_age, is_pr_layer, is_t3_session,
+    parse_t3_block_tag, pr_drawer_rect, rollup_records, sanitize_status_text, t3_session_machine,
 };
 
 #[derive(Debug, Error)]
@@ -146,9 +151,12 @@ pub const TR3X_ACTION_NAMES: &[&str] = &[
 ];
 
 /// Unified action catalog and keymap coordinator for `omarex`.
+///
+/// Keeps `actions[*].shortcut_hint` coherent whenever bindings, options, or overrides change.
 #[derive(Debug, Clone)]
 pub struct ActionRegistry {
     builtins: Vec<ActionEntry>,
+    last_server_actions: Vec<WireActionDescriptor>,
     actions: Vec<ActionEntry>,
     by_name: HashMap<String, usize>,
     keymap: KeymapEngine,
@@ -166,11 +174,12 @@ impl ActionRegistry {
         let keymap = KeymapEngine::new(options);
         let mut reg = Self {
             builtins,
+            last_server_actions: Vec::new(),
             actions: Vec::new(),
             by_name: HashMap::new(),
             keymap,
         };
-        reg.rebuild_actions(&[]);
+        reg.rebuild_actions();
         reg
     }
 
@@ -178,8 +187,36 @@ impl ActionRegistry {
         &self.keymap
     }
 
-    pub fn keymap_mut(&mut self) -> &mut KeymapEngine {
-        &mut self.keymap
+    /// Resolves a keypress chord through the inner keymap state machine.
+    pub fn resolve_key(&mut self, chord: KeyChord) -> KeyResolution {
+        self.keymap.resolve_key(chord)
+    }
+
+    /// Enters a named key mode and returns its which-key hints.
+    pub fn enter_mode(&mut self, mode: &str) -> Vec<WhichKeyHint> {
+        self.keymap.enter_mode(mode)
+    }
+
+    /// Exits the current key mode.
+    pub fn exit_mode(&mut self) -> bool {
+        self.keymap.exit_mode()
+    }
+
+    /// Exits all stacked key modes and cancels any pending sequence.
+    pub fn exit_all_modes(&mut self) {
+        self.keymap.exit_all_modes();
+    }
+
+    /// Updates keymap options and refreshes all cached action shortcut hints.
+    pub fn set_keymap_options(&mut self, options: KeymapOptions) {
+        self.keymap.set_options(options);
+        self.rebuild_actions();
+    }
+
+    /// Updates user keybinding overrides and refreshes all cached action shortcut hints.
+    pub fn set_user_overrides(&mut self, overrides: Vec<KeyBinding>) {
+        self.keymap.set_user_overrides(overrides);
+        self.rebuild_actions();
     }
 
     pub fn builtins(&self) -> &[ActionEntry] {
@@ -210,7 +247,8 @@ impl ActionRegistry {
     /// Merges a server `client.keymap` response into both the keymap engine and action catalog.
     pub fn apply_server_keymap(&mut self, response: &ClientKeymapResponse) {
         self.keymap.apply_server_keymap(response);
-        self.rebuild_actions(&response.actions);
+        self.last_server_actions = response.actions.clone();
+        self.rebuild_actions();
     }
 
     pub fn actions(&self) -> &[ActionEntry] {
@@ -273,7 +311,7 @@ impl ActionRegistry {
         matches
     }
 
-    fn rebuild_actions(&mut self, server_actions: &[WireActionDescriptor]) {
+    fn rebuild_actions(&mut self) {
         self.actions.clear();
         self.by_name.clear();
 
@@ -292,13 +330,14 @@ impl ActionRegistry {
             push_or_update(b.clone());
         }
 
-        for w in server_actions {
+        for w in &self.last_server_actions {
             let kind = ActionKind::from_wire(&w.kind);
             // Per Rex API rev 24, block methods (no `title`) are bindable but omitted from menus.
             if kind == ActionKind::Block && w.title.trim().is_empty() {
                 continue;
             }
-            let is_tr3x = w.name.starts_with("t3_") || w.category.eq_ignore_ascii_case("T3 Code");
+            let is_tr3x = kind != ActionKind::Client
+                && (w.name.starts_with("t3_") || w.category.eq_ignore_ascii_case("T3 Code"));
             let title = if w.title.is_empty() {
                 w.name.clone()
             } else {
@@ -896,7 +935,7 @@ mod tests {
         mgr.active_mut()
             .expect("active")
             .set_input_text("  New Title  ");
-        let reply = mgr.submit_enter().expect("input reply");
+        let reply = mgr.submit_enter_at(t0).expect("input reply");
         assert!(reply.is_unordered());
         assert_eq!(reply.call_id, "p-1");
         assert_eq!(
@@ -943,11 +982,16 @@ mod tests {
             PromptOpenOutcome::Opened
         );
         let active = mgr.active_mut().expect("pick active");
-        assert_eq!(active.items[0].parsed_icon(), Some(PromptIcon::Clock));
+        match active.body() {
+            PromptBody::PickSingle { items, .. } => {
+                assert_eq!(items[0].parsed_icon(), Some(PromptIcon::Clock));
+            }
+            other => panic!("expected PickSingle body, got {other:?}"),
+        }
         active.set_input_text("45m");
         assert_eq!(active.filtered_rows().len(), 0);
         assert!(active.has_other_row());
-        let reply = mgr.submit_enter().expect("other text reply");
+        let reply = mgr.submit_enter_at(t0).expect("other text reply");
         assert_eq!(reply.result, Some(serde_json::json!({ "text": "45m" })));
 
         // 3. Multi-select pick with Space/Enter toggle and Ctrl+Enter confirm preserving order.
@@ -988,8 +1032,8 @@ mod tests {
             PromptOpenOutcome::Opened
         );
         mgr.active_mut().expect("multi").move_focus(1);
-        assert!(mgr.submit_enter().is_none()); // toggles Beta without closing
-        let multi_reply = mgr.submit_confirm().expect("Ctrl+Enter confirms");
+        assert!(mgr.submit_enter_at(t0).is_none()); // toggles Beta without closing
+        let multi_reply = mgr.submit_confirm_at(t0).expect("Ctrl+Enter confirms");
         assert_eq!(
             multi_reply.result,
             Some(serde_json::json!({ "ids": ["a", "b"] }))

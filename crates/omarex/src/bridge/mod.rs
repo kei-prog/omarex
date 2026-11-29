@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use gpu_renderer::{
-    CellMetrics, ClipRect, Color, CornerRadii, CursorShape, DrawList, FrameStats, GlyphAtlas,
-    GpuRenderer, GpuShared, Rect, SceneFrame, TerminalCursor, layers,
+    CellMetrics, ClipRect, Color, CornerRadii, CursorOverride, CursorShape, DrawList, FrameStats,
+    GlyphAtlas, GpuRenderer, GpuShared, Rect, SceneFrame, VisibleCursor, layers,
 };
 use omarchy_theme::{Rgba, Theme, ThemePalette};
 use rex_proto::RexEndpoint;
@@ -27,7 +27,7 @@ use tr3x_bridge::{
     ActionRegistry, BlockCardContext, KeymapOptions, Modifiers, PromptManager,
     build_proto_keymap_request, build_session_tab_cards, extract_project_name_from_pwd,
     is_placeholder_window_label, is_pr_layer, is_t3_session, program_status_from_proto,
-    rollup_records,
+    reply_to_proto, rollup_records,
 };
 use ui_chrome::{
     AudioViewerState, DiagnosticsHostRow, DiagnosticsSnapshot, DividerGeometry, DropZone,
@@ -44,8 +44,8 @@ use vt_engine::{MouseButton, Overscan, PhysicalKey, RowCellSpan, ScreenPoint, Se
 use crate::audio_chime::ChimeDispatcher;
 
 use crate::config::{
-    LayoutDensity, SavedPaneHeaderMode, SidebarBehavior, SidebarPosition, UserSettings,
-    WindowMaterial,
+    LayoutDensity, SavedPaneHeaderMode, SidebarBehavior, SidebarPosition, ThemeSelection,
+    UserSettings, WindowMaterial,
 };
 use crate::host_manager::{HostCommand, HostManager, HostManagerConfig, LOCAL_HOST_ID};
 use crate::media_viewer::{MediaEvent, MediaKind, MediaViewerBackend, RgbaFrame};
@@ -67,6 +67,8 @@ pub use render::{
     render_headless_live_png, render_headless_live_png_with_options, resolve_startup_theme,
     translate_ui_to_gpu, translate_ui_to_gpu_with_scale,
 };
+#[cfg(test)]
+pub(crate) use viewer::{encode_t3_uri_segment, resolve_thread_open_targets};
 
 struct AtlasTextMeasurer<'a>(&'a mut GlyphAtlas);
 
@@ -289,6 +291,22 @@ pub struct HeadlessRenderReport {
 }
 
 #[derive(Debug, Clone)]
+enum PaneMovePhase {
+    Armed {
+        start_px: (f32, f32),
+    },
+    Dragging {
+        hover_target: Option<(String, DropZoneHit)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum TabReorderPhase {
+    Armed { start_px: (f32, f32) },
+    Dragging,
+}
+
+#[derive(Debug, Clone)]
 enum ActiveDrag {
     SidebarResize {
         on_right: bool,
@@ -344,20 +362,50 @@ enum ActiveDrag {
         host_id: String,
         session_id: String,
         block_id: String,
-        start_px: (f32, f32),
-        activated: bool,
-        hover_target: Option<(String, DropZoneHit)>,
+        phase: PaneMovePhase,
     },
     TabReorder {
         host_id: String,
         session_id: String,
         window_id: String,
-        start_px: (f32, f32),
-        activated: bool,
         horizontal: bool,
-        before_window_id: Option<String>,
-        has_valid_drop: bool,
+        phase: TabReorderPhase,
     },
+}
+
+/// Unified mutually-exclusive pointer/DnD gesture state for one OS window.
+#[derive(Debug, Clone, Default)]
+enum PointerGesture {
+    #[default]
+    Idle,
+    ExternalDndHover {
+        pos: (f32, f32),
+    },
+    ArmedPlainLinkClick {
+        button: PointerButton,
+        click: PendingPlainLinkClick,
+    },
+    Dragging {
+        button: PointerButton,
+        drag: ActiveDrag,
+        pending_plain_link: Option<PendingPlainLinkClick>,
+    },
+}
+
+impl PointerGesture {
+    fn active_drag(&self) -> Option<&ActiveDrag> {
+        match self {
+            Self::Dragging { drag, .. } => Some(drag),
+            _ => None,
+        }
+    }
+
+    fn dnd_hover_pos(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::ExternalDndHover { pos } => Some(*pos),
+            _ => None,
+        }
+    }
 }
 
 /// Request queued by [`OmarexController`] when an action or Rex transfer needs a new OS window.
@@ -370,12 +418,249 @@ pub enum PendingNewWindow {
     Offline,
 }
 
-/// Per-OS-window UI, viewport, drag, viewer, and focus state swapped onto [`OmarexController`]
-/// via [`OmarexController::with_window_context`].
-pub struct WindowContext {
-    pub id: u64,
-    pub active_session: Option<SessionKey>,
-    pub ui: UiTree,
+/// Coupled terminal hover target, hovered cell, and wrapped link underline spans.
+#[derive(Debug, Clone)]
+struct TerminalHoverState {
+    cell: (BlockKey, u16, u32),
+    target: HoveredTerminalTarget,
+    link_spans: Vec<RowCellSpan>,
+}
+
+/// Explicit hover preview thumbnail lifecycle (never shows stale GPU image on a new target).
+#[derive(Debug, Clone, Default)]
+enum HoverImageState {
+    #[default]
+    None,
+    Pending {
+        path: PathBuf,
+        generation: u64,
+    },
+    Loaded {
+        path: PathBuf,
+        gpu_id: u64,
+    },
+}
+
+impl HoverImageState {
+    fn gpu_id(&self) -> Option<u64> {
+        match self {
+            Self::Loaded { gpu_id, .. } => Some(*gpu_id),
+            Self::None | Self::Pending { .. } => None,
+        }
+    }
+}
+
+/// Ordered GPU texture operation queue for viewer tabs (eliminates remove-before-upload leaks).
+#[derive(Debug, Clone)]
+enum ViewerTextureOp {
+    Upload(PendingViewerUpload),
+    Remove(u64),
+}
+
+/// Zipper navigation history preventing `NavigateBack`/`NavigateForward` from truncating forward history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NavEntry {
+    host_id: String,
+    session_id: String,
+    block_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NavHistory {
+    back: Vec<NavEntry>,
+    current: Option<NavEntry>,
+    forward: Vec<NavEntry>,
+}
+
+impl NavHistory {
+    fn push(&mut self, entry: NavEntry) {
+        if self.current.as_ref() == Some(&entry) {
+            return;
+        }
+        if let Some(prev) = self.current.replace(entry) {
+            self.back.push(prev);
+        }
+        self.forward.clear();
+    }
+
+    fn go_back(&mut self) -> Option<NavEntry> {
+        let prev = self.back.pop()?;
+        if let Some(cur) = self.current.replace(prev.clone()) {
+            self.forward.push(cur);
+        }
+        Some(prev)
+    }
+
+    fn go_forward(&mut self) -> Option<NavEntry> {
+        let next = self.forward.pop()?;
+        if let Some(cur) = self.current.replace(next.clone()) {
+            self.back.push(cur);
+        }
+        Some(next)
+    }
+}
+
+/// Per-window modal companion state cleaned up atomically on modal close, replacement, or window close.
+#[derive(Debug, Clone, Default)]
+enum ModalCompanion {
+    #[default]
+    None,
+    FilePicker(FilePickerSession),
+    ThemePicker {
+        rollback_selection: ThemeSelection,
+        rollback_palette: ThemePalette,
+        preview_cache: HashMap<String, ThemePalette>,
+    },
+    RexPrompt {
+        host_id: String,
+        call_id: String,
+    },
+}
+
+/// Per-window ephemeral session & close request lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum WindowSessionLifecycle {
+    #[default]
+    NormalOpen,
+    NormalCloseRequested,
+    EphemeralRunning(SessionKey),
+    EphemeralClosing(SessionKey),
+}
+
+impl WindowSessionLifecycle {
+    fn ephemeral_session(&self) -> Option<&SessionKey> {
+        match self {
+            Self::EphemeralRunning(sk) | Self::EphemeralClosing(sk) => Some(sk),
+            Self::NormalOpen | Self::NormalCloseRequested => None,
+        }
+    }
+
+    fn is_close_requested(&self) -> bool {
+        matches!(self, Self::NormalCloseRequested | Self::EphemeralClosing(_))
+    }
+
+    fn take_close_requested(&mut self) -> bool {
+        match std::mem::take(self) {
+            Self::NormalCloseRequested => {
+                *self = Self::NormalOpen;
+                true
+            }
+            Self::EphemeralClosing(sk) => {
+                *self = Self::EphemeralRunning(sk);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    fn request_close(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::NormalOpen | Self::NormalCloseRequested => Self::NormalCloseRequested,
+            Self::EphemeralRunning(sk) | Self::EphemeralClosing(sk) => Self::EphemeralClosing(sk),
+        };
+    }
+
+    fn set_ephemeral(&mut self, sk: SessionKey) {
+        *self = Self::EphemeralRunning(sk);
+    }
+
+    fn clear_ephemeral(&mut self, request_close: bool) {
+        *self = if request_close {
+            Self::NormalCloseRequested
+        } else {
+            Self::NormalOpen
+        };
+    }
+}
+
+/// App-wide launch mode (`Workspace` vs standalone `-e <cmd>` ephemeral session).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum LaunchMode {
+    #[default]
+    Workspace,
+    EphemeralCommand {
+        spec: CommandLaunchSpec,
+        phase: EphemeralSpawnPhase,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EphemeralSpawnPhase {
+    AwaitingBootstrap,
+    SpawnRequested,
+    Running,
+    ExitRequested,
+}
+
+/// Per-block stream status distinguishing offline synthetic panes from closed live streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BlockStreamState {
+    #[default]
+    NeverOpened,
+    Open,
+    ClosedAfterOpen,
+}
+
+/// Per-block OSC 7501 chime cooldown state (uses `Option<Instant>`, avoiding `now - 10s` underflow!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChimeTracker {
+    pub last_state: vt_engine::ProgramStatusState,
+    pub last_chime_at: Option<Instant>,
+}
+
+/// Unified per-block controller metadata replacing 7 parallel block maps/sets for atomic cleanup.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BlockControllerState {
+    pub stream_state: BlockStreamState,
+    pub metadata_hydrated: bool,
+    pub ports_queried: bool,
+    pub last_activity_at: Option<Instant>,
+    pub updated_unix: Option<i64>,
+    pub osc94: Option<Osc94Progress>,
+    pub chime: Option<ChimeTracker>,
+}
+
+/// Explicit tab-transfer phase replacing separate `pending_transfer_blocks` + `transfer_closed_source_blocks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockTransferPhase {
+    InFlight,
+    SourceClosedInFlight,
+}
+
+/// Explicit async action status for local server and Tailscale UI operations.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) enum AsyncActionState {
+    #[default]
+    Idle,
+    InFlight(String),
+    Failed(String),
+}
+
+impl AsyncActionState {
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::InFlight(_))
+    }
+
+    fn busy_label(&self) -> Option<String> {
+        match self {
+            Self::InFlight(label) => Some(label.clone()),
+            Self::Idle | Self::Failed(_) => None,
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        match self {
+            Self::Failed(err) => Some(err.clone()),
+            Self::Idle | Self::InFlight(_) => None,
+        }
+    }
+}
+
+/// Bundled per-OS-window controller state swapped cleanly in O(1) without `unsafe`.
+struct WindowPerSurfaceState {
     viewport_w: f32,
     viewport_h: f32,
     scale_factor: f32,
@@ -383,43 +668,97 @@ pub struct WindowContext {
     last_cell_metrics: Option<CellMetrics>,
     pointer_pos: (f32, f32),
     last_pointer_take: Option<(BlockKey, Instant)>,
-    active_drag: Option<ActiveDrag>,
-    hovered_path_cell: Option<(BlockKey, u16, u32)>,
-    hovered_terminal_target: Option<(BlockKey, HoveredTerminalTarget)>,
-    hovered_link_spans: Option<(BlockKey, Vec<RowCellSpan>)>,
-    pending_plain_link_click: Option<PendingPlainLinkClick>,
+    gesture: PointerGesture,
+    terminal_hover: Option<TerminalHoverState>,
     context_menu_terminal_target: Option<(BlockKey, HoveredTerminalTarget)>,
-    hover_image_id: Option<u64>,
-    pending_hover_image: Option<(PathBuf, u64)>,
-    loaded_hover_image: Option<(PathBuf, u64)>,
+    hover_image: HoverImageState,
     hover_image_gen: u64,
     media_backend: MediaViewerBackend,
-    pending_viewer_uploads: Vec<PendingViewerUpload>,
-    pending_viewer_texture_removals: Vec<u64>,
+    pending_viewer_texture_ops: Vec<ViewerTextureOp>,
     viewer_tab_texture_keys: HashMap<u64, Vec<u64>>,
+    /// Latest `ViewerTab::load_gen` dispatched into `media_backend` (or loaded inline) per `tab_id`.
+    viewer_tab_load_gens: HashMap<u64, u64>,
     pending_viewer_downloads: HashMap<String, PendingRemoteViewerDownload>,
     pending_tab_jump_lines: HashMap<u64, (u32, Option<u32>)>,
     last_viewer_click: Option<(Instant, (f32, f32), u8)>,
     viewer_upload_gen: u64,
-    active_dnd_hover: Option<(f32, f32)>,
     toast_deadlines: HashMap<u64, Instant>,
     copy_shines: Vec<CopyShineEffect>,
     last_inertia_tick: Option<Instant>,
     metadata_hydrated_count: usize,
-    nav_history: Vec<(String, String, Option<String>)>,
-    nav_index: usize,
+    nav: NavHistory,
     window_focused: bool,
     needs_redraw: bool,
     visible_pane_keys: Vec<BlockKey>,
     last_pane_grids: HashMap<BlockKey, (u16, u16)>,
     force_immediate_resize: bool,
-    pending_rename_target: Option<PendingRenameTarget>,
-    ephemeral_session: Option<SessionKey>,
-    close_requested: bool,
+    pending_context_rename_target: Option<PendingRenameTarget>,
+    modal_companion: ModalCompanion,
+    session_lifecycle: WindowSessionLifecycle,
     copy_mode: Option<CopyModeState>,
-    file_picker_session: Option<FilePickerSession>,
-    synced_ui_gen: u64,
+    synced_settings_gen: u64,
+    synced_modal_snapshot_gen: u64,
     synced_resize_gen: u64,
+}
+
+impl WindowPerSurfaceState {
+    fn new(
+        viewport: (f32, f32, f32),
+        media_backend: MediaViewerBackend,
+        force_immediate_resize: bool,
+        sync_gens: (u64, u64, u64),
+    ) -> Self {
+        let (viewport_w, viewport_h, scale_factor) = viewport;
+        let (synced_settings_gen, synced_modal_snapshot_gen, synced_resize_gen) = sync_gens;
+        Self {
+            viewport_w,
+            viewport_h,
+            scale_factor,
+            last_ui_output: None,
+            last_cell_metrics: None,
+            pointer_pos: (0.0, 0.0),
+            last_pointer_take: None,
+            gesture: PointerGesture::Idle,
+            terminal_hover: None,
+            context_menu_terminal_target: None,
+            hover_image: HoverImageState::None,
+            hover_image_gen: 0,
+            media_backend,
+            pending_viewer_texture_ops: Vec::new(),
+            viewer_tab_texture_keys: HashMap::new(),
+            viewer_tab_load_gens: HashMap::new(),
+            pending_viewer_downloads: HashMap::new(),
+            pending_tab_jump_lines: HashMap::new(),
+            last_viewer_click: None,
+            viewer_upload_gen: 1,
+            toast_deadlines: HashMap::new(),
+            copy_shines: Vec::new(),
+            last_inertia_tick: None,
+            metadata_hydrated_count: 0,
+            nav: NavHistory::default(),
+            window_focused: true,
+            needs_redraw: true,
+            visible_pane_keys: Vec::new(),
+            last_pane_grids: HashMap::new(),
+            force_immediate_resize,
+            pending_context_rename_target: None,
+            modal_companion: ModalCompanion::None,
+            session_lifecycle: WindowSessionLifecycle::NormalOpen,
+            copy_mode: None,
+            synced_settings_gen,
+            synced_modal_snapshot_gen,
+            synced_resize_gen,
+        }
+    }
+}
+
+/// Per-OS-window UI, viewport, drag, viewer, and focus state swapped onto [`OmarexController`]
+/// via [`OmarexController::with_window_context`].
+pub struct WindowContext {
+    pub id: u64,
+    pub active_session: Option<SessionKey>,
+    pub ui: UiTree,
+    state: WindowPerSurfaceState,
 }
 
 impl WindowContext {
@@ -430,45 +769,52 @@ impl WindowContext {
 
     #[must_use]
     pub fn visible_pane_keys(&self) -> &[BlockKey] {
-        &self.visible_pane_keys
+        &self.state.visible_pane_keys
     }
 
     #[must_use]
     pub fn needs_redraw(&self) -> bool {
-        self.needs_redraw
+        self.state.needs_redraw
     }
 
     pub fn mark_needs_redraw(&mut self) {
-        self.needs_redraw = true;
+        self.state.needs_redraw = true;
     }
 
     #[must_use]
     pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
+        self.state.scale_factor
     }
 
     #[must_use]
     pub fn ephemeral_session(&self) -> Option<&SessionKey> {
-        self.ephemeral_session.as_ref()
+        self.state.session_lifecycle.ephemeral_session()
     }
 
     #[must_use]
     pub fn is_close_requested(&self) -> bool {
-        self.close_requested
+        self.state.session_lifecycle.is_close_requested()
     }
 
     pub fn take_close_requested(&mut self) -> bool {
-        std::mem::take(&mut self.close_requested)
+        self.state.session_lifecycle.take_close_requested()
     }
 
     #[must_use]
     pub fn copy_mode(&self) -> Option<&CopyModeState> {
-        self.copy_mode.as_ref()
+        self.state.copy_mode.as_ref()
     }
 
     #[must_use]
     pub fn has_pending_viewer_download(&self, transfer_id: &str) -> bool {
-        self.pending_viewer_downloads.contains_key(transfer_id)
+        self.state
+            .pending_viewer_downloads
+            .contains_key(transfer_id)
+    }
+
+    #[must_use]
+    pub fn has_active_rex_prompt(&self) -> bool {
+        matches!(self.state.modal_companion, ModalCompanion::RexPrompt { .. })
     }
 }
 
@@ -546,6 +892,7 @@ enum HoveredTerminalTarget {
         width: u32,
         height: u32,
         source_path: Option<PathBuf>,
+        placement: vt_engine::KittyPlacement,
     },
 }
 
@@ -574,6 +921,7 @@ struct PendingViewerUpload {
 #[derive(Debug, Clone)]
 struct PendingRemoteViewerDownload {
     tab_id: u64,
+    load_gen: u64,
     remote_path: String,
     kind: MediaKind,
 }
@@ -585,15 +933,43 @@ struct PendingPlainLinkClick {
     press_px: (f32, f32),
 }
 
+/// Mutually-exclusive Vim Copy Mode sub-state (`F15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyModeMode {
+    Normal {
+        pending_g: bool,
+    },
+    Visual {
+        mode: SelectionMode,
+        anchor: ScreenPoint,
+        pending_g: bool,
+    },
+    SearchInput {
+        query: String,
+        prior_visual: Option<(SelectionMode, ScreenPoint)>,
+    },
+}
+
 /// Active Vim Copy Mode state for a single terminal pane (`F15`).
 #[derive(Debug, Clone)]
 pub struct CopyModeState {
     pub block_key: BlockKey,
     pub cursor: ScreenPoint,
-    pub visual: Option<(SelectionMode, ScreenPoint)>,
-    pub search_active: bool,
-    pub search_query: String,
-    pub pending_g: bool,
+    pub mode: CopyModeMode,
+}
+
+impl CopyModeState {
+    pub fn visual(&self) -> Option<(SelectionMode, ScreenPoint)> {
+        match &self.mode {
+            CopyModeMode::Visual { mode, anchor, .. } => Some((*mode, *anchor)),
+            CopyModeMode::SearchInput { prior_visual, .. } => *prior_visual,
+            CopyModeMode::Normal { .. } => None,
+        }
+    }
+
+    pub fn is_search_input(&self) -> bool {
+        matches!(self.mode, CopyModeMode::SearchInput { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -602,6 +978,17 @@ struct FilePickerSession {
     key: BlockKey,
     current_dir: String,
     request_id: u64,
+    modal_request_id: u64,
+}
+
+/// Explicit port-tunnel lifecycle replacing 3 independent `Option`s (`F19`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelPhase {
+    Starting,
+    Running {
+        tunnel_block_id: String,
+        local_port: u16,
+    },
 }
 
 /// Tracked local port-forwarder + detached `com.superlogical.tunnel.dial` block (`F19`).
@@ -610,11 +997,27 @@ pub struct ActiveTunnel {
     pub tunnel_id: u64,
     pub source_block: BlockKey,
     pub tunnel_session_id: String,
-    pub tunnel_block_id: Option<String>,
     pub remote_host: String,
     pub remote_port: u16,
-    pub local_port: Option<u16>,
-    pub error: Option<String>,
+    pub phase: TunnelPhase,
+}
+
+impl ActiveTunnel {
+    pub fn local_port(&self) -> Option<u16> {
+        match &self.phase {
+            TunnelPhase::Running { local_port, .. } => Some(*local_port),
+            TunnelPhase::Starting => None,
+        }
+    }
+
+    pub fn tunnel_block_id(&self) -> Option<&str> {
+        match &self.phase {
+            TunnelPhase::Running {
+                tunnel_block_id, ..
+            } => Some(tunnel_block_id.as_str()),
+            TunnelPhase::Starting => None,
+        }
+    }
 }
 
 /// Complete, window-independent application engine for `omarex`.
@@ -637,94 +1040,45 @@ pub struct OmarexController {
     /// Suppresses system clipboard side effects in automated unit tests if desired.
     pub clipboard_enabled: bool,
 
-    viewport_w: f32,
-    viewport_h: f32,
-    scale_factor: f32,
     started_at: Instant,
-    last_ui_output: Option<UiRenderOutput>,
-    last_cell_metrics: Option<CellMetrics>,
-    pointer_pos: (f32, f32),
-    /// Last `Take` sent because of local pointer activity (throttles motion-event storms).
-    last_pointer_take: Option<(BlockKey, Instant)>,
-    active_drag: Option<ActiveDrag>,
+    /// Per-window surface/UI/gesture/viewer/copy-mode state (swapped in O(1) via `with_window_context`).
+    win: WindowPerSurfaceState,
+    current_window_ctx_id: u64,
+    next_window_ctx_id: AtomicU64,
+
+    // App-wide shared sidebar/workspace/stream/transfer/tunnel/async-action state
     collapsed_hosts: HashSet<String>,
     collapsed_sessions: HashSet<(String, String)>,
     unread_windows: HashSet<(String, String, String)>,
-    opened_streams: HashSet<BlockKey>,
-    hydrated_blocks: HashSet<BlockKey>,
-    block_activity_at: HashMap<BlockKey, Instant>,
-    block_updated_unix: HashMap<BlockKey, i64>,
-    block_osc94: HashMap<BlockKey, Osc94Progress>,
-    hovered_path_cell: Option<(BlockKey, u16, u32)>,
-    hovered_terminal_target: Option<(BlockKey, HoveredTerminalTarget)>,
-    hovered_link_spans: Option<(BlockKey, Vec<RowCellSpan>)>,
-    pending_plain_link_click: Option<PendingPlainLinkClick>,
-    context_menu_terminal_target: Option<(BlockKey, HoveredTerminalTarget)>,
-    hover_image_id: Option<u64>,
-    pending_hover_image: Option<(PathBuf, u64)>,
-    loaded_hover_image: Option<(PathBuf, u64)>,
-    hover_image_gen: u64,
-    media_backend: MediaViewerBackend,
-    pending_viewer_uploads: Vec<PendingViewerUpload>,
-    pending_viewer_texture_removals: Vec<u64>,
-    viewer_tab_texture_keys: HashMap<u64, Vec<u64>>,
-    pending_viewer_downloads: HashMap<String, PendingRemoteViewerDownload>,
-    pending_tab_jump_lines: HashMap<u64, (u32, Option<u32>)>,
-    last_viewer_click: Option<(Instant, (f32, f32), u8)>,
-    viewer_upload_gen: u64,
-    active_dnd_hover: Option<(f32, f32)>,
+    pub(super) block_states: HashMap<BlockKey, BlockControllerState>,
+    block_transfers: HashMap<BlockKey, BlockTransferPhase>,
     downloaded_file_cache: HashMap<(String, String), (PathBuf, Option<String>)>,
-    active_prompt_host: Option<String>,
-    toast_deadlines: HashMap<u64, Instant>,
+    /// Tombstones for remote viewer downloads whose tab or OS window closed before completion.
+    pub(super) cancelled_viewer_downloads: HashSet<String>,
+    /// GPU texture keys released by closed secondary windows, drained on next surviving frame.
+    orphaned_viewer_texture_removals: Vec<u64>,
     next_toast_id: u64,
     next_transfer_id: u64,
     next_kitty_anim_ms: Option<u64>,
-    copy_shines: Vec<CopyShineEffect>,
-    last_inertia_tick: Option<Instant>,
-    metadata_hydrated_count: usize,
-    nav_history: Vec<(String, String, Option<String>)>,
-    nav_index: usize,
-    window_focused: bool,
-    needs_redraw: bool,
-    visible_pane_keys: Vec<BlockKey>,
-    last_pane_grids: HashMap<BlockKey, (u16, u16)>,
-    force_immediate_resize: bool,
     other_app_attached_sessions: HashMap<String, HashSet<String>>,
-    pending_rename_target: Option<PendingRenameTarget>,
     preferred_session_filter: Option<String>,
     default_working_dir: Option<String>,
-    command_launch: Option<CommandLaunchSpec>,
-    ephemeral_session: Option<SessionKey>,
-    ephemeral_spawn_requested: bool,
-    should_exit: bool,
-    close_requested: bool,
-    current_window_ctx_id: u64,
-    next_window_ctx_id: AtomicU64,
-    pending_transfer_blocks: HashSet<BlockKey>,
-    transfer_closed_source_blocks: HashSet<BlockKey>,
-    // M4 workflows, protocol & telemetry state
-    pub copy_mode: Option<CopyModeState>,
-    file_picker_session: Option<FilePickerSession>,
+    launch_mode: LaunchMode,
     next_file_picker_request_id: u64,
-    theme_preview_rollback: Option<(Option<String>, ThemePalette)>,
-    theme_preview_cache: HashMap<String, ThemePalette>,
     last_clipboard_write: Option<(BlockKey, u64, Instant)>,
     pub active_tunnels: Vec<ActiveTunnel>,
+    /// Tunnels torn down while still `Starting`; late `TunnelStarted` triggers immediate remote stop.
+    cancelling_tunnels: HashMap<u64, (String, String)>,
     next_tunnel_id: u64,
-    ports_queried_blocks: HashSet<BlockKey>,
     pub frame_times_us: VecDeque<u32>,
     pub last_frame_stats: Option<FrameStats>,
     pub keymap_diagnostics: Vec<KeymapDiagnostic>,
     chime_dispatcher: ChimeDispatcher,
-    program_chime_state: HashMap<BlockKey, (vt_engine::ProgramStatusState, Instant)>,
-    pub(super) shared_ui_gen: u64,
+    pub(super) shared_settings_gen: u64,
+    pub(super) shared_modal_snapshot_gen: u64,
     pub(super) shared_resize_gen: u64,
-    pub(super) current_window_synced_ui_gen: u64,
-    pub(super) current_window_synced_resize_gen: u64,
-    pub(super) tailscale_action_busy: bool,
-    pub(super) tailscale_last_error: Option<String>,
-    pub(super) server_action_busy: Option<String>,
-    pub(super) server_last_error: Option<String>,
+    pub(super) tailscale_action: AsyncActionState,
+    pub(super) server_action: AsyncActionState,
 }
 
 impl OmarexController {
@@ -792,93 +1146,84 @@ impl OmarexController {
             media_waker: None,
             read_only: false,
             clipboard_enabled: true,
-            viewport_w: 1440.0,
-            viewport_h: 900.0,
-            scale_factor: 1.0,
             started_at: Instant::now(),
-            last_ui_output: None,
-            last_cell_metrics: None,
-            pointer_pos: (0.0, 0.0),
-            last_pointer_take: None,
-            active_drag: None,
+            win: WindowPerSurfaceState::new(
+                (1440.0, 900.0, 1.0),
+                MediaViewerBackend::new(),
+                false,
+                (0, 0, 0),
+            ),
+            current_window_ctx_id: 0,
+            next_window_ctx_id: AtomicU64::new(1),
             collapsed_hosts: HashSet::new(),
             collapsed_sessions,
             unread_windows: HashSet::new(),
-            opened_streams: HashSet::new(),
-            hydrated_blocks: HashSet::new(),
-            block_activity_at: HashMap::new(),
-            block_updated_unix: HashMap::new(),
-            block_osc94: HashMap::new(),
-            hovered_path_cell: None,
-            hovered_terminal_target: None,
-            hovered_link_spans: None,
-            pending_plain_link_click: None,
-            context_menu_terminal_target: None,
-            hover_image_id: None,
-            pending_hover_image: None,
-            loaded_hover_image: None,
-            hover_image_gen: 0,
-            media_backend: MediaViewerBackend::new(),
-            pending_viewer_uploads: Vec::new(),
-            pending_viewer_texture_removals: Vec::new(),
-            viewer_tab_texture_keys: HashMap::new(),
-            pending_viewer_downloads: HashMap::new(),
-            pending_tab_jump_lines: HashMap::new(),
-            last_viewer_click: None,
-            viewer_upload_gen: 1,
-            active_dnd_hover: None,
+            block_states: HashMap::new(),
+            block_transfers: HashMap::new(),
             downloaded_file_cache: HashMap::new(),
-            active_prompt_host: None,
-            toast_deadlines: HashMap::new(),
+            cancelled_viewer_downloads: HashSet::new(),
+            orphaned_viewer_texture_removals: Vec::new(),
             next_toast_id: 1,
             next_transfer_id: 1,
             next_kitty_anim_ms: None,
-            copy_shines: Vec::new(),
-            last_inertia_tick: None,
-            metadata_hydrated_count: 0,
-            nav_history: Vec::new(),
-            nav_index: 0,
-            window_focused: true,
-            needs_redraw: true,
-            visible_pane_keys: Vec::new(),
-            last_pane_grids: HashMap::new(),
-            force_immediate_resize: false,
             other_app_attached_sessions: HashMap::new(),
-            pending_rename_target: None,
             preferred_session_filter: None,
             default_working_dir: None,
-            command_launch: None,
-            ephemeral_session: None,
-            ephemeral_spawn_requested: false,
-            should_exit: false,
-            close_requested: false,
-            current_window_ctx_id: 0,
-            next_window_ctx_id: AtomicU64::new(1),
-            pending_transfer_blocks: HashSet::new(),
-            transfer_closed_source_blocks: HashSet::new(),
-            copy_mode: None,
-            file_picker_session: None,
+            launch_mode: LaunchMode::Workspace,
             next_file_picker_request_id: 1,
-            theme_preview_rollback: None,
-            theme_preview_cache: HashMap::new(),
             last_clipboard_write: None,
             active_tunnels: Vec::new(),
+            cancelling_tunnels: HashMap::new(),
             next_tunnel_id: 1,
-            ports_queried_blocks: HashSet::new(),
             frame_times_us: VecDeque::with_capacity(120),
             last_frame_stats: None,
             keymap_diagnostics: Vec::new(),
             chime_dispatcher: ChimeDispatcher::new(),
-            program_chime_state: HashMap::new(),
-            shared_ui_gen: 0,
+            shared_settings_gen: 0,
+            shared_modal_snapshot_gen: 0,
             shared_resize_gen: 0,
-            current_window_synced_ui_gen: 0,
-            current_window_synced_resize_gen: 0,
-            tailscale_action_busy: false,
-            tailscale_last_error: None,
-            server_action_busy: None,
-            server_last_error: None,
+            tailscale_action: AsyncActionState::Idle,
+            server_action: AsyncActionState::Idle,
         })
+    }
+
+    pub(super) fn block_stream_state(&self, key: &BlockKey) -> BlockStreamState {
+        self.block_states
+            .get(key)
+            .map_or(BlockStreamState::NeverOpened, |s| s.stream_state)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_stream_open(&self, key: &BlockKey) -> bool {
+        self.block_stream_state(key) == BlockStreamState::Open
+    }
+
+    pub(super) fn mark_stream_open(&mut self, key: &BlockKey) -> bool {
+        let state = self.block_states.entry(key.clone()).or_default();
+        if state.stream_state == BlockStreamState::Open {
+            false
+        } else {
+            state.stream_state = BlockStreamState::Open;
+            true
+        }
+    }
+
+    pub(super) fn mark_stream_closed(&mut self, key: &BlockKey) -> bool {
+        let Some(state) = self.block_states.get_mut(key) else {
+            return false;
+        };
+        let was_open = state.stream_state == BlockStreamState::Open;
+        if was_open {
+            state.stream_state = BlockStreamState::ClosedAfterOpen;
+        }
+        was_open
+    }
+
+    pub(super) fn command_launch_spec(&self) -> Option<&CommandLaunchSpec> {
+        match &self.launch_mode {
+            LaunchMode::EphemeralCommand { spec, .. } => Some(spec),
+            LaunchMode::Workspace => None,
+        }
     }
 
     /// Attaches a live [`HostManager`] handle and flushes any queued [`HostCommand`]s.
@@ -894,7 +1239,7 @@ impl OmarexController {
     /// image decodes, or video/GIF playback frames become ready for the UI event loop.
     pub fn set_media_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         self.media_waker = Some(Arc::clone(&waker));
-        self.media_backend.set_waker(waker);
+        self.win.media_backend.set_waker(waker);
     }
 
     /// Creates a new per-OS-window [`WindowContext`] initialized from controller settings & theme.
@@ -911,7 +1256,7 @@ impl OmarexController {
         let viewport_h = (physical_height as f32 / scale).max(1.0);
         let mut ui = UiTree::new();
         sync_settings_to_ui(&self.settings, &self.theme, &mut ui);
-        if self.command_launch.is_some() {
+        if self.command_launch_spec().is_some() {
             ui.layout_cfg.toolbar_behavior = ToolbarBehavior::Hidden;
             ui.layout_cfg.pane_header_mode = PaneHeaderMode::Hidden;
             ui.layout_cfg.density = PaneDensity::Compact;
@@ -928,50 +1273,16 @@ impl OmarexController {
             id,
             active_session,
             ui,
-            viewport_w,
-            viewport_h,
-            scale_factor: scale,
-            last_ui_output: None,
-            last_cell_metrics: None,
-            pointer_pos: (0.0, 0.0),
-            last_pointer_take: None,
-            active_drag: None,
-            hovered_path_cell: None,
-            hovered_terminal_target: None,
-            hovered_link_spans: None,
-            pending_plain_link_click: None,
-            context_menu_terminal_target: None,
-            hover_image_id: None,
-            pending_hover_image: None,
-            loaded_hover_image: None,
-            hover_image_gen: 0,
-            media_backend,
-            pending_viewer_uploads: Vec::new(),
-            pending_viewer_texture_removals: Vec::new(),
-            viewer_tab_texture_keys: HashMap::new(),
-            pending_viewer_downloads: HashMap::new(),
-            pending_tab_jump_lines: HashMap::new(),
-            last_viewer_click: None,
-            viewer_upload_gen: 1,
-            active_dnd_hover: None,
-            toast_deadlines: HashMap::new(),
-            copy_shines: Vec::new(),
-            last_inertia_tick: None,
-            metadata_hydrated_count: 0,
-            nav_history: Vec::new(),
-            nav_index: 0,
-            window_focused: true,
-            needs_redraw: true,
-            visible_pane_keys: Vec::new(),
-            last_pane_grids: HashMap::new(),
-            force_immediate_resize: true,
-            pending_rename_target: None,
-            ephemeral_session: None,
-            close_requested: false,
-            copy_mode: None,
-            file_picker_session: None,
-            synced_ui_gen: self.shared_ui_gen,
-            synced_resize_gen: self.shared_resize_gen,
+            state: WindowPerSurfaceState::new(
+                (viewport_w, viewport_h, scale),
+                media_backend,
+                true,
+                (
+                    self.shared_settings_gen,
+                    self.shared_modal_snapshot_gen,
+                    self.shared_resize_gen,
+                ),
+            ),
         }
     }
 
@@ -979,115 +1290,39 @@ impl OmarexController {
         std::mem::swap(&mut self.current_window_ctx_id, &mut ctx.id);
         std::mem::swap(&mut self.workspace.active_session, &mut ctx.active_session);
         std::mem::swap(&mut self.ui, &mut ctx.ui);
-        std::mem::swap(&mut self.viewport_w, &mut ctx.viewport_w);
-        std::mem::swap(&mut self.viewport_h, &mut ctx.viewport_h);
-        std::mem::swap(&mut self.scale_factor, &mut ctx.scale_factor);
-        std::mem::swap(&mut self.last_ui_output, &mut ctx.last_ui_output);
-        std::mem::swap(&mut self.last_cell_metrics, &mut ctx.last_cell_metrics);
-        std::mem::swap(&mut self.pointer_pos, &mut ctx.pointer_pos);
-        std::mem::swap(&mut self.last_pointer_take, &mut ctx.last_pointer_take);
-        std::mem::swap(&mut self.active_drag, &mut ctx.active_drag);
-        std::mem::swap(&mut self.hovered_path_cell, &mut ctx.hovered_path_cell);
-        std::mem::swap(
-            &mut self.hovered_terminal_target,
-            &mut ctx.hovered_terminal_target,
-        );
-        std::mem::swap(&mut self.hovered_link_spans, &mut ctx.hovered_link_spans);
-        std::mem::swap(
-            &mut self.pending_plain_link_click,
-            &mut ctx.pending_plain_link_click,
-        );
-        std::mem::swap(
-            &mut self.context_menu_terminal_target,
-            &mut ctx.context_menu_terminal_target,
-        );
-        std::mem::swap(&mut self.hover_image_id, &mut ctx.hover_image_id);
-        std::mem::swap(&mut self.pending_hover_image, &mut ctx.pending_hover_image);
-        std::mem::swap(&mut self.loaded_hover_image, &mut ctx.loaded_hover_image);
-        std::mem::swap(&mut self.hover_image_gen, &mut ctx.hover_image_gen);
-        std::mem::swap(&mut self.media_backend, &mut ctx.media_backend);
-        std::mem::swap(
-            &mut self.pending_viewer_uploads,
-            &mut ctx.pending_viewer_uploads,
-        );
-        std::mem::swap(
-            &mut self.pending_viewer_texture_removals,
-            &mut ctx.pending_viewer_texture_removals,
-        );
-        std::mem::swap(
-            &mut self.viewer_tab_texture_keys,
-            &mut ctx.viewer_tab_texture_keys,
-        );
-        std::mem::swap(
-            &mut self.pending_viewer_downloads,
-            &mut ctx.pending_viewer_downloads,
-        );
-        std::mem::swap(
-            &mut self.pending_tab_jump_lines,
-            &mut ctx.pending_tab_jump_lines,
-        );
-        std::mem::swap(&mut self.last_viewer_click, &mut ctx.last_viewer_click);
-        std::mem::swap(&mut self.viewer_upload_gen, &mut ctx.viewer_upload_gen);
-        std::mem::swap(&mut self.active_dnd_hover, &mut ctx.active_dnd_hover);
-        std::mem::swap(&mut self.toast_deadlines, &mut ctx.toast_deadlines);
-        std::mem::swap(&mut self.copy_shines, &mut ctx.copy_shines);
-        std::mem::swap(&mut self.last_inertia_tick, &mut ctx.last_inertia_tick);
-        std::mem::swap(
-            &mut self.metadata_hydrated_count,
-            &mut ctx.metadata_hydrated_count,
-        );
-        std::mem::swap(&mut self.nav_history, &mut ctx.nav_history);
-        std::mem::swap(&mut self.nav_index, &mut ctx.nav_index);
-        std::mem::swap(&mut self.window_focused, &mut ctx.window_focused);
-        std::mem::swap(&mut self.needs_redraw, &mut ctx.needs_redraw);
-        std::mem::swap(&mut self.visible_pane_keys, &mut ctx.visible_pane_keys);
-        std::mem::swap(&mut self.last_pane_grids, &mut ctx.last_pane_grids);
-        std::mem::swap(
-            &mut self.force_immediate_resize,
-            &mut ctx.force_immediate_resize,
-        );
-        std::mem::swap(
-            &mut self.pending_rename_target,
-            &mut ctx.pending_rename_target,
-        );
-        std::mem::swap(&mut self.ephemeral_session, &mut ctx.ephemeral_session);
-        std::mem::swap(&mut self.close_requested, &mut ctx.close_requested);
-        std::mem::swap(&mut self.copy_mode, &mut ctx.copy_mode);
-        std::mem::swap(&mut self.file_picker_session, &mut ctx.file_picker_session);
-        std::mem::swap(
-            &mut self.current_window_synced_ui_gen,
-            &mut ctx.synced_ui_gen,
-        );
-        std::mem::swap(
-            &mut self.current_window_synced_resize_gen,
-            &mut ctx.synced_resize_gen,
-        );
+        std::mem::swap(&mut self.win, &mut ctx.state);
     }
 
     fn sync_active_context_if_stale(&mut self) {
-        if self.current_window_synced_ui_gen == self.shared_ui_gen
-            && self.current_window_synced_resize_gen == self.shared_resize_gen
-        {
+        let settings_stale = self.win.synced_settings_gen != self.shared_settings_gen;
+        let modal_stale = self.win.synced_modal_snapshot_gen != self.shared_modal_snapshot_gen;
+        let resize_stale = self.win.synced_resize_gen != self.shared_resize_gen;
+        if !settings_stale && !modal_stale && !resize_stale {
             return;
         }
-        sync_settings_to_ui(&self.settings, &self.theme, &mut self.ui);
-        if self.command_launch.is_some() {
-            self.ui.layout_cfg.toolbar_behavior = ToolbarBehavior::Hidden;
-            self.ui.layout_cfg.pane_header_mode = PaneHeaderMode::Hidden;
-            self.ui.layout_cfg.density = PaneDensity::Compact;
+        if settings_stale {
+            sync_settings_to_ui(&self.settings, &self.theme, &mut self.ui);
+            if self.command_launch_spec().is_some() {
+                self.ui.layout_cfg.toolbar_behavior = ToolbarBehavior::Hidden;
+                self.ui.layout_cfg.pane_header_mode = PaneHeaderMode::Hidden;
+                self.ui.layout_cfg.density = PaneDensity::Compact;
+            }
+            self.win.synced_settings_gen = self.shared_settings_gen;
         }
-        let fresh_snap = self.settings_view_snapshot();
-        if let Some(modal) = &mut self.ui.modal
-            && let ModalContent::Settings { snapshot, .. } = &mut modal.content
-        {
-            *snapshot = fresh_snap;
+        if settings_stale || modal_stale {
+            let fresh_snap = self.settings_view_snapshot();
+            if let Some(modal) = &mut self.ui.modal
+                && let ModalContent::Settings { snapshot, .. } = &mut modal.content
+            {
+                *snapshot = fresh_snap;
+            }
+            self.win.synced_modal_snapshot_gen = self.shared_modal_snapshot_gen;
         }
-        if self.current_window_synced_resize_gen != self.shared_resize_gen {
-            self.force_immediate_resize = true;
-            self.current_window_synced_resize_gen = self.shared_resize_gen;
+        if resize_stale {
+            self.win.force_immediate_resize = true;
+            self.win.synced_resize_gen = self.shared_resize_gen;
         }
-        self.current_window_synced_ui_gen = self.shared_ui_gen;
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     pub(super) fn mark_shared_settings_changed(&mut self, resize: bool) {
@@ -1097,14 +1332,16 @@ impl OmarexController {
         {
             *snapshot = fresh_snap;
         }
-        self.shared_ui_gen = self.shared_ui_gen.saturating_add(1);
-        self.current_window_synced_ui_gen = self.shared_ui_gen;
+        self.shared_settings_gen = self.shared_settings_gen.saturating_add(1);
+        self.win.synced_settings_gen = self.shared_settings_gen;
+        self.shared_modal_snapshot_gen = self.shared_modal_snapshot_gen.saturating_add(1);
+        self.win.synced_modal_snapshot_gen = self.shared_modal_snapshot_gen;
         if resize {
-            self.force_immediate_resize = true;
+            self.win.force_immediate_resize = true;
             self.shared_resize_gen = self.shared_resize_gen.saturating_add(1);
-            self.current_window_synced_resize_gen = self.shared_resize_gen;
+            self.win.synced_resize_gen = self.shared_resize_gen;
         }
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     pub(super) fn refresh_open_settings_modals(&mut self, contexts: &mut [&mut WindowContext]) {
@@ -1113,18 +1350,19 @@ impl OmarexController {
             && let ModalContent::Settings { snapshot, .. } = &mut modal.content
         {
             *snapshot = fresh_snap.clone();
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
+        self.shared_modal_snapshot_gen = self.shared_modal_snapshot_gen.saturating_add(1);
+        self.win.synced_modal_snapshot_gen = self.shared_modal_snapshot_gen;
         for ctx in contexts.iter_mut() {
             if let Some(modal) = &mut ctx.ui.modal
                 && let ModalContent::Settings { snapshot, .. } = &mut modal.content
             {
                 *snapshot = fresh_snap.clone();
-                ctx.needs_redraw = true;
+                ctx.state.needs_redraw = true;
             }
+            ctx.state.synced_modal_snapshot_gen = self.shared_modal_snapshot_gen;
         }
-        self.shared_ui_gen = self.shared_ui_gen.saturating_add(1);
-        self.current_window_synced_ui_gen = self.shared_ui_gen;
     }
 
     /// Synchronizes shared settings/theme UI state onto `ctx` if another window mutated them.
@@ -1132,37 +1370,57 @@ impl OmarexController {
         self.with_window_context(ctx, |_| {});
     }
 
-    /// Temporarily binds `ctx` onto `self` for the duration of `f`, restoring `ctx` via an RAII
-    /// `Drop` guard even on early returns or panics.
+    /// Temporarily binds `ctx` onto `self` for the duration of `f`, restoring `ctx` via a safe
+    /// RAII `Drop` guard even on early returns or panics (zero `unsafe`).
     pub fn with_window_context<R>(
         &mut self,
         ctx: &mut WindowContext,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        struct Guard<'a> {
-            ctrl: *mut OmarexController,
-            ctx: *mut WindowContext,
-            _marker: std::marker::PhantomData<(&'a mut OmarexController, &'a mut WindowContext)>,
+        struct WindowContextGuard<'a> {
+            ctrl: &'a mut OmarexController,
+            ctx: &'a mut WindowContext,
         }
-        impl Drop for Guard<'_> {
+        impl Drop for WindowContextGuard<'_> {
             fn drop(&mut self) {
-                // SAFETY: `Guard` holds exclusive mutable borrows for `'a` and restores the exact
-                // swapped fields back into `ctx` when exiting `with_window_context`.
-                unsafe {
-                    (*self.ctrl).swap_window_context(&mut *self.ctx);
+                self.ctrl.swap_window_context(self.ctx);
+            }
+        }
+        debug_assert_eq!(
+            self.current_window_ctx_id, 0,
+            "nested with_window_context call is not allowed"
+        );
+        self.swap_window_context(ctx);
+        let guard = WindowContextGuard { ctrl: self, ctx };
+        guard.ctrl.sync_active_context_if_stale();
+        f(guard.ctrl)
+    }
+
+    /// Cleans up the currently bound window's modal companion state (rolling back uncommitted
+    /// theme previews, cancelling active Rex prompts, and clearing stale file-picker sessions).
+    pub(super) fn cleanup_modal_companion(&mut self, cancel_prompt: bool, now: Instant) {
+        match std::mem::take(&mut self.win.modal_companion) {
+            ModalCompanion::None | ModalCompanion::FilePicker(_) => {}
+            ModalCompanion::ThemePicker {
+                rollback_selection,
+                rollback_palette,
+                ..
+            } => {
+                self.settings.theme_selection = rollback_selection;
+                self.apply_theme_palette(rollback_palette);
+            }
+            ModalCompanion::RexPrompt { host_id, call_id } => {
+                if cancel_prompt
+                    && self.prompts.active().is_some_and(|p| p.call_id == call_id)
+                    && let Some(reply) = self.prompts.cancel_at(now)
+                {
+                    self.send_command(HostCommand::ClientReply {
+                        host_id,
+                        request: reply_to_proto(reply),
+                    });
                 }
             }
         }
-        self.swap_window_context(ctx);
-        let guard = Guard {
-            ctrl: self as *mut Self,
-            ctx: ctx as *mut WindowContext,
-            _marker: std::marker::PhantomData,
-        };
-        // SAFETY: `guard.ctrl` is valid for the duration of `f` and `guard` restores on drop.
-        let ctrl = unsafe { &mut *guard.ctrl };
-        ctrl.sync_active_context_if_stale();
-        f(ctrl)
     }
 
     /// Drains any pending OS window spawn requests queued by actions or Rex transfer events.
@@ -1176,14 +1434,53 @@ impl OmarexController {
         self.workspace.pinned_sessions = pinned;
     }
 
-    /// Cleans up ownership/ephemeral state when a secondary OS window closes without shutting down
-    /// the rest of the application.
+    /// Cleans up ownership, active modals (Rex prompts / theme previews), viewer downloads,
+    /// viewer GPU textures, and ephemeral state when a secondary OS window closes without shutting
+    /// down the rest of the application.
     pub fn on_secondary_window_closed(
         &mut self,
         closed_ctx: &WindowContext,
         remaining_visible_panes: &HashSet<BlockKey>,
     ) {
-        if let Some(sk) = &closed_ctx.ephemeral_session {
+        // 1. Tombstone all in-flight remote viewer downloads owned by the closed window so late
+        //    `DownloadFinished` events NEVER fall through to `open::that_detached`!
+        for transfer_id in closed_ctx.state.pending_viewer_downloads.keys() {
+            self.cancelled_viewer_downloads.insert(transfer_id.clone());
+        }
+
+        // 2. Queue all viewer GPU textures owned by the closed window for eviction on the next
+        //    surviving frame so VRAM never leaks across window closes.
+        for keys in closed_ctx.state.viewer_tab_texture_keys.values() {
+            self.orphaned_viewer_texture_removals
+                .extend(keys.iter().copied());
+        }
+
+        // 3. Clean up modal companion owned by the closed window (cancel orphaned Rex prompt,
+        //    roll back uncommitted theme picker preview).
+        match &closed_ctx.state.modal_companion {
+            ModalCompanion::RexPrompt { host_id, call_id } => {
+                if self.prompts.active().is_some_and(|p| p.call_id == *call_id)
+                    && let Some(reply) = self.prompts.cancel_at(Instant::now())
+                {
+                    self.send_command(HostCommand::ClientReply {
+                        host_id: host_id.clone(),
+                        request: reply_to_proto(reply),
+                    });
+                }
+            }
+            ModalCompanion::ThemePicker {
+                rollback_selection,
+                rollback_palette,
+                ..
+            } => {
+                self.settings.theme_selection = rollback_selection.clone();
+                self.apply_theme_palette(rollback_palette.clone());
+            }
+            ModalCompanion::None | ModalCompanion::FilePicker(_) => {}
+        }
+
+        // 4. Destroy ephemeral session OR disown panes no longer visible in surviving windows.
+        if let Some(sk) = closed_ctx.ephemeral_session() {
             self.send_command(HostCommand::DestroySession {
                 host_id: sk.host_id.clone(),
                 session_id: sk.session_id.clone(),
@@ -1194,7 +1491,7 @@ impl OmarexController {
             return;
         }
         let mut by_session: HashMap<SessionKey, Vec<String>> = HashMap::new();
-        for key in &closed_ctx.visible_pane_keys {
+        for key in &closed_ctx.state.visible_pane_keys {
             if !remaining_visible_panes.contains(key) {
                 by_session
                     .entry(SessionKey::new(key.host_id.clone(), key.session_id.clone()))
@@ -1230,24 +1527,36 @@ impl OmarexController {
     /// (`btop`, `lazygit`, floating update dialogs) fill the window cleanly and auto-exit
     /// when the command finishes.
     pub fn set_command_launch(&mut self, spec: Option<CommandLaunchSpec>) {
-        if spec.is_some() {
+        if let Some(spec) = spec {
             self.ui.layout_cfg.toolbar_behavior = ToolbarBehavior::Hidden;
             self.ui.layout_cfg.pane_header_mode = PaneHeaderMode::Hidden;
             self.ui.layout_cfg.density = PaneDensity::Compact;
+            self.launch_mode = LaunchMode::EphemeralCommand {
+                spec,
+                phase: EphemeralSpawnPhase::AwaitingBootstrap,
+            };
+        } else {
+            self.launch_mode = LaunchMode::Workspace;
         }
-        self.command_launch = spec;
     }
 
     /// True once a standalone `-e` command has exited and the GUI should close cleanly.
     #[must_use]
     pub fn should_exit(&self) -> bool {
-        self.should_exit
+        self.win.session_lifecycle.is_close_requested()
+            || matches!(
+                self.launch_mode,
+                LaunchMode::EphemeralCommand {
+                    phase: EphemeralSpawnPhase::ExitRequested,
+                    ..
+                }
+            )
     }
 
     /// Returns the ephemeral Rex session created for `-e <cmd>` launches, if active.
     #[must_use]
     pub fn ephemeral_session(&self) -> Option<&SessionKey> {
-        self.ephemeral_session.as_ref()
+        self.win.session_lifecycle.ephemeral_session()
     }
 
     fn resolve_shell_cwd_for_host(
@@ -1258,8 +1567,7 @@ impl OmarexController {
     ) -> Option<String> {
         if host_id == LOCAL_HOST_ID
             && let Some(cwd) = self
-                .command_launch
-                .as_ref()
+                .command_launch_spec()
                 .and_then(|c| c.cwd.as_deref())
                 .filter(|s| !s.trim().is_empty())
         {
@@ -1557,7 +1865,7 @@ impl OmarexController {
             self.settings
                 .set_session_collapsed(host_id, session_id, collapsed);
             self.save_settings_best_effort();
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
     }
 
@@ -1571,7 +1879,11 @@ impl OmarexController {
         HostManagerConfig {
             local_endpoint,
             saved_hosts: self.settings.saved_hosts.clone(),
-            preferred_local_session_id: self.settings.last_session_id.clone(),
+            preferred_local_session_id: self
+                .settings
+                .last_session
+                .as_ref()
+                .map(|s| s.session_id.clone()),
             client_label: Some("omarex".to_owned()),
             initial_keymap_request: build_proto_keymap_request(&self.actions),
             start_theme_watchers: !self.read_only,
@@ -1584,27 +1896,29 @@ impl OmarexController {
     /// Updates logical viewport dimensions and HiDPI scale factor.
     pub fn set_viewport(&mut self, physical_width: u32, physical_height: u32, scale_factor: f32) {
         let scale = scale_factor.max(0.5);
-        self.scale_factor = scale;
-        self.viewport_w = (physical_width as f32 / scale).max(1.0);
-        self.viewport_h = (physical_height as f32 / scale).max(1.0);
-        self.needs_redraw = true;
+        self.win.scale_factor = scale;
+        self.win.viewport_w = (physical_width as f32 / scale).max(1.0);
+        self.win.viewport_h = (physical_height as f32 / scale).max(1.0);
+        self.win.needs_redraw = true;
     }
 
     /// Called by `app.rs` immediately after a Wayland/Hyprland `Resized` or `ScaleFactorChanged`
     /// event so visible terminal grids claim ownership and reconcile with zero stale frames.
     pub fn on_viewport_resized(&mut self, _now: Instant) {
-        self.force_immediate_resize = true;
-        self.needs_redraw = true;
-        self.hovered_path_cell = None;
-        self.hovered_terminal_target = None;
-        self.pending_hover_image = None;
+        self.win.force_immediate_resize = true;
+        self.win.needs_redraw = true;
+        // Clears cell, target, AND wrapped link underline spans atomically.
+        self.win.terminal_hover = None;
+        if matches!(self.win.hover_image, HoverImageState::Pending { .. }) {
+            self.win.hover_image = HoverImageState::None;
+        }
         self.ui.hover_preview = None;
 
-        let keys = self.visible_pane_keys.clone();
+        let keys = self.win.visible_pane_keys.clone();
         for key in keys {
             self.workspace.invalidate_sent_resize(&key);
             if !self.read_only {
-                let trigger = if self.window_focused {
+                let trigger = if self.win.window_focused {
                     OwnershipTrigger::ExplicitInteractOrFit
                 } else {
                     OwnershipTrigger::AttachOrView
@@ -1615,31 +1929,32 @@ impl OmarexController {
     }
 
     pub fn viewport_logical(&self) -> (f32, f32) {
-        (self.viewport_w, self.viewport_h)
+        (self.win.viewport_w, self.win.viewport_h)
     }
 
     pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
+        self.win.scale_factor
     }
 
     pub fn needs_redraw(&self) -> bool {
-        if self.needs_redraw
+        if self.win.needs_redraw
             || self.pane_store.has_pending_snapshots()
-            || !self.copy_shines.is_empty()
+            || !self.win.copy_shines.is_empty()
             || self.ui.has_active_animations()
             || self.pane_store.has_active_scroll_inertia()
         {
             return true;
         }
-        if self.visible_pane_keys.is_empty() {
+        if self.win.visible_pane_keys.is_empty() {
             self.pane_store.any_dirty()
         } else {
-            self.pane_store.any_dirty_in(self.visible_pane_keys.iter())
+            self.pane_store
+                .any_dirty_in(self.win.visible_pane_keys.iter())
         }
     }
 
     pub fn mark_needs_redraw(&mut self) {
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     /// Records the latest GPU [`FrameStats`] into the bounded 120-sample ring buffer (`F20`).
@@ -1653,25 +1968,32 @@ impl OmarexController {
     }
 
     pub(super) fn copy_mode_badge_for(&self, key: &BlockKey) -> Option<&'static str> {
-        let cm = self.copy_mode.as_ref()?;
+        let cm = self.win.copy_mode.as_ref()?;
         if &cm.block_key != key {
             return None;
         }
-        if cm.search_active {
-            return Some("COPY /");
-        }
-        Some(match cm.visual.map(|(m, _)| m) {
-            None => "COPY",
-            Some(SelectionMode::Char) => "VISUAL",
-            Some(SelectionMode::Line) => "V-LINE",
-            Some(SelectionMode::Block) => "V-BLOCK",
+        Some(match &cm.mode {
+            CopyModeMode::SearchInput { .. } => "COPY /",
+            CopyModeMode::Normal { .. } => "COPY",
+            CopyModeMode::Visual {
+                mode: SelectionMode::Char,
+                ..
+            } => "VISUAL",
+            CopyModeMode::Visual {
+                mode: SelectionMode::Line,
+                ..
+            } => "V-LINE",
+            CopyModeMode::Visual {
+                mode: SelectionMode::Block,
+                ..
+            } => "V-BLOCK",
         })
     }
 
     /// Clamps active Copy Mode `cursor` and `visual` anchor against current terminal bounds
     /// and re-applies visual selection if clamping adjusted either coordinate (`F15`).
     pub(super) fn clamp_copy_mode_to_bounds(&mut self) -> Option<(u16, u32, vt_engine::Scrollbar)> {
-        let cm = self.copy_mode.as_mut()?;
+        let cm = self.win.copy_mode.as_mut()?;
         let key = cm.block_key.clone();
         let (cols, total_rows, sb) = self.pane_store.copy_mode_screen_bounds(&key)?;
         if cols == 0 || total_rows == 0 {
@@ -1683,15 +2005,32 @@ impl OmarexController {
         cm.cursor.col = cm.cursor.col.min(max_col);
         cm.cursor.row = cm.cursor.row.min(max_row);
         let mut changed = cm.cursor != prev_cursor;
-        if let Some((_, anchor)) = &mut cm.visual {
-            let prev_anchor = *anchor;
-            anchor.col = anchor.col.min(max_col);
-            anchor.row = anchor.row.min(max_row);
-            if *anchor != prev_anchor {
-                changed = true;
+        match &mut cm.mode {
+            CopyModeMode::Visual { anchor, .. } => {
+                let prev_anchor = *anchor;
+                anchor.col = anchor.col.min(max_col);
+                anchor.row = anchor.row.min(max_row);
+                if *anchor != prev_anchor {
+                    changed = true;
+                }
             }
+            CopyModeMode::SearchInput {
+                prior_visual: Some((_, anchor)),
+                ..
+            } => {
+                let prev_anchor = *anchor;
+                anchor.col = anchor.col.min(max_col);
+                anchor.row = anchor.row.min(max_row);
+                if *anchor != prev_anchor {
+                    changed = true;
+                }
+            }
+            CopyModeMode::Normal { .. }
+            | CopyModeMode::SearchInput {
+                prior_visual: None, ..
+            } => {}
         }
-        let visual = cm.visual;
+        let visual = cm.visual();
         let cursor = cm.cursor;
         if changed && let Some((mode, anchor)) = visual {
             let _ = self
@@ -1706,35 +2045,32 @@ impl OmarexController {
         key: &BlockKey,
         accent: Color,
         bg: Color,
-    ) -> Option<TerminalCursor> {
+    ) -> CursorOverride {
         if self
+            .win
             .copy_mode
             .as_ref()
             .is_none_or(|cm| &cm.block_key != key)
         {
-            return None;
+            return CursorOverride::UseVtCursor;
         }
-        let (_, _, sb) = self.clamp_copy_mode_to_bounds()?;
-        let cm = self.copy_mode.as_ref()?;
+        let Some((_, _, sb)) = self.clamp_copy_mode_to_bounds() else {
+            return CursorOverride::UseVtCursor;
+        };
+        let Some(cm) = self.win.copy_mode.as_ref() else {
+            return CursorOverride::UseVtCursor;
+        };
         let vrow = i64::from(cm.cursor.row) - sb.offset as i64;
         if vrow >= 0 && vrow < sb.len as i64 {
-            Some(TerminalCursor {
+            CursorOverride::Replace(VisibleCursor {
                 col: cm.cursor.col,
                 row: vrow as i32,
                 shape: CursorShape::Block,
                 color: accent,
                 text_color: bg,
-                visible: true,
             })
         } else {
-            Some(TerminalCursor {
-                col: 0,
-                row: 0,
-                shape: CursorShape::Block,
-                color: accent,
-                text_color: bg,
-                visible: false,
-            })
+            CursorOverride::Suppress
         }
     }
 
@@ -1870,7 +2206,7 @@ impl OmarexController {
 
             for sess in host.sessions.values() {
                 for (bid, blk) in &sess.blocks {
-                    for p in &blk.listening_ports {
+                    for p in blk.listening_ports() {
                         let proc_lbl = blk
                             .port_process_label(p)
                             .unwrap_or_else(|| "tcp".to_owned());
@@ -1915,12 +2251,12 @@ impl OmarexController {
             .map(|t| {
                 format!(
                     "127.0.0.1:{} -> {}:{}:{} ({})",
-                    t.local_port
+                    t.local_port()
                         .map_or_else(|| "?".to_owned(), |p| p.to_string()),
                     t.source_block.host_id,
                     t.remote_host,
                     t.remote_port,
-                    t.tunnel_block_id.as_deref().unwrap_or("pending")
+                    t.tunnel_block_id().unwrap_or("pending")
                 )
             })
             .collect();
@@ -1973,22 +2309,22 @@ impl OmarexController {
         if rects.is_empty() {
             return;
         }
-        self.copy_shines.push(CopyShineEffect {
+        self.win.copy_shines.push(CopyShineEffect {
             key: None,
             rects,
             clip_rect,
             layer,
             started_at: now,
         });
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     /// Triggers a 220 ms diagonal GPU Copy Shine over the active terminal selection of `key`.
     pub fn trigger_copy_shine_for_block(&mut self, key: &BlockKey, now: Instant) -> bool {
-        let Some(ui_out) = self.last_ui_output.as_ref() else {
+        let Some(ui_out) = self.win.last_ui_output.as_ref() else {
             return false;
         };
-        let Some(metrics) = self.last_cell_metrics else {
+        let Some(metrics) = self.win.last_cell_metrics else {
             return false;
         };
         let terminal_rect = ui_out
@@ -2019,14 +2355,14 @@ impl OmarexController {
         if rects.is_empty() {
             return false;
         }
-        self.copy_shines.push(CopyShineEffect {
+        self.win.copy_shines.push(CopyShineEffect {
             key: Some(key.clone()),
             rects,
             clip_rect,
             layer: layers::KITTY_ABOVE_TEXT + 5,
             started_at: now,
         });
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
         true
     }
 
@@ -2063,16 +2399,16 @@ impl OmarexController {
         if let Some(anim_ms) = self.next_kitty_anim_ms {
             consider(self.started_at + Duration::from_millis(anim_ms));
         }
-        if let Some(media_due) = self.media_backend.next_wakeup_instant() {
+        if let Some(media_due) = self.win.media_backend.next_wakeup_instant() {
             consider(media_due);
         }
-        if self.window_focused && self.has_visible_working_indicator() {
+        if self.win.window_focused && self.has_visible_working_indicator() {
             consider(now + Duration::from_millis(120));
         }
-        for &deadline in self.toast_deadlines.values() {
+        for &deadline in self.win.toast_deadlines.values() {
             consider(deadline);
         }
-        for shine in &self.copy_shines {
+        for shine in &self.win.copy_shines {
             let end = shine.started_at + COPY_SHINE_DURATION;
             if end > now {
                 consider(end.min(now + Duration::from_millis(8)));
@@ -2086,7 +2422,7 @@ impl OmarexController {
 
     /// Returns the appropriate native Wayland cursor icon for the current drag or hovered hit target.
     pub fn cursor_hint(&self) -> CursorHint {
-        if let Some(drag) = &self.active_drag {
+        if let Some(drag) = self.win.gesture.active_drag() {
             return match drag {
                 ActiveDrag::SidebarResize { .. } | ActiveDrag::ViewerDivider { .. } => {
                     CursorHint::ColResize
@@ -2104,20 +2440,20 @@ impl OmarexController {
                 | ActiveDrag::ViewerVideoSeek { .. }
                 | ActiveDrag::ViewerAudioSeek { .. } => CursorHint::Pointer,
                 ActiveDrag::ViewerPan { .. } => CursorHint::Grabbing,
-                ActiveDrag::PaneMove { activated, .. }
-                | ActiveDrag::TabReorder { activated, .. } => {
-                    if *activated {
-                        CursorHint::Grabbing
-                    } else {
-                        CursorHint::Pointer
-                    }
-                }
+                ActiveDrag::PaneMove { phase, .. } => match phase {
+                    PaneMovePhase::Dragging { .. } => CursorHint::Grabbing,
+                    PaneMovePhase::Armed { .. } => CursorHint::Pointer,
+                },
+                ActiveDrag::TabReorder { phase, .. } => match phase {
+                    TabReorderPhase::Dragging => CursorHint::Grabbing,
+                    TabReorderPhase::Armed { .. } => CursorHint::Pointer,
+                },
             };
         }
-        let Some(out) = &self.last_ui_output else {
+        let Some(out) = &self.win.last_ui_output else {
             return CursorHint::Default;
         };
-        let (px, py) = self.pointer_pos;
+        let (px, py) = self.win.pointer_pos;
         match out.draw_list.hit_test(px, py) {
             Some(HitTarget::SidebarResizeHandle | HitTarget::ViewerDivider) => {
                 CursorHint::ColResize
@@ -2132,7 +2468,7 @@ impl OmarexController {
                 }),
             Some(HitTarget::FloatingHandle { zone, .. }) => floating_zone_cursor(*zone, false),
             Some(HitTarget::PaneSurface { .. }) => {
-                if self.hovered_terminal_target.is_some() {
+                if self.win.terminal_hover.is_some() {
                     CursorHint::Pointer
                 } else {
                     CursorHint::Text
@@ -2168,6 +2504,7 @@ impl OmarexController {
             return false;
         }
         if self
+            .win
             .last_ui_output
             .as_ref()
             .is_some_and(|out| out.chrome.sidebar.is_none() && out.chrome.tab_bar.is_none())
@@ -2192,7 +2529,7 @@ impl OmarexController {
 
     /// Returns the last rendered [`UiRenderOutput`], if a frame has been built.
     pub fn last_ui_output(&self) -> Option<&UiRenderOutput> {
-        self.last_ui_output.as_ref()
+        self.win.last_ui_output.as_ref()
     }
 
     /// Returns the currently active `(host_id, session_id)` key, if any.
@@ -2293,8 +2630,8 @@ impl OmarexController {
             .iter()
             .find(|t| t.severity == severity && t.title == title && t.body == body)
         {
-            self.toast_deadlines.insert(existing.id, deadline);
-            self.needs_redraw = true;
+            self.win.toast_deadlines.insert(existing.id, deadline);
+            self.win.needs_redraw = true;
             return;
         }
 
@@ -2306,12 +2643,12 @@ impl OmarexController {
             title,
             body,
         });
-        self.toast_deadlines.insert(id, deadline);
+        self.win.toast_deadlines.insert(id, deadline);
         if self.ui.toasts.len() > 5 {
             let evicted = self.ui.toasts.remove(0);
-            self.toast_deadlines.remove(&evicted.id);
+            self.win.toast_deadlines.remove(&evicted.id);
         }
-        self.needs_redraw = true;
+        self.win.needs_redraw = true;
     }
 
     fn flush_ready_resizes(&mut self, now: Instant) {
@@ -2335,7 +2672,7 @@ impl OmarexController {
                 block_id: key.block_id,
                 args,
             });
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
     }
 
@@ -2349,7 +2686,7 @@ impl OmarexController {
                 .step_background_snapshots(DEFAULT_BACKGROUND_SNAPSHOT_BUDGET, &mut self.workspace)
         {
             if !summary.dirty_panes.is_empty() || summary.panes_finished > 0 {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
             for (key, events) in summary.terminal_events {
                 self.handle_terminal_events(&key, &events, now);
@@ -2359,7 +2696,15 @@ impl OmarexController {
         // 2. Drain coalesced resizes whose READY gate + debounce elapsed
         self.flush_ready_resizes(now);
 
-        // 3. Check active `rex.ui` prompt expiration
+        // 2b. Retry any failed `session.view` fetches whose pending revision still lags
+        for sk in self.workspace.take_all_retry_view_fetches() {
+            self.send_command(HostCommand::FetchView {
+                host_id: sk.host_id,
+                session_id: sk.session_id,
+            });
+        }
+
+        // 3. Check active `rex.ui` prompt expiration AND reconcile stale RexPrompt modal on owning window
         if let Some(active) = self.prompts.active()
             && active.is_expired(now)
         {
@@ -2369,90 +2714,128 @@ impl OmarexController {
                     call_id: call_id.clone(),
                     reason: "timeout".to_owned(),
                 });
-            self.ui.dismiss_rex_prompt_if_matches(&call_id);
-            self.active_prompt_host = None;
-            self.needs_redraw = true;
+            if self.ui.dismiss_rex_prompt_if_matches(&call_id) {
+                if matches!(
+                    &self.win.modal_companion,
+                    ModalCompanion::RexPrompt { call_id: cid, .. } if cid == &call_id
+                ) {
+                    self.win.modal_companion = ModalCompanion::None;
+                }
+                self.win.needs_redraw = true;
+            }
+        }
+        // If another window or `PromptEnded` already expired/ended the prompt this window hosted,
+        // dismiss our stale `RexPrompt` modal cleanly.
+        if let ModalCompanion::RexPrompt { call_id, .. } = &self.win.modal_companion {
+            let still_active = self.prompts.active().is_some_and(|p| p.call_id == *call_id);
+            if !still_active {
+                let cid = call_id.clone();
+                let _ = self.ui.dismiss_rex_prompt_if_matches(&cid);
+                self.win.modal_companion = ModalCompanion::None;
+                self.win.needs_redraw = true;
+            }
         }
 
         // 4. Advance Kitty animations
         let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
         self.next_kitty_anim_ms = self.pane_store.tick_kitty_animations(now_ms);
         if self.next_kitty_anim_ms.is_some() {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
 
         // 5. Poll async MediaViewerBackend events (text loads, decoded images/GIFs, video frames)
         if self.poll_media_events() {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
 
         // 6. Auto-dismiss expired toasts so transient notices never accumulate permanently.
-        if !self.toast_deadlines.is_empty() {
+        if !self.win.toast_deadlines.is_empty() {
             let before = self.ui.toasts.len();
-            self.toast_deadlines.retain(|_, deadline| *deadline > now);
+            self.win
+                .toast_deadlines
+                .retain(|_, deadline| *deadline > now);
             self.ui
                 .toasts
-                .retain(|t| self.toast_deadlines.contains_key(&t.id));
+                .retain(|t| self.win.toast_deadlines.contains_key(&t.id));
             if self.ui.toasts.len() != before {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
         }
 
         // 7. Advance UI chrome spring & slide/fade transitions, gating resize flush until settled.
         let was_layout_animating = self.ui.is_layout_animating();
         if self.ui.tick_animations(now) {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
         if was_layout_animating && !self.ui.is_layout_animating() {
-            self.force_immediate_resize = true;
-            self.needs_redraw = true;
+            self.win.force_immediate_resize = true;
+            self.win.needs_redraw = true;
         }
 
         // 8. Advance smooth-scroll inertia momentum.
         if self.pane_store.has_active_scroll_inertia() {
-            let dt = match self.last_inertia_tick {
+            let dt = match self.win.last_inertia_tick {
                 Some(prev) => now
                     .saturating_duration_since(prev)
                     .as_secs_f32()
                     .clamp(0.0, 0.05),
                 None => 1.0 / 120.0,
             };
-            self.last_inertia_tick = Some(now);
+            self.win.last_inertia_tick = Some(now);
             if self.pane_store.tick_scroll_inertia(dt) {
-                self.needs_redraw = true;
+                self.win.needs_redraw = true;
             }
         } else {
-            self.last_inertia_tick = None;
+            self.win.last_inertia_tick = None;
         }
 
         // 9. Advance & prune 220 ms diagonal GPU Copy Shine effects.
-        if !self.copy_shines.is_empty() {
-            self.copy_shines
+        if !self.win.copy_shines.is_empty() {
+            self.win
+                .copy_shines
                 .retain(|s| now.saturating_duration_since(s.started_at) < COPY_SHINE_DURATION);
             // Redraw while active AND on the frame an effect expires so the shine quad clears.
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         }
 
         self.needs_redraw()
     }
 
     pub(super) fn release_viewer_tab_textures(&mut self, tab_id: u64) {
-        if let Some(keys) = self.viewer_tab_texture_keys.remove(&tab_id) {
-            self.pending_viewer_texture_removals.extend(keys);
+        if let Some(keys) = self.win.viewer_tab_texture_keys.remove(&tab_id) {
+            for key in keys {
+                self.win
+                    .pending_viewer_texture_ops
+                    .push(ViewerTextureOp::Remove(key));
+            }
         }
     }
 
-    fn record_viewer_tab_texture_key(&mut self, tab_id: u64, key: u64) {
-        let keys = self.viewer_tab_texture_keys.entry(tab_id).or_default();
+    pub(super) fn record_viewer_tab_texture_key(&mut self, tab_id: u64, key: u64) {
+        let keys = self.win.viewer_tab_texture_keys.entry(tab_id).or_default();
         if !keys.contains(&key) {
             keys.push(key);
         }
     }
 
+    /// Returns the active `ViewerTab::load_gen` iff the tab still exists AND matches the last
+    /// generation dispatched to `media_backend` for `tab_id` (prevents stale worker events from
+    /// clobbering a newer reload / re-open of the same tab).
+    fn expected_viewer_tab_load_gen(&self, tab_id: u64) -> Option<u64> {
+        let tab_gen = self.ui.viewer.tab_by_id(tab_id)?.load_gen();
+        let dispatched_gen = self
+            .win
+            .viewer_tab_load_gens
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(tab_gen);
+        (tab_gen == dispatched_gen).then_some(tab_gen)
+    }
+
     /// Drains ready [`MediaEvent`]s from [`MediaViewerBackend`], updating `ui.viewer` tab states
     /// and queueing decoded RGBA8 frames for zero-copy GPU upload in [`Self::render_frame`].
     pub fn poll_media_events(&mut self) -> bool {
-        let events = self.media_backend.poll_events();
+        let events = self.win.media_backend.poll_events();
         if events.is_empty() {
             return false;
         }
@@ -2463,6 +2846,9 @@ impl OmarexController {
                     content,
                     is_reload,
                 } => {
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
                     let is_md = matches!(
                         ui_chrome::classify_extension(&content.display_path),
                         TargetKind::Markdown
@@ -2475,8 +2861,8 @@ impl OmarexController {
 
                     self.release_viewer_tab_textures(tab_id);
                     let mut inline_map = HashMap::new();
-                    let inline_gen = self.viewer_upload_gen;
-                    self.viewer_upload_gen = self.viewer_upload_gen.wrapping_add(1).max(1);
+                    let inline_gen = self.win.viewer_upload_gen;
+                    self.win.viewer_upload_gen = self.win.viewer_upload_gen.wrapping_add(1).max(1);
                     for (idx, img) in content.inline_images.into_iter().enumerate() {
                         let texture_key = 0x9000_0000_0000_0000
                             | ((tab_id & 0xFFFF_FFFF) << 16)
@@ -2490,11 +2876,13 @@ impl OmarexController {
                                 height: img.height,
                             },
                         );
-                        self.pending_viewer_uploads.push(PendingViewerUpload {
-                            texture_key,
-                            generation: inline_gen,
-                            frame: img.frame,
-                        });
+                        self.win
+                            .pending_viewer_texture_ops
+                            .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                texture_key,
+                                generation: inline_gen,
+                                frame: img.frame,
+                            }));
                     }
 
                     if is_reload
@@ -2518,21 +2906,24 @@ impl OmarexController {
                     state.file_size_bytes = Some(content.file_size_bytes);
                     state.inline_images = inline_map;
                     state.set_git_diff(content.git_diff);
-                    if let Some((line, col)) = self.pending_tab_jump_lines.remove(&tab_id) {
+                    if let Some((line, col)) = self.win.pending_tab_jump_lines.remove(&tab_id) {
                         let viewport_h = self
+                            .win
                             .last_ui_output
                             .as_ref()
                             .and_then(|o| o.viewer_split)
                             .map(|vs| (vs.viewer_rect.h - 60.0).max(200.0))
                             .or_else(|| {
-                                (self.viewport_h > 120.0)
-                                    .then(|| (self.viewport_h - 100.0).max(200.0))
+                                (self.win.viewport_h > 120.0)
+                                    .then(|| (self.win.viewport_h - 100.0).max(200.0))
                             });
                         state.jump_to_line(line as usize, col.map(|c| c as usize), viewport_h);
                     }
-                    self.ui
-                        .viewer
-                        .set_tab_content(tab_id, ViewerContent::Text(state));
+                    self.ui.viewer.set_tab_content_for_gen(
+                        tab_id,
+                        load_gen,
+                        ViewerContent::Text(state),
+                    );
                     if self.ui.viewer.active_tab().map(|t| t.id) == Some(tab_id)
                         && self.ui.viewer.search.open
                     {
@@ -2547,7 +2938,10 @@ impl OmarexController {
                     frame,
                     ..
                 } => {
-                    self.pending_tab_jump_lines.remove(&tab_id);
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
+                    self.win.pending_tab_jump_lines.remove(&tab_id);
                     self.record_viewer_tab_texture_key(tab_id, texture_key);
                     let has_alpha = matches!(
                         metadata.format_label.as_str(),
@@ -2561,26 +2955,39 @@ impl OmarexController {
                         Some(metadata.file_size_bytes),
                         has_alpha,
                     );
-                    self.ui
-                        .viewer
-                        .set_tab_content(tab_id, ViewerContent::Image(state));
-                    self.pending_viewer_uploads.push(PendingViewerUpload {
-                        texture_key,
-                        generation,
-                        frame,
-                    });
+                    self.ui.viewer.set_tab_content_for_gen(
+                        tab_id,
+                        load_gen,
+                        ViewerContent::Image(state),
+                    );
+                    self.win
+                        .pending_viewer_texture_ops
+                        .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                            texture_key,
+                            generation,
+                            frame,
+                        }));
                 }
                 MediaEvent::AnimationFrame {
                     texture_key,
                     generation,
                     frame,
-                    ..
                 } => {
-                    self.pending_viewer_uploads.push(PendingViewerUpload {
-                        texture_key,
-                        generation,
-                        frame,
-                    });
+                    let tab_alive = self
+                        .win
+                        .viewer_tab_texture_keys
+                        .values()
+                        .any(|keys| keys.contains(&texture_key));
+                    if !tab_alive {
+                        continue;
+                    }
+                    self.win
+                        .pending_viewer_texture_ops
+                        .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                            texture_key,
+                            generation,
+                            frame,
+                        }));
                 }
                 MediaEvent::VideoLoaded {
                     tab_id,
@@ -2591,7 +2998,10 @@ impl OmarexController {
                     state: pb_state,
                     ..
                 } => {
-                    self.pending_tab_jump_lines.remove(&tab_id);
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
+                    self.win.pending_tab_jump_lines.remove(&tab_id);
                     self.record_viewer_tab_texture_key(tab_id, texture_key);
                     let fps = (metadata.fps.is_finite() && metadata.fps > 0.0)
                         .then_some(metadata.fps as f32);
@@ -2609,15 +3019,19 @@ impl OmarexController {
                     vstate.position_secs = pb_state.position_secs;
                     vstate.muted = pb_state.muted;
                     vstate.looping = pb_state.looping;
-                    self.ui
-                        .viewer
-                        .set_tab_content(tab_id, ViewerContent::Video(vstate));
+                    self.ui.viewer.set_tab_content_for_gen(
+                        tab_id,
+                        load_gen,
+                        ViewerContent::Video(vstate),
+                    );
                     if let Some(frame) = poster_frame {
-                        self.pending_viewer_uploads.push(PendingViewerUpload {
-                            texture_key,
-                            generation,
-                            frame,
-                        });
+                        self.win
+                            .pending_viewer_texture_ops
+                            .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                texture_key,
+                                generation,
+                                frame,
+                            }));
                     }
                 }
                 MediaEvent::VideoFrame {
@@ -2629,6 +3043,9 @@ impl OmarexController {
                     state: pb_state,
                     ..
                 } => {
+                    if self.expected_viewer_tab_load_gen(tab_id).is_none() {
+                        continue;
+                    }
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Video(vid) = &mut tab.content
                     {
@@ -2637,13 +3054,18 @@ impl OmarexController {
                         vid.muted = pb_state.muted;
                         vid.looping = pb_state.looping;
                     }
-                    self.pending_viewer_uploads.push(PendingViewerUpload {
-                        texture_key,
-                        generation,
-                        frame,
-                    });
+                    self.win
+                        .pending_viewer_texture_ops
+                        .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                            texture_key,
+                            generation,
+                            frame,
+                        }));
                 }
                 MediaEvent::VideoStateChanged { tab_id, state } => {
+                    if self.expected_viewer_tab_load_gen(tab_id).is_none() {
+                        continue;
+                    }
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Video(vid) = &mut tab.content
                     {
@@ -2658,7 +3080,10 @@ impl OmarexController {
                     metadata,
                     state: pb_state,
                 } => {
-                    self.pending_tab_jump_lines.remove(&tab_id);
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
+                    self.win.pending_tab_jump_lines.remove(&tab_id);
                     let mut astate = AudioViewerState::new(
                         metadata.duration_secs,
                         metadata.waveform_peaks,
@@ -2673,11 +3098,16 @@ impl OmarexController {
                     astate.position_secs = pb_state.position_secs;
                     astate.muted = pb_state.muted;
                     astate.looping = pb_state.looping;
-                    self.ui
-                        .viewer
-                        .set_tab_content(tab_id, ViewerContent::Audio(astate));
+                    self.ui.viewer.set_tab_content_for_gen(
+                        tab_id,
+                        load_gen,
+                        ViewerContent::Audio(astate),
+                    );
                 }
                 MediaEvent::AudioStateChanged { tab_id, state } => {
+                    if self.expected_viewer_tab_load_gen(tab_id).is_none() {
+                        continue;
+                    }
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Audio(audio) = &mut tab.content
                     {
@@ -2694,7 +3124,10 @@ impl OmarexController {
                     metadata,
                     page_frame,
                 } => {
-                    let pending_jump = self.pending_tab_jump_lines.remove(&tab_id);
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
+                    let pending_jump = self.win.pending_tab_jump_lines.remove(&tab_id);
                     self.record_viewer_tab_texture_key(tab_id, texture_key);
                     let mut pstate = PdfViewerState::new(
                         texture_key,
@@ -2711,20 +3144,24 @@ impl OmarexController {
                     {
                         let clamped = (target_page as usize).clamp(1, metadata.page_count.max(1));
                         if clamped != metadata.current_page
-                            && self.media_backend.pdf_goto_page(tab_id, clamped)
+                            && self.win.media_backend.pdf_goto_page(tab_id, clamped)
                         {
                             pstate.loading_page = true;
                         }
                     }
-                    self.ui
-                        .viewer
-                        .set_tab_content(tab_id, ViewerContent::Pdf(pstate));
+                    self.ui.viewer.set_tab_content_for_gen(
+                        tab_id,
+                        load_gen,
+                        ViewerContent::Pdf(pstate),
+                    );
                     if let Some(frame) = page_frame {
-                        self.pending_viewer_uploads.push(PendingViewerUpload {
-                            texture_key,
-                            generation,
-                            frame,
-                        });
+                        self.win
+                            .pending_viewer_texture_ops
+                            .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                texture_key,
+                                generation,
+                                frame,
+                            }));
                     }
                 }
                 MediaEvent::PdfPageLoaded {
@@ -2734,6 +3171,9 @@ impl OmarexController {
                     metadata,
                     page_frame,
                 } => {
+                    if self.expected_viewer_tab_load_gen(tab_id).is_none() {
+                        continue;
+                    }
                     self.record_viewer_tab_texture_key(tab_id, texture_key);
                     if let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Pdf(pdf) = &mut tab.content
@@ -2748,11 +3188,13 @@ impl OmarexController {
                         pdf.viewport.pan_offset = (0.0, 0.0);
                     }
                     if let Some(frame) = page_frame {
-                        self.pending_viewer_uploads.push(PendingViewerUpload {
-                            texture_key,
-                            generation,
-                            frame,
-                        });
+                        self.win
+                            .pending_viewer_texture_ops
+                            .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                texture_key,
+                                generation,
+                                frame,
+                            }));
                     }
                 }
                 MediaEvent::LoadError {
@@ -2760,7 +3202,10 @@ impl OmarexController {
                     error,
                     is_reload,
                 } => {
-                    self.pending_tab_jump_lines.remove(&tab_id);
+                    let Some(load_gen) = self.expected_viewer_tab_load_gen(tab_id) else {
+                        continue;
+                    };
+                    self.win.pending_tab_jump_lines.remove(&tab_id);
                     let existing_label = self
                         .ui
                         .viewer
@@ -2780,7 +3225,9 @@ impl OmarexController {
                             Instant::now(),
                         );
                     } else {
-                        self.ui.viewer.set_tab_error(tab_id, error);
+                        self.ui
+                            .viewer
+                            .set_tab_error_for_gen(tab_id, load_gen, error);
                     }
                 }
             }
@@ -2802,22 +3249,21 @@ impl OmarexController {
     /// Shared-GPU multi-window entrypoint for building a composite [`SceneFrame`] from [`GpuShared`].
     ///
     /// Preserves strict `atlas -> images` mutex lock ordering and drops all GPU locks before
-    /// returning so `SurfaceRenderer::render_to_surface` can acquire them cleanly.
+    /// returning so `SurfaceRenderer::present_frame` can acquire them cleanly.
     pub fn render_frame_shared(&mut self, shared: &GpuShared, now: Instant) -> Result<SceneFrame> {
         let _ = self.tick(now);
 
         // Ensure font family in atlas matches settings and measure cell metrics.
         let font_px = self.font_size_px();
-        let metrics = {
-            let mut atlas = shared.atlas();
+        let metrics = shared.with_atlas(|atlas| {
             if !self.settings.font_family.is_empty()
                 && atlas.mono_family_name() != self.settings.font_family
             {
                 atlas.set_mono_family(self.settings.font_family.clone());
             }
-            atlas.measure_monospace_cell(font_px, self.scale_factor)
-        };
-        self.last_cell_metrics = Some(metrics);
+            atlas.measure_monospace_cell(font_px, self.win.scale_factor)
+        });
+        self.win.last_cell_metrics = Some(metrics);
 
         // Refresh sampled `program_bg` for visible panes prior to `build_ui_frame_input` so
         // frame 1 (including single-pass `--headless-render`) captures fullscreen TUI colors.
@@ -2846,8 +3292,7 @@ impl OmarexController {
 
         let anim_phase = now.saturating_duration_since(self.started_at).as_secs_f32();
         let viewer_lh = (12.5_f32 * 1.25).ceil();
-        let ui_output = {
-            let mut atlas = shared.atlas();
+        let ui_output = shared.with_atlas(|atlas| {
             let exact_mono_w = atlas.measure_text_advance(
                 "MMMMMMMMMM",
                 12.5,
@@ -2857,7 +3302,7 @@ impl OmarexController {
                 gpu_renderer::FontStyle::Normal,
             ) / 10.0;
             self.ui.viewer.mono_cell_w = exact_mono_w.max(1.0);
-            let mut text_measurer = AtlasTextMeasurer(&mut atlas);
+            let mut text_measurer = AtlasTextMeasurer(atlas);
             self.ui.render_with_measurer(
                 &frame_input,
                 &self.theme,
@@ -2865,81 +3310,85 @@ impl OmarexController {
                 anim_phase,
                 Some(&mut text_measurer),
             )
-        };
+        });
         self.ui.sync_viewer_metrics(&ui_output.viewer_metrics);
 
-        // Release GPU textures for any closed or reloaded viewer tabs and flush newly decoded frames.
-        if !self.pending_viewer_texture_removals.is_empty()
-            || !self.pending_viewer_uploads.is_empty()
+        // Release orphaned GPU textures from closed secondary windows and apply this window's
+        // ordered viewer texture operations (`Upload` / `Remove`) strictly in FIFO order.
+        if !self.orphaned_viewer_texture_removals.is_empty()
+            || !self.win.pending_viewer_texture_ops.is_empty()
         {
-            let mut images = shared.images();
-            if !self.pending_viewer_texture_removals.is_empty() {
-                let removals = std::mem::take(&mut self.pending_viewer_texture_removals);
-                for key in removals {
+            let orphaned = std::mem::take(&mut self.orphaned_viewer_texture_removals);
+            let ops = std::mem::take(&mut self.win.pending_viewer_texture_ops);
+            let device = shared.device();
+            let queue = shared.queue();
+            shared.with_images(|images| {
+                for key in orphaned {
                     images.remove(key);
                 }
-            }
-            if !self.pending_viewer_uploads.is_empty() {
-                let uploads = std::mem::take(&mut self.pending_viewer_uploads);
-                let device = shared.device();
-                let queue = shared.queue();
-                for up in uploads {
-                    if let Err(err) = images.upload_rgba8_frame(
-                        device,
-                        queue,
-                        up.texture_key,
-                        up.generation,
-                        up.frame.width,
-                        up.frame.height,
-                        &up.frame.rgba,
-                    ) {
-                        tracing::warn!(
-                            ?err,
-                            texture_key = up.texture_key,
-                            "failed to upload viewer RGBA8 frame"
-                        );
+                for op in ops {
+                    match op {
+                        ViewerTextureOp::Remove(key) => {
+                            images.remove(key);
+                        }
+                        ViewerTextureOp::Upload(up) => {
+                            if let Err(err) = images.upload_rgba8_frame(
+                                device,
+                                queue,
+                                up.texture_key,
+                                up.generation,
+                                up.frame.width,
+                                up.frame.height,
+                                &up.frame.rgba,
+                            ) {
+                                tracing::warn!(
+                                    ?err,
+                                    texture_key = up.texture_key,
+                                    "failed to upload viewer RGBA8 frame"
+                                );
+                            }
+                        }
                     }
                 }
-            }
+            });
         }
 
         // Upload any pending local image hover thumbnail before locking `atlas` + `images` together.
-        if let Some((img_path, generation)) = self.pending_hover_image.take() {
-            let already_loaded = self
-                .loaded_hover_image
-                .as_ref()
-                .is_some_and(|(p, _)| p == &img_path);
-            if already_loaded {
-                self.hover_image_id = Some(HOVER_PREVIEW_IMAGE_GPU_ID);
-            } else if let Ok(meta) = std::fs::metadata(&img_path)
-                && meta.is_file()
-                && meta.len() <= MAX_HOVER_IMAGE_BYTES
-                && let Ok(bytes) = std::fs::read(&img_path)
-                && self
-                    .set_hover_preview_image_shared(
-                        shared,
-                        HOVER_PREVIEW_IMAGE_GPU_ID,
-                        generation,
-                        &bytes,
-                    )
-                    .is_ok()
-            {
-                self.loaded_hover_image = Some((img_path, generation));
-            }
+        if let HoverImageState::Pending {
+            path: img_path,
+            generation,
+        } = std::mem::replace(&mut self.win.hover_image, HoverImageState::None)
+            && let Ok(meta) = std::fs::metadata(&img_path)
+            && meta.is_file()
+            && meta.len() <= MAX_HOVER_IMAGE_BYTES
+            && let Ok(bytes) = std::fs::read(&img_path)
+            && self
+                .set_hover_preview_image_shared(
+                    shared,
+                    HOVER_PREVIEW_IMAGE_GPU_ID,
+                    generation,
+                    &bytes,
+                )
+                .is_ok()
+        {
+            self.win.hover_image = HoverImageState::Loaded {
+                path: img_path,
+                gpu_id: HOVER_PREVIEW_IMAGE_GPU_ID,
+            };
         }
 
         // Track currently visible pane keys so `needs_redraw()` ignores background tabs (0% idle CPU).
-        self.visible_pane_keys.clear();
+        self.win.visible_pane_keys.clear();
         if let Some(sk) = &self.workspace.active_session {
             for geo in &ui_output.tiled_panes {
-                self.visible_pane_keys.push(BlockKey::new(
+                self.win.visible_pane_keys.push(BlockKey::new(
                     sk.host_id.clone(),
                     sk.session_id.clone(),
                     geo.id.clone(),
                 ));
             }
             for fgeo in &ui_output.floating_panes {
-                self.visible_pane_keys.push(BlockKey::new(
+                self.win.visible_pane_keys.push(BlockKey::new(
                     sk.host_id.clone(),
                     sk.session_id.clone(),
                     fgeo.id.clone(),
@@ -2950,13 +3399,17 @@ impl OmarexController {
         // Ensure `/api/data` streams are open for all visible panes in the active window.
         self.ensure_visible_pane_streams(&ui_output);
 
-        let phys_w = (self.viewport_w * self.scale_factor).round().max(1.0) as u32;
-        let phys_h = (self.viewport_h * self.scale_factor).round().max(1.0) as u32;
+        let phys_w = (self.win.viewport_w * self.win.scale_factor)
+            .round()
+            .max(1.0) as u32;
+        let phys_h = (self.win.viewport_h * self.win.scale_factor)
+            .round()
+            .max(1.0) as u32;
 
-        let mut draw_list = DrawList::new(phys_w, phys_h, self.scale_factor);
+        let mut draw_list = DrawList::new(phys_w, phys_h, self.win.scale_factor);
         let tokens = self.theme.effective_ui();
         draw_list.set_clear_color(Color::from(tokens.surface_frame));
-        draw_list.set_light_mode(!self.theme.is_dark);
+        draw_list.set_light_mode(!self.theme.is_dark());
 
         let active_sk = self.workspace.active_session.clone();
         let (pad_x, pad_y) = self.pane_content_padding();
@@ -2974,7 +3427,7 @@ impl OmarexController {
                         BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), geo.id.clone());
                     let content_rect = geo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
                     let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
-                    self.last_pane_grids.insert(key.clone(), (cols, rows));
+                    self.win.last_pane_grids.insert(key.clone(), (cols, rows));
                     self.maybe_queue_pane_resize(&key, cols, rows, metrics, now);
                 }
                 for fgeo in &ui_output.floating_panes {
@@ -2982,11 +3435,11 @@ impl OmarexController {
                         BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), fgeo.id.clone());
                     let content_rect = fgeo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
                     let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
-                    self.last_pane_grids.insert(key.clone(), (cols, rows));
+                    self.win.last_pane_grids.insert(key.clone(), (cols, rows));
                     self.maybe_queue_pane_resize(&key, cols, rows, metrics, now);
                 }
             }
-            self.force_immediate_resize = false;
+            self.win.force_immediate_resize = false;
             self.flush_ready_resizes(now);
         }
 
@@ -3000,195 +3453,187 @@ impl OmarexController {
         );
 
         let mut floating_frames: HashMap<String, SceneFrame> = HashMap::new();
-        {
-            // Strict lock order: `atlas` first, then `images`.
-            let mut atlas = shared.atlas();
-            {
-                let mut images = shared.images();
+        // Strict lock order structurally enforced by `GpuShared::with_atlas_and_images`.
+        shared.with_atlas_and_images(|atlas, images| {
+            // Render tiled panes into layers 10..50 (above CANVAS=0 pane card fill, below CHROME=60).
+            if let Some(sk) = &active_sk {
+                for geo in &ui_output.tiled_panes {
+                    let key =
+                        BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), geo.id.clone());
+                    let content_rect = geo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
+                    let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
 
-                // Render tiled panes into layers 10..50 (above CANVAS=0 pane card fill, below CHROME=60).
-                if let Some(sk) = &active_sk {
-                    for geo in &ui_output.tiled_panes {
-                        let key = BlockKey::new(
-                            sk.host_id.clone(),
-                            sk.session_id.clone(),
-                            geo.id.clone(),
-                        );
-                        let content_rect = geo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
-                        let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
+                    let focused = self.ui.focus.last_terminal_block() == Some(geo.id.as_str())
+                        || ui_output.tiled_panes.len() == 1;
+                    let scroll_y = self.pane_store.scroll_offset_y(&key);
+                    let overscan = if scroll_y.abs() > 0.01 {
+                        Overscan { above: 1, below: 1 }
+                    } else {
+                        Overscan { above: 0, below: 0 }
+                    };
+                    let clip_rect = if scroll_y.abs() > 0.01 {
+                        rectf_to_gpu(geo.terminal_rect).to_clip_rect()
+                    } else {
+                        rectf_to_gpu(content_rect).to_clip_rect()
+                    };
+                    let viewport = build_terminal_viewport(
+                        rectf_to_gpu(content_rect),
+                        clip_rect,
+                        cols,
+                        rows,
+                        metrics,
+                        scroll_y,
+                        &self.theme.palette,
+                        focused,
+                        dim_unfocused,
+                    );
 
-                        let focused = self.ui.focus.last_terminal_block() == Some(geo.id.as_str())
-                            || ui_output.tiled_panes.len() == 1;
-                        let scroll_y = self.pane_store.scroll_offset_y(&key);
-                        let overscan = if scroll_y.abs() > 0.01 {
-                            Overscan { above: 1, below: 1 }
-                        } else {
-                            Overscan { above: 0, below: 0 }
-                        };
-                        let clip_rect = if scroll_y.abs() > 0.01 {
-                            rectf_to_gpu(geo.terminal_rect).to_clip_rect()
-                        } else {
-                            rectf_to_gpu(content_rect).to_clip_rect()
-                        };
-                        let viewport = build_terminal_viewport(
-                            rectf_to_gpu(content_rect),
-                            clip_rect,
-                            cols,
-                            rows,
-                            metrics,
-                            scroll_y,
-                            &self.theme.palette,
-                            focused,
-                            dim_unfocused,
-                        );
-
-                        let cursor_override = self.copy_mode_cursor_override(
-                            &key,
-                            accent,
-                            Color::from(self.theme.palette.terminal.background),
-                        );
-                        match self.pane_store.render_pane_parts_with_cursor_override(
-                            &key,
-                            &viewport,
-                            overscan,
-                            shared.device(),
-                            shared.queue(),
-                            &mut atlas,
-                            &mut images,
-                            &mut draw_list,
-                            cursor_override,
-                        ) {
-                            Ok(Some(res)) => {
-                                if res.program_bg_changed {
-                                    program_bg_changed_any = true;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                tracing::warn!(?err, block = %geo.id, "failed to render tiled pane");
-                            }
-                        }
-
-                        // Draw crisp accent underline spans across all wrapped rows of a hovered link/path.
-                        if let Some((hover_key, spans)) = &self.hovered_link_spans
-                            && hover_key == &key
-                        {
-                            let underline_clip = rectf_to_gpu(if scroll_y.abs() > 0.01 {
-                                geo.terminal_rect
-                            } else {
-                                content_rect
-                            });
-                            render::emit_hovered_link_underlines(
-                                spans,
-                                content_rect,
-                                underline_clip,
-                                metrics,
-                                scroll_y,
-                                Color::from(tokens.accent_primary),
-                                &mut draw_list,
-                            );
-                        }
-                    }
-                }
-
-                // Emit tiled Copy Shine quads on `layers::KITTY_ABOVE_TEXT + 5` (above terminal text, below CHROME).
-                let floating_ids: HashSet<&str> = ui_output
-                    .floating_panes
-                    .iter()
-                    .map(|p| p.id.as_str())
-                    .collect();
-                for shine in &self.copy_shines {
-                    let is_floating = shine
-                        .key
-                        .as_ref()
-                        .is_some_and(|k| floating_ids.contains(k.block_id.as_str()));
-                    if !is_floating {
-                        emit_copy_shine_effect(shine, shine_color, now, &mut draw_list);
-                    }
-                }
-
-                // Pre-render floating pane terminals into scratch DrawLists so we can splice them at the
-                // exact Z-layer above their floating card backgrounds and below floating headers & modals!
-                if let Some(sk) = &active_sk {
-                    for fgeo in &ui_output.floating_panes {
-                        let key = BlockKey::new(
-                            sk.host_id.clone(),
-                            sk.session_id.clone(),
-                            fgeo.id.clone(),
-                        );
-                        let content_rect = fgeo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
-                        let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
-
-                        let scroll_y = self.pane_store.scroll_offset_y(&key);
-                        let overscan = if scroll_y.abs() > 0.01 {
-                            Overscan { above: 1, below: 1 }
-                        } else {
-                            Overscan { above: 0, below: 0 }
-                        };
-                        let clip_rect = if scroll_y.abs() > 0.01 {
-                            rectf_to_gpu(fgeo.terminal_rect).to_clip_rect()
-                        } else {
-                            rectf_to_gpu(content_rect).to_clip_rect()
-                        };
-                        let viewport = build_terminal_viewport(
-                            rectf_to_gpu(content_rect),
-                            clip_rect,
-                            cols,
-                            rows,
-                            metrics,
-                            scroll_y,
-                            &self.theme.palette,
-                            true,
-                            false,
-                        );
-                        let mut scratch = DrawList::new(phys_w, phys_h, self.scale_factor);
-                        let cursor_override = self.copy_mode_cursor_override(
-                            &key,
-                            accent,
-                            Color::from(self.theme.palette.terminal.background),
-                        );
-                        if let Ok(Some(res)) =
-                            self.pane_store.render_pane_parts_with_cursor_override(
-                                &key,
-                                &viewport,
-                                overscan,
-                                shared.device(),
-                                shared.queue(),
-                                &mut atlas,
-                                &mut images,
-                                &mut scratch,
-                                cursor_override,
-                            )
-                        {
+                    let cursor_override = self.copy_mode_cursor_override(
+                        &key,
+                        accent,
+                        Color::from(self.theme.palette.terminal.background),
+                    );
+                    match self.pane_store.render_pane_parts_with_cursor_override(
+                        &key,
+                        &viewport,
+                        overscan,
+                        shared.device(),
+                        shared.queue(),
+                        atlas,
+                        images,
+                        &mut draw_list,
+                        cursor_override,
+                    ) {
+                        Ok(Some(res)) => {
                             if res.program_bg_changed {
                                 program_bg_changed_any = true;
                             }
-                            for shine in &self.copy_shines {
-                                if shine.key.as_ref() == Some(&key) {
-                                    emit_copy_shine_effect(shine, shine_color, now, &mut scratch);
-                                }
-                            }
-                            floating_frames.insert(fgeo.id.clone(), scratch.finish());
                         }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(?err, block = %geo.id, "failed to render tiled pane");
+                        }
+                    }
+
+                    // Draw crisp accent underline spans across all wrapped rows of a hovered link/path.
+                    if let Some(hover) = &self.win.terminal_hover
+                        && hover.cell.0 == key
+                        && !hover.link_spans.is_empty()
+                    {
+                        let underline_clip = rectf_to_gpu(if scroll_y.abs() > 0.01 {
+                            geo.terminal_rect
+                        } else {
+                            content_rect
+                        });
+                        render::emit_hovered_link_underlines(
+                            &hover.link_spans,
+                            content_rect,
+                            underline_clip,
+                            metrics,
+                            scroll_y,
+                            Color::from(tokens.accent_primary),
+                            &mut draw_list,
+                        );
                     }
                 }
             }
 
-            // Translate `UiDrawList` into exact Z-ordered `gpu_renderer::DrawList` layers while
-            // holding only `atlas` (releasing `images` first).
-            let hover_img = ui_output.hover_image_slot.zip(self.hover_image_id);
+            // Emit tiled Copy Shine quads on `layers::KITTY_ABOVE_TEXT + 5` (above terminal text, below CHROME).
+            let floating_ids: HashSet<&str> = ui_output
+                .floating_panes
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+            for shine in &self.win.copy_shines {
+                let is_floating = shine
+                    .key
+                    .as_ref()
+                    .is_some_and(|k| floating_ids.contains(k.block_id.as_str()));
+                if !is_floating {
+                    emit_copy_shine_effect(shine, shine_color, now, &mut draw_list);
+                }
+            }
+
+            // Pre-render floating pane terminals into scratch DrawLists so we can splice them at the
+            // exact Z-layer above their floating card backgrounds and below floating headers & modals!
+            if let Some(sk) = &active_sk {
+                for fgeo in &ui_output.floating_panes {
+                    let key =
+                        BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), fgeo.id.clone());
+                    let content_rect = fgeo.terminal_rect.inset(pad_x, pad_y, pad_x, pad_y);
+                    let (cols, rows) = compute_grid_cols_rows(content_rect, metrics);
+
+                    let scroll_y = self.pane_store.scroll_offset_y(&key);
+                    let overscan = if scroll_y.abs() > 0.01 {
+                        Overscan { above: 1, below: 1 }
+                    } else {
+                        Overscan { above: 0, below: 0 }
+                    };
+                    let clip_rect = if scroll_y.abs() > 0.01 {
+                        rectf_to_gpu(fgeo.terminal_rect).to_clip_rect()
+                    } else {
+                        rectf_to_gpu(content_rect).to_clip_rect()
+                    };
+                    let viewport = build_terminal_viewport(
+                        rectf_to_gpu(content_rect),
+                        clip_rect,
+                        cols,
+                        rows,
+                        metrics,
+                        scroll_y,
+                        &self.theme.palette,
+                        true,
+                        false,
+                    );
+                    let mut scratch = DrawList::new(phys_w, phys_h, self.win.scale_factor);
+                    let cursor_override = self.copy_mode_cursor_override(
+                        &key,
+                        accent,
+                        Color::from(self.theme.palette.terminal.background),
+                    );
+                    if let Ok(Some(res)) = self.pane_store.render_pane_parts_with_cursor_override(
+                        &key,
+                        &viewport,
+                        overscan,
+                        shared.device(),
+                        shared.queue(),
+                        atlas,
+                        images,
+                        &mut scratch,
+                        cursor_override,
+                    ) {
+                        if res.program_bg_changed {
+                            program_bg_changed_any = true;
+                        }
+                        for shine in &self.win.copy_shines {
+                            if shine.key.as_ref() == Some(&key) {
+                                emit_copy_shine_effect(shine, shine_color, now, &mut scratch);
+                            }
+                        }
+                        floating_frames.insert(fgeo.id.clone(), scratch.finish());
+                    }
+                }
+            }
+        });
+
+        // Translate `UiDrawList` into exact Z-ordered `gpu_renderer::DrawList` layers while
+        // holding only `atlas` (releasing `images` first).
+        let hover_img = ui_output
+            .hover_image_slot
+            .zip(self.win.hover_image.gpu_id());
+        shared.with_atlas(|atlas| {
             translate_ui_to_gpu_with_scale(
                 &ui_output,
                 &floating_frames,
                 hover_img,
-                self.scale_factor,
-                &mut atlas,
+                self.win.scale_factor,
+                atlas,
                 &mut draw_list,
             );
-        }
+        });
 
-        self.last_ui_output = Some(ui_output);
-        self.needs_redraw = program_bg_changed_any;
+        self.win.last_ui_output = Some(ui_output);
+        self.win.needs_redraw = program_bg_changed_any;
 
         Ok(draw_list.finish())
     }
@@ -3203,8 +3648,12 @@ impl OmarexController {
 
         for block_id in visible_ids {
             let key = BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), block_id.clone());
-            if !self.opened_streams.contains(&key) && !self.pane_store.contains(&key) {
-                self.opened_streams.insert(key.clone());
+            let should_open = match self.block_stream_state(&key) {
+                BlockStreamState::Open => false,
+                BlockStreamState::ClosedAfterOpen => true,
+                BlockStreamState::NeverOpened => !self.pane_store.contains(&key),
+            };
+            if should_open && self.mark_stream_open(&key) {
                 self.send_command(HostCommand::OpenBlockStream {
                     host_id: key.host_id.clone(),
                     session_id: key.session_id.clone(),
@@ -3212,7 +3661,9 @@ impl OmarexController {
                     ticket: None,
                 });
             }
-            if self.ports_queried_blocks.insert(key.clone()) {
+            let st = self.block_states.entry(key.clone()).or_default();
+            if !st.ports_queried {
+                st.ports_queried = true;
                 self.send_command(HostCommand::ListPorts { key });
             }
         }
@@ -3241,7 +3692,9 @@ impl OmarexController {
         let mut keys = Vec::with_capacity(block_ids.len());
         for block_id in block_ids {
             let key = BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), block_id);
-            if self.ports_queried_blocks.insert(key.clone()) {
+            let st = self.block_states.entry(key.clone()).or_default();
+            if !st.ports_queried {
+                st.ports_queried = true;
                 self.send_command(HostCommand::ListPorts { key: key.clone() });
             }
             keys.push(key);
@@ -3260,16 +3713,38 @@ impl OmarexController {
         if self.read_only || cols < 2 || rows < 1 {
             return;
         }
+        // Only the focused local OS window queues passive resizes (`MultiClientResizeOwnership.tla`
+        // `NeverFightUnfocusedLocalWindow`), preventing two local windows sharing `client_id` from
+        // ping-ponging PTY dimensions.
+        if !self.win.window_focused && !self.win.force_immediate_resize {
+            return;
+        }
+        // Never fight a remote device currently owning this block on passive frames
+        // (`MultiClientResizeOwnership.tla` `NeverResizeRemoteOwnedBlock`). Explicit interactions
+        // (`on_viewport_resized`, `handle_window_focus(true)`) set `force_immediate_resize` alongside
+        // `OwnMode::Take`.
+        let my_client_id = self
+            .workspace
+            .host(&key.host_id)
+            .and_then(HostEntry::client_id);
+        let owned_by_other = self
+            .workspace
+            .block(key)
+            .and_then(|b| b.owner.as_deref())
+            .is_some_and(|owner| Some(owner) != my_client_id);
+        if owned_by_other && !self.win.force_immediate_resize {
+            return;
+        }
         let local_matches = self
             .pane_store
             .size(key)
             .is_some_and(|(cur_cols, cur_rows)| cur_cols == cols && cur_rows == rows);
-        let server_size = self.workspace.block(key).and_then(|b| b.last_server_size);
+        let server_size = self.workspace.block(key).and_then(|b| b.last_server_size());
         let server_diverges = server_size.is_some_and(|(sc, sr)| sc != cols || sr != rows);
         let server_confirmed_matches = server_size.is_some_and(|(sc, sr)| sc == cols && sr == rows);
         if local_matches
             && !server_diverges
-            && (!self.force_immediate_resize || server_confirmed_matches)
+            && (!self.win.force_immediate_resize || server_confirmed_matches)
         {
             return;
         }
@@ -3283,7 +3758,7 @@ impl OmarexController {
             cell_width_px: Some(cell_w_px),
             cell_height_px: Some(cell_h_px),
         };
-        if self.force_immediate_resize {
+        if self.win.force_immediate_resize {
             self.workspace.queue_resize_immediate(key, args, now);
         } else {
             self.workspace.queue_resize(key, args, now);
@@ -3520,7 +3995,7 @@ impl OmarexController {
                     let copy_mode_badge = self.copy_mode_badge_for(&key);
                     let listening_ports: Vec<PortBadge> = rt
                         .map(|r| {
-                            r.listening_ports
+                            r.listening_ports()
                                 .iter()
                                 .map(|p| PortBadge {
                                     port: p.port,
@@ -3555,7 +4030,7 @@ impl OmarexController {
                         bell_unread: rt.is_some_and(|r| r.has_bell) && !focused,
                         program_status: rolled,
                         resume_badge,
-                        osc94_progress: self.block_osc94.get(&key).copied(),
+                        osc94_progress: self.block_states.get(&key).and_then(|s| s.osc94),
                         scrollbar,
                         program_bg: self
                             .pane_store
@@ -3572,24 +4047,30 @@ impl OmarexController {
         }
 
         let hovered_header_pane = self.hovered_pane_header_block();
-        let dnd_overlay = match &self.active_drag {
-            Some(ActiveDrag::PaneMove {
-                activated: true,
-                hover_target: Some((_, hit)),
+        let dnd_overlay = match &self.win.gesture {
+            PointerGesture::Dragging {
+                drag:
+                    ActiveDrag::PaneMove {
+                        phase:
+                            PaneMovePhase::Dragging {
+                                hover_target: Some((_, hit)),
+                            },
+                        ..
+                    },
                 ..
-            }) => Some(*hit),
-            _ => self.active_dnd_hover.and_then(|(px, py)| {
-                self.pane_card_rect_at_pointer(px, py)
-                    .map(|preview_rect| DropZoneHit {
-                        zone: DropZone::CenterSwap,
-                        preview_rect,
-                    })
-            }),
+            } => Some(*hit),
+            PointerGesture::ExternalDndHover { pos: (px, py) } => self
+                .pane_card_rect_at_pointer(*px, *py)
+                .map(|preview_rect| DropZoneHit {
+                    zone: DropZone::CenterSwap,
+                    preview_rect,
+                }),
+            _ => None,
         };
 
         UiFrameInput {
-            viewport_w: self.viewport_w,
-            viewport_h: self.viewport_h,
+            viewport_w: self.win.viewport_w,
+            viewport_h: self.win.viewport_h,
             hosts,
             active_host_id,
             active_session_id,
@@ -3616,13 +4097,15 @@ impl OmarexController {
         for (block_id, rt) in &sess.blocks {
             let key = BlockKey::new(host_id, session_id, block_id);
             let age_secs = self
-                .block_activity_at
+                .block_states
                 .get(&key)
-                .map(|t| now.saturating_duration_since(*t).as_secs())
+                .and_then(|s| s.last_activity_at)
+                .map(|t| now.saturating_duration_since(t).as_secs())
                 .or_else(|| {
-                    self.block_updated_unix
+                    self.block_states
                         .get(&key)
-                        .map(|&ts| now_unix.saturating_sub(ts).max(0) as u64)
+                        .and_then(|s| s.updated_unix)
+                        .map(|ts| now_unix.saturating_sub(ts).max(0) as u64)
                 });
             let statuses = rt
                 .program_statuses
@@ -3644,8 +4127,8 @@ impl OmarexController {
     }
 
     fn hovered_pane_header_block(&self) -> Option<String> {
-        let out = self.last_ui_output.as_ref()?;
-        let (px, py) = self.pointer_pos;
+        let out = self.win.last_ui_output.as_ref()?;
+        let (px, py) = self.win.pointer_pos;
         for pane in &out.tiled_panes {
             let top_strip = RectF::new(pane.card_rect.x, pane.card_rect.y, pane.card_rect.w, 30.0);
             if top_strip.contains(px, py) {
@@ -3656,8 +4139,8 @@ impl OmarexController {
     }
 
     fn hovered_pane_card_block(&self) -> Option<String> {
-        let out = self.last_ui_output.as_ref()?;
-        let (px, py) = self.pointer_pos;
+        let out = self.win.last_ui_output.as_ref()?;
+        let (px, py) = self.win.pointer_pos;
         for fpane in out.floating_panes.iter().rev() {
             if fpane.card_rect.contains(px, py) {
                 return Some(fpane.id.clone());
@@ -3672,11 +4155,11 @@ impl OmarexController {
     }
 
     fn hovered_scrollbar_block_id(&self) -> Option<String> {
-        if let Some(ActiveDrag::PaneScrollbar { key, .. }) = &self.active_drag {
+        if let Some(ActiveDrag::PaneScrollbar { key, .. }) = self.win.gesture.active_drag() {
             return Some(key.block_id.clone());
         }
-        let out = self.last_ui_output.as_ref()?;
-        let (px, py) = self.pointer_pos;
+        let out = self.win.last_ui_output.as_ref()?;
+        let (px, py) = self.win.pointer_pos;
         match out.draw_list.hit_test(px, py) {
             Some(
                 HitTarget::PaneScrollbarTrack { block_id }
@@ -3735,8 +4218,14 @@ impl OmarexController {
         }
         self.workspace
             .hosts
-            .get_mut(host_id)
-            .expect("host entry just ensured")
+            .entry(host_id.to_owned())
+            .or_insert_with(|| {
+                HostEntry::new(
+                    host_id.to_owned(),
+                    derive_host_label(host_id),
+                    RexEndpoint::discover_default(),
+                )
+            })
     }
 }
 
@@ -4125,7 +4614,9 @@ fn scrub_sensitive_query_params(s: &str) -> String {
             i = eq_end + val_end;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -4271,9 +4762,171 @@ fn scrub_auth_headers_and_bearer(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+impl OmarexController {
+    pub(crate) fn disable_clipboard_for_test(&mut self) {
+        self.clipboard_enabled = false;
+    }
+
+    pub(crate) fn settings_path_parent_for_test(&self) -> Option<&Path> {
+        self.settings_path.parent()
+    }
+
+    pub(crate) fn prompts_active_for_test(&self) -> bool {
+        self.prompts.active().is_some()
+    }
+
+    pub(crate) fn has_cancelled_viewer_download_for_test(&self, transfer_id: &str) -> bool {
+        self.cancelled_viewer_downloads.contains(transfer_id)
+    }
+
+    pub(crate) fn has_pending_new_windows_for_test(&self) -> bool {
+        !self.pending_new_windows.is_empty()
+    }
+
+    pub(crate) fn mark_stream_open_for_test(&mut self, key: &BlockKey) -> bool {
+        self.mark_stream_open(key)
+    }
+
+    pub(crate) fn is_stream_open_for_test(&self, key: &BlockKey) -> bool {
+        self.block_states
+            .get(key)
+            .is_some_and(|st| st.stream_state == BlockStreamState::Open)
+    }
+
+    pub(crate) fn transfer_state_for_test(&self, key: &BlockKey) -> &'static str {
+        match self.block_transfers.get(key) {
+            Some(BlockTransferPhase::InFlight) => "InFlight",
+            Some(BlockTransferPhase::SourceClosedInFlight) => "SourceClosedInFlight",
+            None => "None",
+        }
+    }
+
+    pub(crate) fn open_remote_path_in_viewer_for_test(
+        &mut self,
+        key: &BlockKey,
+        path: &str,
+        kind: TargetKind,
+    ) {
+        let _ = self.open_remote_path_in_viewer(key, path, kind, None, None);
+    }
+
+    pub(crate) fn maybe_queue_pane_resize_for_test(
+        &mut self,
+        key: &BlockKey,
+        cols: u16,
+        rows: u16,
+        now: Instant,
+    ) {
+        let metrics = CellMetrics {
+            cell_width: 9.0,
+            cell_height: 18.0,
+            baseline_y: 14.0,
+            underline_y: 16.0,
+            underline_thickness: 1.0,
+            strikethrough_y: 9.0,
+            font_size: 14.0,
+            scale_factor: 1.0,
+        };
+        self.maybe_queue_pane_resize(key, cols, rows, metrics, now);
+    }
+
+    pub(crate) fn set_window_focused_for_test(&mut self, focused: bool) {
+        self.win.window_focused = focused;
+    }
+
+    pub(crate) fn set_force_immediate_resize_for_test(&mut self, force: bool) {
+        self.win.force_immediate_resize = force;
+    }
+
+    pub(crate) fn is_server_action_busy_for_test(&self) -> bool {
+        self.server_action.is_busy()
+    }
+
+    pub(crate) fn is_tailscale_action_busy_for_test(&self) -> bool {
+        self.tailscale_action.is_busy()
+    }
+
+    pub(crate) fn push_starting_tunnel_for_test(
+        &mut self,
+        tunnel_id: u64,
+        key: BlockKey,
+        remote_port: u16,
+    ) {
+        self.active_tunnels.push(ActiveTunnel {
+            tunnel_id,
+            source_block: key.clone(),
+            tunnel_session_id: key.session_id,
+            remote_host: "127.0.0.1".into(),
+            remote_port,
+            phase: TunnelPhase::Starting,
+        });
+    }
+
+    pub(crate) fn teardown_tunnels_for_host_for_test(&mut self, host_id: &str) {
+        self.teardown_tunnels_for_host(host_id);
+    }
+
+    pub(crate) fn open_settings_at_for_test(&mut self, cat: ui_chrome::SettingsCategory) {
+        self.open_settings_at(cat);
+    }
+
+    pub(crate) fn execute_client_command_for_test(
+        &mut self,
+        host_id: &str,
+        cmd: tr3x_bridge::ClientCommand,
+        now: Instant,
+    ) {
+        self.execute_client_command(host_id, cmd, now);
+    }
+
+    pub(crate) fn copy_mode_for_test(&self) -> Option<&CopyModeState> {
+        self.win.copy_mode.as_ref()
+    }
+
+    pub(crate) fn clamp_copy_mode_to_bounds_for_test(
+        &mut self,
+    ) -> Option<(u16, u32, vt_engine::Scrollbar)> {
+        self.clamp_copy_mode_to_bounds()
+    }
+
+    pub(crate) fn open_file_picker_for_test(&mut self, purpose: FilePickerPurpose) {
+        self.open_file_picker(purpose);
+    }
+
+    pub(crate) fn file_picker_state_for_test(&self) -> Option<(u64, Vec<String>)> {
+        let ModalCompanion::FilePicker(sess) = &self.win.modal_companion else {
+            return None;
+        };
+        let ModalContent::FilePicker { entries, .. } =
+            self.ui.modal.as_ref().map(|m| &m.content)?
+        else {
+            return None;
+        };
+        Some((
+            sess.request_id,
+            entries.iter().map(|e| e.name.clone()).collect(),
+        ))
+    }
+
+    pub(crate) fn active_theme_name_for_test(&self) -> &str {
+        self.theme.palette.source_name.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn font_size_for_test(&self) -> f32 {
+        self.settings.font_size_pt
+    }
+
+    pub(crate) fn toast_count_for_test(&self) -> usize {
+        self.ui.toasts.len()
+    }
 }

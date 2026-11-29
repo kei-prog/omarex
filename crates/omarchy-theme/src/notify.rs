@@ -1,8 +1,9 @@
 //! Native async D-Bus `org.freedesktop.Notifications` client (`zbus`) with
 //! interactive `"Open"` click-to-focus routing, text sanitization, mute filtering,
-//! and per-block rate limiting. Zero `notify-send` subprocess forks.
+//! bounded LRU per-block rate limiting, and early-signal correlation (`PendingSlot`).
+//! Zero `notify-send` subprocess forks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +22,12 @@ const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
 
 /// Default per-block desktop notification cooldown (matches `docs/gui-spec.md §2.4`).
 pub const DEFAULT_RATE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Default maximum number of distinct `host|block_id` timestamps retained in [`MuteFilter`].
+pub const DEFAULT_MAX_TRACKED_BLOCKS: usize = 512;
+
+/// Maximum number of buffered early-signal tombstones retained while `Notify` calls are in flight.
+const MAX_EARLY_TOMBSTONES: usize = 128;
 
 /// Identifies the exact Rex target to raise/focus when the user clicks a notification.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,14 +100,16 @@ pub fn sanitize_notification_text(input: &str) -> String {
     out.trim().to_owned()
 }
 
-/// Mute and per-block rate-limit filter for desktop notifications.
+/// Mute and bounded-LRU per-block rate-limit filter for desktop notifications.
 #[derive(Debug)]
 pub struct MuteFilter {
     enabled: bool,
     muted_sessions: HashSet<String>,
     muted_blocks: HashSet<String>,
     rate_limit: Duration,
-    last_sent: HashMap<String, Instant>,
+    max_tracked_blocks: usize,
+    lru_seq: u64,
+    last_sent: HashMap<String, (Instant, u64)>,
 }
 
 impl Default for MuteFilter {
@@ -111,11 +120,17 @@ impl Default for MuteFilter {
 
 impl MuteFilter {
     pub fn new(rate_limit: Duration) -> Self {
+        Self::with_capacity(rate_limit, DEFAULT_MAX_TRACKED_BLOCKS)
+    }
+
+    pub fn with_capacity(rate_limit: Duration, max_tracked_blocks: usize) -> Self {
         Self {
             enabled: true,
             muted_sessions: HashSet::new(),
             muted_blocks: HashSet::new(),
             rate_limit,
+            max_tracked_blocks,
+            lru_seq: 0,
             last_sent: HashMap::new(),
         }
     }
@@ -170,19 +185,268 @@ impl MuteFilter {
             || self.muted_blocks.contains(block_id)
     }
 
-    /// Checks mute status and per-block cooldown. Records `now` when returning `true`.
+    /// Number of currently tracked block rate-limit entries (always `<= max_tracked_blocks`).
+    pub fn tracked_blocks_len(&self) -> usize {
+        self.last_sent.len()
+    }
+
+    /// Checks mute status and per-block cooldown. Records `now` when returning `true`,
+    /// evicting expired or least-recently-used entries to respect `max_tracked_blocks`.
     pub fn allow_and_record(&mut self, target: &NotificationTarget, now: Instant) -> bool {
         if self.is_muted(&target.session_id, &target.block_id) {
             return false;
         }
         let key = format!("{}|{}", target.host, target.block_id);
-        if let Some(prev) = self.last_sent.get(&key)
-            && now.duration_since(*prev) < self.rate_limit
+        if let Some(&(prev, _)) = self.last_sent.get(&key)
+            && now.saturating_duration_since(prev) < self.rate_limit
         {
             return false;
         }
-        self.last_sent.insert(key, now);
+
+        if self.max_tracked_blocks == 0 {
+            return true;
+        }
+
+        if !self.last_sent.contains_key(&key) && self.last_sent.len() >= self.max_tracked_blocks {
+            // First sweep entries whose cooldown already expired.
+            self.last_sent
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < self.rate_limit);
+
+            // If still at capacity, evict the least-recently-used entry.
+            if self.last_sent.len() >= self.max_tracked_blocks
+                && let Some(oldest_key) = self
+                    .last_sent
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_sent.remove(&oldest_key);
+            }
+        }
+
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        self.last_sent.insert(key, (now, self.lru_seq));
         true
+    }
+}
+
+/// Explicit per-notification correlation state eliminating fast `ActionInvoked` /
+/// `NotificationClosed` races against async D-Bus `Notify` replies (`DesktopNotifier.tla`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSlot {
+    /// `Notify` reply completed; waiting for user click or notification dismissal.
+    Open(NotificationTarget),
+    /// `ActionInvoked` arrived before `Notify` reply registered the target.
+    EarlyAction,
+    /// `NotificationClosed` arrived before `Notify` reply registered the target.
+    EarlyClosed,
+}
+
+/// Explicit state machine correlating in-flight D-Bus `Notify` sends with concurrent
+/// `ActionInvoked` / `NotificationClosed` signals under a single lock.
+#[derive(Debug, Default)]
+pub struct PendingNotificationRegistry {
+    slots: HashMap<u32, PendingSlot>,
+    early_order: VecDeque<u32>,
+    in_flight_sends: usize,
+}
+
+impl PendingNotificationRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the start of an async D-Bus `Notify` call so early signals arriving before
+    /// the reply can be buffered as tombstones.
+    pub fn begin_send(&mut self) {
+        self.in_flight_sends = self.in_flight_sends.saturating_add(1);
+    }
+
+    /// Aborts an in-flight send (e.g., D-Bus error or cancelled future) and sweeps any
+    /// leftover early-signal tombstones once no sends remain in flight.
+    pub fn abort_send(&mut self) {
+        self.in_flight_sends = self.in_flight_sends.saturating_sub(1);
+        if self.in_flight_sends == 0 {
+            self.sweep_early_tombstones();
+        }
+    }
+
+    /// Registers a completed `Notify` reply for `id`.
+    ///
+    /// - If `EarlyAction` already arrived, consumes the tombstone and returns `Some(target)`
+    ///   so the caller immediately delivers click-to-focus without leaking a pending entry.
+    /// - If `EarlyClosed` already arrived, consumes the tombstone and returns `None` without
+    ///   inserting a zombie entry.
+    /// - Otherwise inserts [`PendingSlot::Open(target)`] and returns `None`.
+    pub fn register_sent(
+        &mut self,
+        id: u32,
+        target: NotificationTarget,
+    ) -> Option<NotificationTarget> {
+        self.in_flight_sends = self.in_flight_sends.saturating_sub(1);
+        let immediate_click = match self.slots.remove(&id) {
+            Some(PendingSlot::EarlyAction) => Some(target),
+            Some(PendingSlot::EarlyClosed) => None,
+            Some(PendingSlot::Open(_)) | None => {
+                self.slots.insert(id, PendingSlot::Open(target));
+                None
+            }
+        };
+        if self.in_flight_sends == 0 {
+            self.sweep_early_tombstones();
+        }
+        immediate_click
+    }
+
+    /// Handles an incoming D-Bus `ActionInvoked(id)` signal.
+    ///
+    /// Returns `Some(target)` immediately if `id` is already [`PendingSlot::Open`].
+    /// Otherwise records [`PendingSlot::EarlyAction`] while a `Notify` call is in flight.
+    pub fn on_action_invoked(&mut self, id: u32) -> Option<NotificationTarget> {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(id) {
+            Entry::Occupied(mut occ) => match occ.get_mut() {
+                PendingSlot::Open(_) => match occ.remove() {
+                    PendingSlot::Open(target) => Some(target),
+                    _ => None,
+                },
+                PendingSlot::EarlyAction => None,
+                slot @ PendingSlot::EarlyClosed => {
+                    if self.in_flight_sends > 0 {
+                        // Upgrade in place so `early_order` never accumulates duplicate IDs.
+                        *slot = PendingSlot::EarlyAction;
+                    } else {
+                        occ.remove();
+                    }
+                    None
+                }
+            },
+            Entry::Vacant(_) => {
+                if self.in_flight_sends > 0 {
+                    self.record_early(id, PendingSlot::EarlyAction);
+                }
+                None
+            }
+        }
+    }
+
+    /// Handles an incoming D-Bus `NotificationClosed(id)` signal.
+    ///
+    /// Removes an [`PendingSlot::Open`] entry, preserves [`PendingSlot::EarlyAction`] so a
+    /// fast click followed by daemon auto-close is never dropped, and records
+    /// [`PendingSlot::EarlyClosed`] if a `Notify` call is in flight.
+    pub fn on_notification_closed(&mut self, id: u32) {
+        match self.slots.get(&id) {
+            Some(PendingSlot::Open(_)) => {
+                self.slots.remove(&id);
+            }
+            Some(PendingSlot::EarlyAction) => {
+                // Preserve EarlyAction so `register_sent` still delivers click-to-focus.
+            }
+            Some(PendingSlot::EarlyClosed) => {}
+            None => {
+                if self.in_flight_sends > 0 {
+                    self.record_early(id, PendingSlot::EarlyClosed);
+                }
+            }
+        }
+    }
+
+    /// Removes any open entry when the client explicitly calls `CloseNotification(id)`.
+    pub fn on_close_requested(&mut self, id: u32) {
+        if matches!(self.slots.get(&id), Some(PendingSlot::Open(_))) {
+            self.slots.remove(&id);
+        }
+    }
+
+    /// Inspects the current slot state for `id`.
+    pub fn slot(&self, id: u32) -> Option<&PendingSlot> {
+        self.slots.get(&id)
+    }
+
+    /// Returns all currently [`PendingSlot::Open`] notification IDs.
+    pub fn open_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .slots
+            .iter()
+            .filter_map(|(&id, slot)| matches!(slot, PendingSlot::Open(_)).then_some(id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Number of slots currently stored (both `Open` and in-flight early tombstones).
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    fn record_early(&mut self, id: u32, slot: PendingSlot) {
+        if !self.slots.contains_key(&id) {
+            while self.early_order.len() >= MAX_EARLY_TOMBSTONES {
+                if let Some(evict_id) = self.early_order.pop_front()
+                    && matches!(
+                        self.slots.get(&evict_id),
+                        Some(PendingSlot::EarlyAction | PendingSlot::EarlyClosed)
+                    )
+                {
+                    self.slots.remove(&evict_id);
+                }
+            }
+            self.early_order.push_back(id);
+        }
+        self.slots.insert(id, slot);
+    }
+
+    fn sweep_early_tombstones(&mut self) {
+        self.slots
+            .retain(|_, slot| matches!(slot, PendingSlot::Open(_)));
+        self.early_order.clear();
+    }
+}
+
+/// RAII guard ensuring `in_flight_sends` is decremented if `DesktopNotifier::send`
+/// errors or is cancelled while awaiting the D-Bus `Notify` reply.
+struct InFlightSendGuard<'a> {
+    registry: &'a Mutex<PendingNotificationRegistry>,
+    armed: bool,
+}
+
+impl<'a> InFlightSendGuard<'a> {
+    fn begin(registry: &'a Mutex<PendingNotificationRegistry>) -> Self {
+        if let Ok(mut reg) = registry.lock() {
+            reg.begin_send();
+            Self {
+                registry,
+                armed: true,
+            }
+        } else {
+            Self {
+                registry,
+                armed: false,
+            }
+        }
+    }
+
+    fn finish(mut self, id: u32, target: NotificationTarget) -> Option<NotificationTarget> {
+        self.armed = false;
+        self.registry
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.register_sent(id, target))
+    }
+}
+
+impl Drop for InFlightSendGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut reg) = self.registry.lock()
+        {
+            reg.abort_send();
+        }
     }
 }
 
@@ -191,7 +455,8 @@ pub struct DesktopNotifier {
     conn: Connection,
     app_name: String,
     filter: Arc<Mutex<MuteFilter>>,
-    pending: Arc<Mutex<HashMap<u32, NotificationTarget>>>,
+    pending: Arc<Mutex<PendingNotificationRegistry>>,
+    action_tx: mpsc::Sender<NotificationTarget>,
     listener: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -228,10 +493,10 @@ impl DesktopNotifier {
             .await
             .map_err(|e| ThemeError::Dbus(e.to_string()))?;
 
-        let pending: Arc<Mutex<HashMap<u32, NotificationTarget>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(PendingNotificationRegistry::new()));
         let pending_bg = Arc::clone(&pending);
         let (action_tx, action_rx) = mpsc::channel(32);
+        let action_tx_bg = action_tx.clone();
 
         let listener = tokio::spawn(async move {
             while let Some(item) =
@@ -246,9 +511,12 @@ impl DesktopNotifier {
                         if let Ok((id, action_key)) = msg.body().deserialize::<(u32, String)>()
                             && (action_key == "default" || action_key == "open")
                         {
-                            let target = pending_bg.lock().ok().and_then(|mut map| map.remove(&id));
+                            let target = pending_bg
+                                .lock()
+                                .ok()
+                                .and_then(|mut reg| reg.on_action_invoked(id));
                             if let Some(target) = target
-                                && action_tx.send(target).await.is_err()
+                                && action_tx_bg.send(target).await.is_err()
                             {
                                 break;
                             }
@@ -256,9 +524,9 @@ impl DesktopNotifier {
                     }
                     Some("NotificationClosed") => {
                         if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>()
-                            && let Ok(mut map) = pending_bg.lock()
+                            && let Ok(mut reg) = pending_bg.lock()
                         {
-                            map.remove(&id);
+                            reg.on_notification_closed(id);
                         }
                     }
                     _ => {}
@@ -272,6 +540,7 @@ impl DesktopNotifier {
                 app_name: app_name.into(),
                 filter,
                 pending,
+                action_tx,
                 listener: Some(listener),
             },
             action_rx,
@@ -310,6 +579,10 @@ impl DesktopNotifier {
         hints.insert("urgency", Variant::U8(req.urgency as u8));
         hints.insert("desktop-entry", Variant::from("omarex"));
 
+        // Track in-flight send BEFORE awaiting D-Bus so fast `ActionInvoked`/`NotificationClosed`
+        // signals arriving ahead of the reply are correlated via `PendingSlot`.
+        let in_flight = InFlightSendGuard::begin(&self.pending);
+
         let reply = self
             .conn
             .call_method(
@@ -336,8 +609,8 @@ impl DesktopNotifier {
             .deserialize()
             .map_err(|e| ThemeError::Dbus(e.to_string()))?;
 
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, req.target);
+        if let Some(early_clicked_target) = in_flight.finish(id, req.target) {
+            let _ = self.action_tx.send(early_clicked_target).await;
         }
 
         Ok(Some(id))
@@ -345,8 +618,8 @@ impl DesktopNotifier {
 
     /// Dismisses a previously sent notification by ID.
     pub async fn close(&self, id: u32) -> Result<(), ThemeError> {
-        if let Ok(mut map) = self.pending.lock() {
-            map.remove(&id);
+        if let Ok(mut reg) = self.pending.lock() {
+            reg.on_close_requested(id);
         }
         self.conn
             .call_method(

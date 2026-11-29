@@ -12,8 +12,9 @@ use rex_proto::types::{
 };
 use tr3x_bridge::{
     ProtoPromptOutcome, apply_proto_keymap, build_proto_keymap_request,
-    dispatch_proto_queued_actions, handle_proto_perform_request, keymap_changed_needs_refresh,
-    on_proto_prompt_ended, on_proto_prompt_requested, plan_proto_remote_call, proxy_reply_error,
+    dispatch_proto_queued_actions, handle_proto_perform_request, into_proxy_reply_error,
+    keymap_changed_needs_refresh, on_proto_prompt_ended, on_proto_prompt_requested,
+    plan_proto_remote_call,
 };
 use ui_chrome::{FilePickerEntry, FilePickerPurpose, Osc94Progress, Osc94State, ToastSeverity};
 use vt_engine::{ProgramStatusState, ProgressState, TerminalEvent};
@@ -96,15 +97,16 @@ impl OmarexController {
             } => {
                 let host_label = self.host_display_label(&host_id);
                 if let Some(host) = self.workspace.host_mut(&host_id) {
-                    host.status = if will_reconnect {
+                    host.mark_disconnected(if will_reconnect {
                         HostStatus::Reconnecting {
                             reason: reason.clone(),
                         }
                     } else {
                         HostStatus::Disconnected
-                    };
+                    });
                 }
                 if !will_reconnect {
+                    self.block_transfers.retain(|k, _| k.host_id != host_id);
                     self.teardown_tunnels_for_host(&host_id);
                     self.push_toast_on_window(
                         contexts,
@@ -115,9 +117,11 @@ impl OmarexController {
                     );
                 }
                 if host_id == LOCAL_HOST_ID {
-                    self.tailscale_action_busy = false;
-                    if !will_reconnect {
-                        self.server_action_busy = None;
+                    if self.tailscale_action.is_busy() {
+                        self.tailscale_action = AsyncActionState::Idle;
+                    }
+                    if !will_reconnect && self.server_action.is_busy() {
+                        self.server_action = AsyncActionState::Idle;
                     }
                     self.refresh_open_settings_modals(contexts);
                 }
@@ -210,17 +214,51 @@ impl OmarexController {
                     // The Rex server instance restarted (restoring sessions & trusted OSC 7577
                     // programs): evict stale pre-restart VT runtimes and stream tracking so fresh
                     // `GHOSTSNP` snapshots open cleanly for every active window.
+                    let mut stale_stream_sessions: Vec<String> = self
+                        .block_states
+                        .iter()
+                        .filter(|(k, s)| {
+                            k.host_id == host_id && s.stream_state == BlockStreamState::Open
+                        })
+                        .map(|(k, _)| k.session_id.clone())
+                        .collect();
+                    stale_stream_sessions.sort();
+                    stale_stream_sessions.dedup();
                     self.pane_store.evict_host(&host_id, None);
-                    self.opened_streams.retain(|k| k.host_id != host_id);
-                    self.hydrated_blocks.retain(|k| k.host_id != host_id);
-                    self.ports_queried_blocks.retain(|k| k.host_id != host_id);
+                    self.block_states.retain(|k, _| k.host_id != host_id);
+                    self.block_transfers.retain(|k, _| k.host_id != host_id);
                     self.workspace.invalidate_host_sent_resizes(&host_id);
+                    for session_id in stale_stream_sessions {
+                        self.send_command(HostCommand::EvictSessionStreams {
+                            host_id: host_id.clone(),
+                            session_id,
+                            disown: false,
+                        });
+                    }
+                    if host_id == LOCAL_HOST_ID
+                        && let LaunchMode::EphemeralCommand { phase, .. } = &mut self.launch_mode
+                    {
+                        let ephemeral_still_exists = if contexts.is_empty() {
+                            self.win
+                                .session_lifecycle
+                                .ephemeral_session()
+                                .is_some_and(|sk| self.workspace.session(sk).is_some())
+                        } else {
+                            contexts.iter().any(|c| {
+                                c.state
+                                    .session_lifecycle
+                                    .ephemeral_session()
+                                    .is_some_and(|sk| self.workspace.session(sk).is_some())
+                            })
+                        };
+                        if !ephemeral_still_exists {
+                            *phase = EphemeralSpawnPhase::AwaitingBootstrap;
+                        }
+                    }
                 }
                 if host_id == LOCAL_HOST_ID {
-                    self.tailscale_action_busy = false;
-                    self.tailscale_last_error = None;
-                    self.server_action_busy = None;
-                    self.server_last_error = None;
+                    self.tailscale_action = AsyncActionState::Idle;
+                    self.server_action = AsyncActionState::Idle;
                     self.refresh_open_settings_modals(contexts);
                 }
                 let updated_set: HashSet<SessionKey> = updated_session_ids
@@ -233,11 +271,12 @@ impl OmarexController {
 
                 // Standalone `-e <cmd>` mode: spawn an ephemeral Rex session for the command
                 // instead of attaching to the user's workspace sessions.
-                if let Some(spec) = self.command_launch.clone()
+                if let LaunchMode::EphemeralCommand { spec, phase } = &mut self.launch_mode
                     && host_id == LOCAL_HOST_ID
                 {
-                    if !self.ephemeral_spawn_requested {
-                        self.ephemeral_spawn_requested = true;
+                    if *phase == EphemeralSpawnPhase::AwaitingBootstrap {
+                        *phase = EphemeralSpawnPhase::SpawnRequested;
+                        let spec = spec.clone();
                         let label = spec
                             .command
                             .first()
@@ -440,12 +479,12 @@ impl OmarexController {
                         self.with_window_context(contexts[idx], |ctrl| {
                             ctrl.activate_session(sk_c, &HashMap::new());
                             ctrl.ui.focus.focus_terminal(focused_c);
-                            ctrl.force_immediate_resize = true;
+                            ctrl.win.force_immediate_resize = true;
                         });
                     } else if contexts.is_empty() {
                         self.activate_session(sk.clone(), &HashMap::new());
                         self.ui.focus.focus_terminal(focused_block.clone());
-                        self.force_immediate_resize = true;
+                        self.win.force_immediate_resize = true;
                     }
                     self.open_active_window_streams(&sk, &HashMap::new());
                     self.maybe_hydrate_session_metadata(&sk);
@@ -464,11 +503,10 @@ impl OmarexController {
                 ..
             } => {
                 for bid in block_ids {
-                    self.pending_transfer_blocks.insert(BlockKey::new(
-                        host_id.clone(),
-                        source_session_id.clone(),
-                        bid,
-                    ));
+                    self.block_transfers.insert(
+                        BlockKey::new(host_id.clone(), source_session_id.clone(), bid),
+                        BlockTransferPhase::InFlight,
+                    );
                 }
             }
 
@@ -480,8 +518,8 @@ impl OmarexController {
             } => {
                 for bid in block_ids {
                     let key = BlockKey::new(host_id.clone(), source_session_id.clone(), bid);
-                    self.pending_transfer_blocks.remove(&key);
-                    if self.transfer_closed_source_blocks.remove(&key)
+                    let phase = self.block_transfers.remove(&key);
+                    if phase == Some(BlockTransferPhase::SourceClosedInFlight)
                         && self.workspace.block(&key).is_none()
                     {
                         self.remove_closed_block(&key, contexts);
@@ -526,7 +564,7 @@ impl OmarexController {
                     if let Some(sess) = self.workspace.session_mut(&source_sk) {
                         sess.apply_view(*src_view);
                     }
-                    // Keep pending_transfer_blocks intact during prune_stale_session_blocks so
+                    // Keep `block_transfers` intact during `prune_stale_session_blocks` so
                     // transferred blocks are not prematurely evicted before `rekey_block` runs.
                     self.prune_stale_session_blocks(&source_sk);
                 }
@@ -536,23 +574,13 @@ impl OmarexController {
                         BlockKey::new(host_id.clone(), source_session_id.clone(), bid.clone());
                     let new_key =
                         BlockKey::new(host_id.clone(), target_session_id.clone(), bid.clone());
-                    self.pending_transfer_blocks.remove(&old_key);
-                    self.transfer_closed_source_blocks.remove(&old_key);
+                    self.block_transfers.remove(&old_key);
                     let _ = self.pane_store.rekey_block(&old_key, new_key.clone());
-                    self.opened_streams.remove(&old_key);
-                    self.hydrated_blocks.remove(&old_key);
-                    self.ports_queried_blocks.remove(&old_key);
-                    if let Some(v) = self.block_activity_at.remove(&old_key) {
-                        self.block_activity_at.insert(new_key.clone(), v);
-                    }
-                    if let Some(v) = self.block_updated_unix.remove(&old_key) {
-                        self.block_updated_unix.insert(new_key.clone(), v);
-                    }
-                    if let Some(v) = self.block_osc94.remove(&old_key) {
-                        self.block_osc94.insert(new_key.clone(), v);
-                    }
-                    if let Some(v) = self.program_chime_state.remove(&old_key) {
-                        self.program_chime_state.insert(new_key.clone(), v);
+                    if let Some(mut prev_state) = self.block_states.remove(&old_key) {
+                        prev_state.stream_state = BlockStreamState::NeverOpened;
+                        prev_state.metadata_hydrated = false;
+                        prev_state.ports_queried = false;
+                        self.block_states.insert(new_key.clone(), prev_state);
                     }
                     for tun in &mut self.active_tunnels {
                         if tun.source_block == old_key {
@@ -560,14 +588,14 @@ impl OmarexController {
                         }
                     }
                     if contexts.is_empty() {
-                        if let Some(cm) = self.copy_mode.as_mut()
+                        if let Some(cm) = self.win.copy_mode.as_mut()
                             && cm.block_key == old_key
                         {
                             cm.block_key = new_key.clone();
                         }
                     } else {
                         for ctx in contexts.iter_mut() {
-                            if let Some(cm) = ctx.copy_mode.as_mut()
+                            if let Some(cm) = ctx.state.copy_mode.as_mut()
                                 && cm.block_key == old_key
                             {
                                 cm.block_key = new_key.clone();
@@ -575,7 +603,7 @@ impl OmarexController {
                         }
                     }
                     // `session.transfer_window` closes streams on the source session; reopen on `target_session_id`.
-                    if self.opened_streams.insert(new_key.clone()) {
+                    if self.mark_stream_open(&new_key) {
                         self.send_command(HostCommand::OpenBlockStream {
                             host_id: new_key.host_id.clone(),
                             session_id: new_key.session_id.clone(),
@@ -585,6 +613,24 @@ impl OmarexController {
                     }
                     self.workspace.invalidate_sent_resize(&new_key);
                     self.maybe_claim_ownership(&new_key, OwnershipTrigger::ExplicitInteractOrFit);
+                }
+
+                // Sweep any residual source blocks whose `BlockClosed` raced with this transfer
+                // but were NOT present in `target_view`.
+                let residual_closed: Vec<BlockKey> = self
+                    .block_transfers
+                    .iter()
+                    .filter(|(k, phase)| {
+                        k.host_id == host_id
+                            && k.session_id == source_session_id
+                            && **phase == BlockTransferPhase::SourceClosedInFlight
+                            && self.workspace.block(k).is_none()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for stale_key in residual_closed {
+                    self.block_transfers.remove(&stale_key);
+                    self.remove_closed_block(&stale_key, contexts);
                 }
 
                 self.collapsed_hosts.remove(&host_id);
@@ -645,10 +691,15 @@ impl OmarexController {
                     {
                         v.active_window_id = Some(window_id);
                     }
-                    self.send_command(HostCommand::FetchView {
-                        host_id: host_id.clone(),
-                        session_id: session_id.clone(),
-                    });
+                    if self
+                        .workspace
+                        .begin_unsolicited_view_fetch(&host_id, &session_id)
+                    {
+                        self.send_command(HostCommand::FetchView {
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                        });
+                    }
                     None
                 };
 
@@ -660,7 +711,7 @@ impl OmarexController {
                     if target_block.is_some() {
                         self.ui.focus.focus_terminal(target_block.clone());
                     }
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                 } else {
                     let req_idx = if let Some(oid) = origin_window_id {
                         contexts
@@ -683,18 +734,18 @@ impl OmarexController {
                                 if tb.is_some() {
                                     ctrl.ui.focus.focus_terminal(tb);
                                 }
-                                ctrl.force_immediate_resize = true;
+                                ctrl.win.force_immediate_resize = true;
                             });
                         } else if ctx.active_session.as_ref() == Some(&sk) {
                             ctx.ui.on_session_view_changed(target_block.clone());
-                            ctx.force_immediate_resize = true;
+                            ctx.state.force_immediate_resize = true;
                         }
                     }
                 }
                 self.open_active_window_streams(&sk, &HashMap::new());
                 for bid in &block_ids {
                     let key = BlockKey::new(host_id.clone(), session_id.clone(), bid.clone());
-                    if self.opened_streams.insert(key.clone()) {
+                    if self.mark_stream_open(&key) {
                         self.send_command(HostCommand::OpenBlockStream {
                             host_id: key.host_id.clone(),
                             session_id: key.session_id.clone(),
@@ -721,6 +772,9 @@ impl OmarexController {
                 view,
                 origin_window_id,
             } => {
+                if let LaunchMode::EphemeralCommand { phase, .. } = &mut self.launch_mode {
+                    *phase = EphemeralSpawnPhase::Running;
+                }
                 let sk = SessionKey::new(host_id.clone(), session_id.clone());
                 let focused_block = active_window_of_view(&view)
                     .and_then(primary_block_id_of_window)
@@ -754,12 +808,12 @@ impl OmarexController {
                     let sk_c = sk.clone();
                     let fb = focused_block.clone();
                     self.with_window_context(contexts[idx], |ctrl| {
-                        ctrl.ephemeral_session = Some(sk_c.clone());
+                        ctrl.win.session_lifecycle.set_ephemeral(sk_c.clone());
                         ctrl.activate_session(sk_c, &HashMap::new());
                         ctrl.ui.on_session_view_changed(fb);
                     });
                 } else {
-                    self.ephemeral_session = Some(sk.clone());
+                    self.win.session_lifecycle.set_ephemeral(sk.clone());
                     self.activate_session(sk.clone(), &HashMap::new());
                     self.ui.on_session_view_changed(focused_block.clone());
                 }
@@ -842,13 +896,14 @@ impl OmarexController {
             } => {
                 for meta in &blocks {
                     let key = BlockKey::new(&host_id, &session_id, &meta.block_id);
+                    let entry = self.block_states.entry(key).or_default();
                     if let Some(latest_unix) = meta
                         .program_statuses
                         .iter()
                         .filter_map(|r| parse_rfc3339_unix_secs(&r.updated_at))
                         .max()
                     {
-                        self.block_updated_unix.insert(key.clone(), latest_unix);
+                        entry.updated_unix = Some(latest_unix);
                     }
                     let records: Vec<tr3x_bridge::ProgramStatusRecord> = meta
                         .program_statuses
@@ -857,13 +912,17 @@ impl OmarexController {
                         .collect();
                     if let Some(rolled) = rollup_records(&records) {
                         let st = map_tr3x_state_to_vt(rolled.state);
-                        self.program_chime_state.entry(key).or_insert((st, now));
+                        entry.chime.get_or_insert(ChimeTracker {
+                            last_state: st,
+                            last_chime_at: Some(now),
+                        });
                     }
                 }
                 let updated = self
                     .workspace
                     .apply_hydrated_metadata(&host_id, &session_id, blocks);
-                self.metadata_hydrated_count = self.metadata_hydrated_count.saturating_add(updated);
+                self.win.metadata_hydrated_count =
+                    self.win.metadata_hydrated_count.saturating_add(updated);
             }
 
             RuntimeEvent::KeymapUpdated { keymap, .. } => {
@@ -875,7 +934,7 @@ impl OmarexController {
                     for ctx in contexts.iter_mut() {
                         self.with_window_context(ctx, |ctrl| {
                             ctrl.refresh_which_key_overlay();
-                            ctrl.needs_redraw = true;
+                            ctrl.win.needs_redraw = true;
                         });
                     }
                 }
@@ -892,10 +951,13 @@ impl OmarexController {
             } => match on_proto_prompt_requested(&mut self.prompts, &request, now) {
                 ProtoPromptOutcome::Opened => {
                     if let Some(session) = self.prompts.active().cloned() {
-                        self.active_prompt_host = Some(host_id);
+                        let call_id = session.call_id.clone();
                         self.with_target_window_or_self(contexts, pref_idx, |ctrl| {
+                            ctrl.cleanup_modal_companion(true, now);
+                            ctrl.win.modal_companion =
+                                ModalCompanion::RexPrompt { host_id, call_id };
                             ctrl.ui.open_rex_prompt(session);
-                            ctrl.needs_redraw = true;
+                            ctrl.win.needs_redraw = true;
                         });
                     }
                 }
@@ -910,20 +972,26 @@ impl OmarexController {
             RuntimeEvent::PromptEnded { event, .. } => {
                 on_proto_prompt_ended(&mut self.prompts, &event);
                 if contexts.is_empty() {
+                    if matches!(
+                        &self.win.modal_companion,
+                        ModalCompanion::RexPrompt { call_id, .. } if call_id == &event.call_id
+                    ) {
+                        self.win.modal_companion = ModalCompanion::None;
+                    }
                     if self.ui.dismiss_rex_prompt_if_matches(&event.call_id) {
-                        self.active_prompt_host = None;
-                        self.needs_redraw = true;
+                        self.win.needs_redraw = true;
                     }
                 } else {
-                    let mut dismissed_any = false;
                     for ctx in contexts.iter_mut() {
-                        if ctx.ui.dismiss_rex_prompt_if_matches(&event.call_id) {
-                            ctx.needs_redraw = true;
-                            dismissed_any = true;
+                        if matches!(
+                            &ctx.state.modal_companion,
+                            ModalCompanion::RexPrompt { call_id, .. } if call_id == &event.call_id
+                        ) {
+                            ctx.state.modal_companion = ModalCompanion::None;
                         }
-                    }
-                    if dismissed_any {
-                        self.active_prompt_host = None;
+                        if ctx.ui.dismiss_rex_prompt_if_matches(&event.call_id) {
+                            ctx.state.needs_redraw = true;
+                        }
                     }
                 }
             }
@@ -936,7 +1004,7 @@ impl OmarexController {
                 if let Some(cmd) = cmd_opt {
                     self.with_target_window_or_self(contexts, pref_idx, |ctrl| {
                         ctrl.execute_client_command(&host_id, cmd, now);
-                        ctrl.needs_redraw = true;
+                        ctrl.win.needs_redraw = true;
                     });
                 }
                 self.send_command(HostCommand::ClientReply {
@@ -957,8 +1025,8 @@ impl OmarexController {
                     .collect();
                 let refs: Vec<&str> = connected.iter().map(String::as_str).collect();
                 let reply = match plan_proto_remote_call(&request, &refs) {
-                    Ok(plan) => proxy_reply_error(
-                        &plan,
+                    Ok(plan) => into_proxy_reply_error(
+                        plan,
                         "not_implemented",
                         "remote multi-server proxy dispatch is not available in this session",
                     ),
@@ -979,7 +1047,7 @@ impl OmarexController {
                         for cmd in queued {
                             ctrl.execute_client_command(&host_id, cmd, now);
                         }
-                        ctrl.needs_redraw = true;
+                        ctrl.win.needs_redraw = true;
                     });
                 }
             }
@@ -1027,24 +1095,31 @@ impl OmarexController {
                 result,
                 ..
             } => {
+                if self.cancelled_viewer_downloads.remove(&transfer_id) {
+                    // Owning viewer tab or secondary OS window already closed: silently drop so
+                    // late downloads never fall through to `open::that_detached`!
+                    return;
+                }
                 let claiming_idx = if contexts.is_empty() {
                     None
                 } else {
                     contexts
                         .iter()
-                        .position(|c| c.pending_viewer_downloads.contains_key(&transfer_id))
+                        .position(|c| c.state.pending_viewer_downloads.contains_key(&transfer_id))
                 };
                 if let Some(idx) = claiming_idx {
                     self.with_window_context(contexts[idx], |ctrl| {
-                        if let Some(pending) = ctrl.pending_viewer_downloads.remove(&transfer_id) {
+                        if let Some(pending) =
+                            ctrl.win.pending_viewer_downloads.remove(&transfer_id)
+                        {
                             ctrl.apply_viewer_download_result(host_id, pending, result);
-                            ctrl.needs_redraw = true;
+                            ctrl.win.needs_redraw = true;
                         }
                     });
                     return;
                 }
                 if contexts.is_empty()
-                    && let Some(pending) = self.pending_viewer_downloads.remove(&transfer_id)
+                    && let Some(pending) = self.win.pending_viewer_downloads.remove(&transfer_id)
                 {
                     self.apply_viewer_download_result(host_id, pending, result);
                     return;
@@ -1105,10 +1180,7 @@ impl OmarexController {
             }
 
             RuntimeEvent::ThemeChanged(ev) => {
-                let pinned_theme =
-                    self.settings.theme_name.as_deref().is_some_and(|n| {
-                        !n.is_empty() && n != omarchy_theme::OMARCHY_LIVE_THEME_NAME
-                    });
+                let pinned_theme = self.settings.theme_selection.is_pinned();
                 if matches!(ev, ThemeEvent::PaletteChanged(_)) && pinned_theme {
                     return;
                 }
@@ -1117,21 +1189,21 @@ impl OmarexController {
                         .settings
                         .adaptive_rounding
                         .then_some(self.theme.rounding);
-                    let prev_ui_gen = self.shared_ui_gen;
-                    self.shared_ui_gen = self.shared_ui_gen.saturating_add(1);
+                    let prev_settings_gen = self.shared_settings_gen;
+                    self.shared_settings_gen = self.shared_settings_gen.saturating_add(1);
                     if contexts.is_empty() {
                         self.ui.layout_cfg.hyprland_rounding = rounding;
-                        if self.current_window_synced_ui_gen == prev_ui_gen {
-                            self.current_window_synced_ui_gen = self.shared_ui_gen;
+                        if self.win.synced_settings_gen == prev_settings_gen {
+                            self.win.synced_settings_gen = self.shared_settings_gen;
                         }
-                        self.needs_redraw = true;
+                        self.win.needs_redraw = true;
                     } else {
                         for ctx in contexts.iter_mut() {
                             ctx.ui.layout_cfg.hyprland_rounding = rounding;
-                            if ctx.synced_ui_gen == prev_ui_gen {
-                                ctx.synced_ui_gen = self.shared_ui_gen;
+                            if ctx.state.synced_settings_gen == prev_settings_gen {
+                                ctx.state.synced_settings_gen = self.shared_settings_gen;
                             }
-                            ctx.needs_redraw = true;
+                            ctx.state.needs_redraw = true;
                         }
                     }
                     let mode_2031 = self.pane_store.apply_theme_all(&self.theme.palette);
@@ -1174,7 +1246,7 @@ impl OmarexController {
                     find_window_viewing_session(contexts, &target_sk, pref_idx).or(pref_idx);
                 self.with_target_window_or_self(contexts, target_idx, |ctrl| {
                     ctrl.focus_target_block(&target);
-                    ctrl.needs_redraw = true;
+                    ctrl.win.needs_redraw = true;
                 });
             }
 
@@ -1187,15 +1259,16 @@ impl OmarexController {
                     None
                 } else {
                     contexts.iter().position(|c| {
-                        c.file_picker_session
-                            .as_ref()
-                            .is_some_and(|s| s.request_id == request_id)
+                        matches!(
+                            &c.state.modal_companion,
+                            ModalCompanion::FilePicker(s) if s.request_id == request_id
+                        )
                     })
                 };
                 if let Some(idx) = target_idx {
                     self.with_window_context(contexts[idx], |ctrl| {
                         ctrl.apply_dir_listed_result(request_id, result);
-                        ctrl.needs_redraw = true;
+                        ctrl.win.needs_redraw = true;
                     });
                 } else if contexts.is_empty() {
                     self.apply_dir_listed_result(request_id, result);
@@ -1247,14 +1320,29 @@ impl OmarexController {
                 remote_port,
                 local_port,
             } => {
-                if let Some(tun) = self
-                    .active_tunnels
-                    .iter_mut()
-                    .find(|t| t.tunnel_id == tunnel_id)
-                {
-                    tun.tunnel_block_id = Some(tunnel_block_id);
-                    tun.local_port = Some(local_port);
-                    tun.error = None;
+                let was_cancelled = self.cancelling_tunnels.remove(&tunnel_id).is_some();
+                let active_tun = if was_cancelled {
+                    None
+                } else {
+                    self.active_tunnels
+                        .iter_mut()
+                        .find(|t| t.tunnel_id == tunnel_id)
+                };
+                if let Some(tun) = active_tun {
+                    tun.phase = TunnelPhase::Running {
+                        tunnel_block_id,
+                        local_port,
+                    };
+                } else {
+                    // Late start for a tunnel already cancelled/torn down while `Starting`:
+                    // immediately close the remote tunnel block without opening a browser or toasting!
+                    self.send_command(HostCommand::StopPortTunnel {
+                        host_id: key.host_id,
+                        session_id: key.session_id,
+                        tunnel_block_id: Some(tunnel_block_id),
+                        tunnel_id,
+                    });
+                    return;
                 }
                 let url = format!("http://127.0.0.1:{local_port}");
                 if !self.read_only {
@@ -1277,6 +1365,9 @@ impl OmarexController {
                 remote_port,
                 error,
             } => {
+                if self.cancelling_tunnels.remove(&tunnel_id).is_some() {
+                    return;
+                }
                 self.active_tunnels.retain(|t| t.tunnel_id != tunnel_id);
                 let sk = SessionKey::new(key.host_id, key.session_id);
                 let toast_idx = find_window_viewing_session(contexts, &sk, pref_idx).or(pref_idx);
@@ -1290,10 +1381,14 @@ impl OmarexController {
             }
 
             RuntimeEvent::ServerStatusRefreshed { host_id, result } => {
-                if host_id == LOCAL_HOST_ID {
-                    self.tailscale_action_busy = false;
-                    self.server_action_busy = None;
-                }
+                let ts_is_refresh = matches!(
+                    &self.tailscale_action,
+                    AsyncActionState::InFlight(label) if label == "refresh"
+                );
+                let srv_is_refresh = matches!(
+                    &self.server_action,
+                    AsyncActionState::InFlight(label) if label == "Refreshing…"
+                );
                 match result {
                     Ok(status) => {
                         if let Some(host) = self.workspace.host_mut(&host_id) {
@@ -1301,14 +1396,26 @@ impl OmarexController {
                             host.server_status = Some(*status);
                         }
                         if host_id == LOCAL_HOST_ID {
-                            self.tailscale_last_error = None;
-                            self.server_last_error = None;
+                            if ts_is_refresh
+                                || matches!(self.tailscale_action, AsyncActionState::Failed(_))
+                            {
+                                self.tailscale_action = AsyncActionState::Idle;
+                            }
+                            if srv_is_refresh
+                                || matches!(self.server_action, AsyncActionState::Failed(_))
+                            {
+                                self.server_action = AsyncActionState::Idle;
+                            }
                         }
                     }
                     Err(err) => {
                         if host_id == LOCAL_HOST_ID {
-                            self.tailscale_last_error = Some(err.clone());
-                            self.server_last_error = Some(err);
+                            if ts_is_refresh || !self.tailscale_action.is_busy() {
+                                self.tailscale_action = AsyncActionState::Failed(err.clone());
+                            }
+                            if srv_is_refresh || !self.server_action.is_busy() {
+                                self.server_action = AsyncActionState::Failed(err);
+                            }
                         }
                     }
                 }
@@ -1331,13 +1438,10 @@ impl OmarexController {
                 action,
                 result,
             } => {
-                if host_id == LOCAL_HOST_ID {
-                    self.server_action_busy = None;
-                }
                 match result {
                     Ok(msg) => {
                         if host_id == LOCAL_HOST_ID {
-                            self.server_last_error = None;
+                            self.server_action = AsyncActionState::Idle;
                         }
                         let title = match action.as_str() {
                             "stop" => "Rex server stopped",
@@ -1356,7 +1460,7 @@ impl OmarexController {
                     }
                     Err(err) => {
                         if host_id == LOCAL_HOST_ID {
-                            self.server_last_error = Some(err.clone());
+                            self.server_action = AsyncActionState::Failed(err.clone());
                         }
                         self.push_toast_on_window(
                             contexts,
@@ -1377,9 +1481,6 @@ impl OmarexController {
                 action,
                 result,
             } => {
-                if host_id == LOCAL_HOST_ID {
-                    self.tailscale_action_busy = false;
-                }
                 match result {
                     Ok(ts) => {
                         let auth_url_to_open = if action == "login" && !self.read_only {
@@ -1391,7 +1492,7 @@ impl OmarexController {
                             host.tailscale_status = Some(ts);
                         }
                         if host_id == LOCAL_HOST_ID {
-                            self.tailscale_last_error = None;
+                            self.tailscale_action = AsyncActionState::Idle;
                         }
                         if let Some(url) = auth_url_to_open {
                             if let Err(err) = open::that_detached(&url) {
@@ -1415,7 +1516,7 @@ impl OmarexController {
                     }
                     Err(err) => {
                         if host_id == LOCAL_HOST_ID {
-                            self.tailscale_last_error = Some(err.clone());
+                            self.tailscale_action = AsyncActionState::Failed(err.clone());
                         }
                         self.push_toast_on_window(
                             contexts,
@@ -1439,6 +1540,12 @@ impl OmarexController {
         pending: PendingRemoteViewerDownload,
         result: Result<DownloadResult, String>,
     ) {
+        let Some(tab) = self.ui.viewer.tab_by_id(pending.tab_id) else {
+            return;
+        };
+        if tab.load_gen() != pending.load_gen {
+            return;
+        }
         match result {
             Ok(DownloadResult::Downloaded {
                 remote_path,
@@ -1450,7 +1557,10 @@ impl OmarexController {
                     (host_id, remote_path.clone()),
                     (local_path.clone(), version),
                 );
-                self.media_backend.ingest_remote_file(
+                self.win
+                    .viewer_tab_load_gens
+                    .insert(pending.tab_id, pending.load_gen);
+                self.win.media_backend.ingest_remote_file(
                     pending.tab_id,
                     remote_path,
                     local_path,
@@ -1464,22 +1574,31 @@ impl OmarexController {
                     .cloned()
                     && cached_path.exists()
                 {
-                    self.media_backend.ingest_remote_file(
+                    self.win
+                        .viewer_tab_load_gens
+                        .insert(pending.tab_id, pending.load_gen);
+                    self.win.media_backend.ingest_remote_file(
                         pending.tab_id,
                         remote_path,
                         cached_path,
                         pending.kind,
                     );
                 } else {
-                    self.ui.viewer.set_tab_error(
+                    self.ui.viewer.set_tab_error_for_gen(
                         pending.tab_id,
+                        pending.load_gen,
                         format!("Cached remote file missing for {}", pending.remote_path),
                     );
                 }
             }
             Err(err) => {
-                self.ui.viewer.set_tab_error(pending.tab_id, err.clone());
-                self.push_toast(ToastSeverity::Error, "Download failed", err);
+                if self.ui.viewer.set_tab_error_for_gen(
+                    pending.tab_id,
+                    pending.load_gen,
+                    err.clone(),
+                ) {
+                    self.push_toast(ToastSeverity::Error, "Download failed", err);
+                }
             }
         }
     }
@@ -1489,18 +1608,19 @@ impl OmarexController {
         request_id: u64,
         result: Result<rex_proto::types::TerminalListDirResponse, String>,
     ) {
-        let Some(sess) = self.file_picker_session.as_mut() else {
+        let ModalCompanion::FilePicker(sess) = &mut self.win.modal_companion else {
             return;
         };
         if sess.request_id != request_id {
             return;
         }
         let purpose = sess.purpose;
+        let modal_req_id = sess.modal_request_id;
         match result {
             Ok(resp) => {
                 if let Some(err) = list_dir_status_error(resp.status) {
                     if let Some(modal) = &mut self.ui.modal {
-                        modal.set_file_picker_error(err);
+                        let _ = modal.set_file_picker_error_for_request(modal_req_id, err);
                     }
                 } else {
                     let resolved_dir = if resp.path.is_empty() {
@@ -1508,16 +1628,22 @@ impl OmarexController {
                     } else {
                         resp.path.clone()
                     };
-                    sess.current_dir = resolved_dir.clone();
                     let entries = file_picker_entries_from_list_dir(&resolved_dir, &resp, purpose);
-                    if let Some(modal) = &mut self.ui.modal {
-                        modal.set_file_picker_entries(resolved_dir, entries, None);
+                    if let Some(modal) = &mut self.ui.modal
+                        && modal.set_file_picker_entries_for_request(
+                            modal_req_id,
+                            resolved_dir.clone(),
+                            entries,
+                            None,
+                        )
+                    {
+                        sess.current_dir = resolved_dir;
                     }
                 }
             }
             Err(err) => {
                 if let Some(modal) = &mut self.ui.modal {
-                    modal.set_file_picker_error(err);
+                    let _ = modal.set_file_picker_error_for_request(modal_req_id, err);
                 }
             }
         }
@@ -1525,10 +1651,10 @@ impl OmarexController {
 
     fn mark_redraw_all(&mut self, contexts: &mut [&mut WindowContext]) {
         if contexts.is_empty() {
-            self.needs_redraw = true;
+            self.win.needs_redraw = true;
         } else {
             for ctx in contexts {
-                ctx.needs_redraw = true;
+                ctx.state.needs_redraw = true;
             }
         }
     }
@@ -1546,7 +1672,7 @@ impl OmarexController {
         if let Some(idx) = target_idx.filter(|&i| i < contexts.len()) {
             self.with_window_context(contexts[idx], |ctrl| {
                 ctrl.push_toast(severity, title, body);
-                ctrl.needs_redraw = true;
+                ctrl.win.needs_redraw = true;
             });
         } else if contexts.is_empty() {
             self.push_toast(severity, title, body);
@@ -1570,13 +1696,10 @@ impl OmarexController {
 
     fn remove_closed_block(&mut self, key: &BlockKey, contexts: &mut [&mut WindowContext]) {
         self.pane_store.remove_block(key, None);
-        let had_stream = self.opened_streams.remove(key);
-        self.hydrated_blocks.remove(key);
-        self.block_activity_at.remove(key);
-        self.block_updated_unix.remove(key);
-        self.block_osc94.remove(key);
-        self.program_chime_state.remove(key);
-        self.ports_queried_blocks.remove(key);
+        let had_stream = self
+            .block_states
+            .remove(key)
+            .is_some_and(|s| s.stream_state == BlockStreamState::Open);
         self.teardown_tunnels_for_block(key);
         if had_stream {
             self.send_command(HostCommand::CloseBlockStream {
@@ -1586,41 +1709,79 @@ impl OmarexController {
             });
         }
         let wait_after = self
-            .command_launch
-            .as_ref()
+            .command_launch_spec()
             .is_some_and(|c| c.wait_after_command);
         if contexts.is_empty() {
             if self
+                .win
                 .copy_mode
                 .as_ref()
                 .is_some_and(|cm| &cm.block_key == key)
             {
-                self.copy_mode = None;
+                self.win.copy_mode = None;
             }
             if self
-                .ephemeral_session
+                .win
+                .terminal_hover
                 .as_ref()
+                .is_some_and(|h| &h.cell.0 == key)
+            {
+                self.win.terminal_hover = None;
+            }
+            if self
+                .win
+                .context_menu_terminal_target
+                .as_ref()
+                .is_some_and(|(k, _)| k == key)
+            {
+                self.win.context_menu_terminal_target = None;
+            }
+            if self
+                .win
+                .session_lifecycle
+                .ephemeral_session()
                 .is_some_and(|sk| sk.host_id == key.host_id && sk.session_id == key.session_id)
                 && !wait_after
             {
-                self.should_exit = true;
+                self.win.session_lifecycle.request_close();
+                if let LaunchMode::EphemeralCommand { phase, .. } = &mut self.launch_mode {
+                    *phase = EphemeralSpawnPhase::ExitRequested;
+                }
             }
         } else {
             for ctx in contexts.iter_mut() {
                 if ctx
+                    .state
                     .copy_mode
                     .as_ref()
                     .is_some_and(|cm| &cm.block_key == key)
                 {
-                    ctx.copy_mode = None;
+                    ctx.state.copy_mode = None;
                 }
                 if ctx
-                    .ephemeral_session
+                    .state
+                    .terminal_hover
                     .as_ref()
+                    .is_some_and(|h| &h.cell.0 == key)
+                {
+                    ctx.state.terminal_hover = None;
+                }
+                if ctx
+                    .state
+                    .context_menu_terminal_target
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == key)
+                {
+                    ctx.state.context_menu_terminal_target = None;
+                }
+                if ctx
+                    .state
+                    .session_lifecycle
+                    .ephemeral_session()
                     .is_some_and(|sk| sk.host_id == key.host_id && sk.session_id == key.session_id)
                     && !wait_after
                 {
-                    ctx.close_requested = true;
+                    ctx.state.session_lifecycle.request_close();
                 }
             }
         }
@@ -1645,7 +1806,7 @@ impl OmarexController {
                 } else {
                     contexts.iter().all(|c| c.active_session.is_none())
                 };
-                if no_active && self.command_launch.is_none() {
+                if no_active && self.command_launch_spec().is_none() {
                     let target_idx = if contexts.is_empty() {
                         None
                     } else {
@@ -1687,33 +1848,40 @@ impl OmarexController {
             } => {
                 if let SessionEvent::BlockClosed { ref block_id } = sess_ev {
                     let key = BlockKey::new(host_id, &session_id, block_id);
-                    if self.pending_transfer_blocks.contains(&key) {
-                        self.transfer_closed_source_blocks.insert(key);
+                    if let Some(phase) = self.block_transfers.get_mut(&key) {
+                        *phase = BlockTransferPhase::SourceClosedInFlight;
                     } else {
                         self.remove_closed_block(&key, contexts);
                     }
                 }
                 if let SessionEvent::BlockEvent(ref blk_ev) = sess_ev {
                     let key = BlockKey::new(host_id, &session_id, &blk_ev.block_id);
-                    self.block_activity_at.insert(key.clone(), now);
+                    self.block_states
+                        .entry(key.clone())
+                        .or_default()
+                        .last_activity_at = Some(now);
                     if blk_ev.name == "child_exited" {
                         let wait_after = self
-                            .command_launch
-                            .as_ref()
+                            .command_launch_spec()
                             .is_some_and(|c| c.wait_after_command);
                         if !wait_after {
                             if contexts.is_empty() {
-                                if self.ephemeral_session.as_ref().is_some_and(|sk| {
-                                    sk.host_id == host_id && sk.session_id == session_id
-                                }) {
-                                    self.should_exit = true;
+                                if self.win.session_lifecycle.ephemeral_session().is_some_and(
+                                    |sk| sk.host_id == host_id && sk.session_id == session_id,
+                                ) {
+                                    self.win.session_lifecycle.request_close();
+                                    if let LaunchMode::EphemeralCommand { phase, .. } =
+                                        &mut self.launch_mode
+                                    {
+                                        *phase = EphemeralSpawnPhase::ExitRequested;
+                                    }
                                 }
                             } else {
                                 for ctx in contexts.iter_mut() {
-                                    if ctx.ephemeral_session.as_ref().is_some_and(|sk| {
-                                        sk.host_id == host_id && sk.session_id == session_id
-                                    }) {
-                                        ctx.close_requested = true;
+                                    if ctx.state.session_lifecycle.ephemeral_session().is_some_and(
+                                        |sk| sk.host_id == host_id && sk.session_id == session_id,
+                                    ) {
+                                        ctx.state.session_lifecycle.request_close();
                                     }
                                 }
                             }
@@ -1780,7 +1948,7 @@ impl OmarexController {
                         .and_then(HostEntry::client_id)
                         .map(str::to_owned);
                     if contexts.is_empty() {
-                        let is_visible = self.visible_pane_keys.contains(&key)
+                        let is_visible = self.win.visible_pane_keys.contains(&key)
                             || self.focused_block_key().as_ref() == Some(&key);
                         if is_visible {
                             self.apply_owner_change_for_visible(
@@ -1791,7 +1959,7 @@ impl OmarexController {
                         }
                     } else {
                         for ctx in contexts.iter_mut() {
-                            let is_visible = ctx.visible_pane_keys.contains(&key)
+                            let is_visible = ctx.state.visible_pane_keys.contains(&key)
                                 || focused_block_key_for_ctx(&self.workspace, ctx).as_ref()
                                     == Some(&key);
                             if is_visible {
@@ -1818,8 +1986,7 @@ impl OmarexController {
                     host.tailscale_status = Some(ts);
                 }
                 if host_id == LOCAL_HOST_ID {
-                    self.tailscale_action_busy = false;
-                    self.tailscale_last_error = None;
+                    self.tailscale_action = AsyncActionState::Idle;
                     self.refresh_open_settings_modals(contexts);
                 }
             }
@@ -1841,7 +2008,7 @@ impl OmarexController {
         if my_client_id.is_some() && new_owner == my_client_id {
             // Ownership just transferred to us: immediately reconcile grid size & theme!
             self.workspace.invalidate_sent_resize(key);
-            self.force_immediate_resize = true;
+            self.win.force_immediate_resize = true;
             if !self.read_only {
                 self.send_command(HostCommand::SetTheme {
                     host_id: key.host_id.clone(),
@@ -1853,8 +2020,8 @@ impl OmarexController {
         } else if new_owner.is_none() && !self.read_only {
             // Another window closed/disowned this visible block: immediately reclaim!
             self.workspace.invalidate_sent_resize(key);
-            self.force_immediate_resize = true;
-            let trigger = if self.window_focused {
+            self.win.force_immediate_resize = true;
+            let trigger = if self.win.window_focused {
                 OwnershipTrigger::ExplicitInteractOrFit
             } else {
                 OwnershipTrigger::AttachOrView
@@ -1875,17 +2042,37 @@ impl OmarexController {
             event.block_id.clone(),
         );
         let sk = SessionKey::new(key.host_id.clone(), key.session_id.clone());
-        if matches!(
-            event.kind,
-            DataStreamEventKind::LiveVtChunk { .. } | DataStreamEventKind::SnapshotChunk { .. }
-        ) {
-            self.block_activity_at.insert(key.clone(), now);
+        let stream_is_live = match self.block_transfers.get(&key).copied() {
+            Some(BlockTransferPhase::InFlight) => true,
+            Some(BlockTransferPhase::SourceClosedInFlight) => self.pane_store.contains(&key),
+            None => self.workspace.block(&key).is_some(),
+        };
+        if !stream_is_live
+            && !matches!(
+                event.kind,
+                DataStreamEventKind::Closed { .. } | DataStreamEventKind::Error { .. }
+            )
+        {
+            self.mark_stream_closed(&key);
+            return;
+        }
+        if stream_is_live
+            && matches!(
+                event.kind,
+                DataStreamEventKind::LiveVtChunk { .. } | DataStreamEventKind::SnapshotChunk { .. }
+            )
+        {
+            self.block_states
+                .entry(key.clone())
+                .or_default()
+                .last_activity_at = Some(now);
         }
 
-        match self
-            .pane_store
-            .handle_data_stream_event(event, &mut self.workspace)
-        {
+        match self.pane_store.handle_data_stream_event_if_live(
+            event,
+            &mut self.workspace,
+            stream_is_live,
+        ) {
             Ok(outcome) => {
                 let has_important_event = !outcome.terminal_events.is_empty()
                     || outcome.became_ready
@@ -1893,21 +2080,21 @@ impl OmarexController {
                     || outcome.rex_apc.is_some()
                     || outcome.stream_error.is_some();
                 if contexts.is_empty() {
-                    let is_visible =
-                        self.visible_pane_keys.is_empty() || self.visible_pane_keys.contains(&key);
+                    let is_visible = self.win.visible_pane_keys.is_empty()
+                        || self.win.visible_pane_keys.contains(&key);
                     if is_visible || has_important_event {
-                        self.needs_redraw = true;
+                        self.win.needs_redraw = true;
                     }
                 } else {
                     for ctx in contexts.iter_mut() {
-                        let is_visible = ctx.visible_pane_keys.is_empty()
-                            || ctx.visible_pane_keys.contains(&key);
+                        let is_visible = ctx.state.visible_pane_keys.is_empty()
+                            || ctx.state.visible_pane_keys.contains(&key);
                         if is_visible
                             || (has_important_event
                                 && (ctx.active_session.as_ref() == Some(&sk)
-                                    || ctx.visible_pane_keys.is_empty()))
+                                    || ctx.state.visible_pane_keys.is_empty()))
                         {
-                            ctx.needs_redraw = true;
+                            ctx.state.needs_redraw = true;
                         }
                     }
                 }
@@ -1935,25 +2122,30 @@ impl OmarexController {
                             .and_then(|hex| omarchy_theme::Rgb::from_hex(hex).ok())
                             .map(|rgb| rgb.relative_luminance() < 0.25),
                     };
-                    if self.read_only || apc_is_dark.is_some_and(|dark| dark != self.theme.is_dark)
+                    if self.read_only
+                        || apc_is_dark.is_some_and(|dark| dark != self.theme.is_dark())
                     {
                         let _ = self.pane_store.apply_theme_all(&self.theme.palette);
                     }
                 }
                 if let Some(vt_engine::RexControlApc::ChildExited { .. }) = outcome.rex_apc.as_ref()
                     && self
-                        .command_launch
-                        .as_ref()
+                        .command_launch_spec()
                         .is_none_or(|c| !c.wait_after_command)
                 {
                     if contexts.is_empty() {
-                        if self.ephemeral_session.as_ref() == Some(&sk) {
-                            self.should_exit = true;
+                        if self.win.session_lifecycle.ephemeral_session() == Some(&sk) {
+                            self.win.session_lifecycle.request_close();
+                            if let LaunchMode::EphemeralCommand { phase, .. } =
+                                &mut self.launch_mode
+                            {
+                                *phase = EphemeralSpawnPhase::ExitRequested;
+                            }
                         }
                     } else {
                         for ctx in contexts.iter_mut() {
-                            if ctx.ephemeral_session.as_ref() == Some(&sk) {
-                                ctx.close_requested = true;
+                            if ctx.state.session_lifecycle.ephemeral_session() == Some(&sk) {
+                                ctx.state.session_lifecycle.request_close();
                             }
                         }
                     }
@@ -1963,10 +2155,10 @@ impl OmarexController {
                 }
                 if !outcome.terminal_events.is_empty() {
                     let is_focused_anywhere = if contexts.is_empty() {
-                        self.window_focused && self.focused_block_key().as_ref() == Some(&key)
+                        self.win.window_focused && self.focused_block_key().as_ref() == Some(&key)
                     } else {
                         contexts.iter().any(|c| {
-                            c.window_focused
+                            c.state.window_focused
                                 && focused_block_key_for_ctx(&self.workspace, c).as_ref()
                                     == Some(&key)
                         })
@@ -1981,6 +2173,7 @@ impl OmarexController {
                 if outcome.dirty || outcome.rex_apc.is_some() {
                     if contexts.is_empty() {
                         if self
+                            .win
                             .copy_mode
                             .as_ref()
                             .is_some_and(|cm| cm.block_key == key)
@@ -1989,7 +2182,12 @@ impl OmarexController {
                         }
                     } else {
                         for ctx in contexts.iter_mut() {
-                            if ctx.copy_mode.as_ref().is_some_and(|cm| cm.block_key == key) {
+                            if ctx
+                                .state
+                                .copy_mode
+                                .as_ref()
+                                .is_some_and(|cm| cm.block_key == key)
+                            {
                                 self.with_window_context(ctx, |ctrl| {
                                     let _ = ctrl.clamp_copy_mode_to_bounds();
                                 });
@@ -1998,14 +2196,14 @@ impl OmarexController {
                     }
                 }
                 if outcome.stream_closed.is_some() {
-                    self.opened_streams.remove(&key);
+                    self.mark_stream_closed(&key);
                 }
                 if let Some(err) = outcome.stream_error {
                     tracing::warn!(block = %key.block_id, error = %err, "data stream error");
-                    // Always release `opened_streams` on stream error (and drop any non-ready
-                    // placeholder pane) so a transient failure never permanently wedges the pane
-                    // into a black screen!
-                    self.opened_streams.remove(&key);
+                    // Always transition stream to `ClosedAfterOpen` on stream error (and drop any
+                    // non-ready placeholder pane) so a transient failure never permanently wedges
+                    // the pane into a black screen!
+                    self.mark_stream_closed(&key);
                     if !self.pane_store.is_ready(&key) {
                         self.pane_store.remove_block(&key, None);
                     }
@@ -2024,7 +2222,8 @@ impl OmarexController {
         events: &[TerminalEvent],
         now: Instant,
     ) {
-        let is_focused_pane = self.window_focused && self.focused_block_key().as_ref() == Some(key);
+        let is_focused_pane =
+            self.win.window_focused && self.focused_block_key().as_ref() == Some(key);
         self.handle_terminal_events_with_focus(key, events, is_focused_pane, now);
     }
 
@@ -2043,43 +2242,37 @@ impl OmarexController {
             match ev {
                 TerminalEvent::ProgressReport { state, progress } => match state {
                     ProgressState::Remove => {
-                        self.block_osc94.remove(key);
+                        if let Some(entry) = self.block_states.get_mut(key) {
+                            entry.osc94 = None;
+                        }
                     }
                     ProgressState::Set => {
-                        self.block_osc94.insert(
-                            key.clone(),
-                            Osc94Progress {
+                        self.block_states.entry(key.clone()).or_default().osc94 =
+                            Some(Osc94Progress {
                                 state: Osc94State::Normal,
                                 percent: progress.unwrap_or(0),
-                            },
-                        );
+                            });
                     }
                     ProgressState::Error => {
-                        self.block_osc94.insert(
-                            key.clone(),
-                            Osc94Progress {
+                        self.block_states.entry(key.clone()).or_default().osc94 =
+                            Some(Osc94Progress {
                                 state: Osc94State::Error,
                                 percent: progress.unwrap_or(100),
-                            },
-                        );
+                            });
                     }
                     ProgressState::Indeterminate => {
-                        self.block_osc94.insert(
-                            key.clone(),
-                            Osc94Progress {
+                        self.block_states.entry(key.clone()).or_default().osc94 =
+                            Some(Osc94Progress {
                                 state: Osc94State::Indeterminate,
                                 percent: 0,
-                            },
-                        );
+                            });
                     }
                     ProgressState::Pause => {
-                        self.block_osc94.insert(
-                            key.clone(),
-                            Osc94Progress {
+                        self.block_states.entry(key.clone()).or_default().osc94 =
+                            Some(Osc94Progress {
                                 state: Osc94State::Paused,
                                 percent: progress.unwrap_or(0),
-                            },
-                        );
+                            });
                     }
                 },
                 TerminalEvent::DesktopNotification { title, body } => {
@@ -2107,7 +2300,10 @@ impl OmarexController {
                     }
                 }
                 TerminalEvent::ProgramStatus(report) => {
-                    self.block_activity_at.insert(key.clone(), now);
+                    self.block_states
+                        .entry(key.clone())
+                        .or_default()
+                        .last_activity_at = Some(now);
                     self.maybe_trigger_osc7501_chime(key, report.state, muted, now);
                     if self.settings.desktop_notifications
                         && matches!(
@@ -2177,10 +2373,11 @@ impl OmarexController {
             return Some(found.session_id.clone());
         }
         // 2. Last session the user actively worked in (session continuity).
-        if let Some(last_sid) = &self.settings.last_session_id
-            && host.sessions.contains_key(last_sid)
+        if let Some(last) = &self.settings.last_session
+            && last.host_id == host_id
+            && host.sessions.contains_key(&last.session_id)
         {
-            return Some(last_sid.clone());
+            return Some(last.session_id.clone());
         }
         // 3. Normal (non-T3) Rex terminal session first — Rex is a terminal multiplexer first.
         if let Some(normal_sid) = self.find_preferred_terminal_session(host_id, None) {
@@ -2200,12 +2397,22 @@ impl OmarexController {
         target: SessionKey,
         tickets: &HashMap<(String, String), String>,
     ) {
+        self.activate_session_with_nav(target, tickets, true);
+    }
+
+    pub(super) fn activate_session_with_nav(
+        &mut self,
+        target: SessionKey,
+        tickets: &HashMap<(String, String), String>,
+        record_nav: bool,
+    ) {
         let plan = self.workspace.select_session(target.clone());
         for evicted in plan.evicted_sessions {
             self.pane_store
                 .evict_session(&evicted.host_id, &evicted.session_id, None);
-            self.opened_streams
-                .retain(|k| !(k.host_id == evicted.host_id && k.session_id == evicted.session_id));
+            self.block_states.retain(|k, _| {
+                !(k.host_id == evicted.host_id && k.session_id == evicted.session_id)
+            });
             self.send_command(HostCommand::EvictSessionStreams {
                 host_id: evicted.host_id,
                 session_id: evicted.session_id,
@@ -2224,8 +2431,16 @@ impl OmarexController {
             });
         }
 
-        self.settings.last_host_id = Some(target.host_id.clone());
-        self.settings.last_session_id = Some(target.session_id.clone());
+        self.settings.last_session = Some(crate::config::SavedSessionRef {
+            host_id: target.host_id.clone(),
+            session_id: target.session_id.clone(),
+        });
+
+        if self.win.copy_mode.as_ref().is_some_and(|cm| {
+            cm.block_key.host_id != target.host_id || cm.block_key.session_id != target.session_id
+        }) {
+            self.win.copy_mode = None;
+        }
 
         let focused = self
             .workspace
@@ -2235,7 +2450,13 @@ impl OmarexController {
             .and_then(primary_block_id_of_window)
             .map(str::to_owned);
         self.ui.on_session_view_changed(focused.clone());
-        self.record_nav(target.host_id.clone(), target.session_id.clone(), focused);
+        if record_nav {
+            self.win.nav.push(NavEntry {
+                host_id: target.host_id.clone(),
+                session_id: target.session_id.clone(),
+                block_id: focused,
+            });
+        }
         let has_ticket_for_target = tickets.keys().any(|(sid, _)| sid == &target.session_id);
         if !plan.needs_attach || has_ticket_for_target {
             self.open_active_window_streams(&target, tickets);
@@ -2261,14 +2482,15 @@ impl OmarexController {
                 k.host_id == sk.host_id
                     && k.session_id == sk.session_id
                     && !live_ids.contains(&k.block_id)
-                    && !self.pending_transfer_blocks.contains(k)
+                    && !self.block_transfers.contains_key(k)
             })
             .collect();
-        for k in &self.opened_streams {
-            if k.host_id == sk.host_id
+        for (k, state) in &self.block_states {
+            if state.stream_state == BlockStreamState::Open
+                && k.host_id == sk.host_id
                 && k.session_id == sk.session_id
                 && !live_ids.contains(&k.block_id)
-                && !self.pending_transfer_blocks.contains(k)
+                && !self.block_transfers.contains_key(k)
                 && !stale.contains(k)
             {
                 stale.push(k.clone());
@@ -2277,11 +2499,10 @@ impl OmarexController {
 
         for key in stale {
             self.pane_store.remove_block(&key, None);
-            let had_stream = self.opened_streams.remove(&key);
-            self.hydrated_blocks.remove(&key);
-            self.block_activity_at.remove(&key);
-            self.block_updated_unix.remove(&key);
-            self.block_osc94.remove(&key);
+            let had_stream = self
+                .block_states
+                .remove(&key)
+                .is_some_and(|s| s.stream_state == BlockStreamState::Open);
             if had_stream {
                 self.send_command(HostCommand::CloseBlockStream {
                     host_id: key.host_id,
@@ -2302,42 +2523,71 @@ impl OmarexController {
         self.collapsed_sessions
             .remove(&(host_id.to_owned(), session_id.to_owned()));
         let wait_after = self
-            .command_launch
-            .as_ref()
+            .command_launch_spec()
             .is_some_and(|c| c.wait_after_command);
         if contexts.is_empty() {
             if self
-                .ephemeral_session
-                .as_ref()
+                .win
+                .session_lifecycle
+                .ephemeral_session()
                 .is_some_and(|sk| sk.host_id == host_id && sk.session_id == session_id)
             {
-                self.ephemeral_session = None;
-                if !wait_after {
-                    self.should_exit = true;
+                self.win.session_lifecycle.clear_ephemeral(!wait_after);
+                if !wait_after
+                    && let LaunchMode::EphemeralCommand { phase, .. } = &mut self.launch_mode
+                {
+                    *phase = EphemeralSpawnPhase::ExitRequested;
                 }
             }
-            if self.copy_mode.as_ref().is_some_and(|cm| {
+            if self.win.copy_mode.as_ref().is_some_and(|cm| {
                 cm.block_key.host_id == host_id && cm.block_key.session_id == session_id
             }) {
-                self.copy_mode = None;
+                self.win.copy_mode = None;
             }
-            self.needs_redraw = true;
+            if self
+                .win
+                .terminal_hover
+                .as_ref()
+                .is_some_and(|h| h.cell.0.host_id == host_id && h.cell.0.session_id == session_id)
+            {
+                self.win.terminal_hover = None;
+            }
+            if self
+                .win
+                .context_menu_terminal_target
+                .as_ref()
+                .is_some_and(|(k, _)| k.host_id == host_id && k.session_id == session_id)
+            {
+                self.win.context_menu_terminal_target = None;
+            }
+            self.win.needs_redraw = true;
         } else {
             for ctx in contexts.iter_mut() {
                 if ctx
-                    .ephemeral_session
-                    .as_ref()
+                    .state
+                    .session_lifecycle
+                    .ephemeral_session()
                     .is_some_and(|sk| sk.host_id == host_id && sk.session_id == session_id)
                 {
-                    ctx.ephemeral_session = None;
-                    if !wait_after {
-                        ctx.close_requested = true;
-                    }
+                    ctx.state.session_lifecycle.clear_ephemeral(!wait_after);
                 }
-                if ctx.copy_mode.as_ref().is_some_and(|cm| {
+                if ctx.state.copy_mode.as_ref().is_some_and(|cm| {
                     cm.block_key.host_id == host_id && cm.block_key.session_id == session_id
                 }) {
-                    ctx.copy_mode = None;
+                    ctx.state.copy_mode = None;
+                }
+                if ctx.state.terminal_hover.as_ref().is_some_and(|h| {
+                    h.cell.0.host_id == host_id && h.cell.0.session_id == session_id
+                }) {
+                    ctx.state.terminal_hover = None;
+                }
+                if ctx
+                    .state
+                    .context_menu_terminal_target
+                    .as_ref()
+                    .is_some_and(|(k, _)| k.host_id == host_id && k.session_id == session_id)
+                {
+                    ctx.state.context_menu_terminal_target = None;
                 }
                 if ctx
                     .active_session
@@ -2346,32 +2596,19 @@ impl OmarexController {
                 {
                     ctx.active_session = None;
                 }
-                ctx.needs_redraw = true;
+                ctx.state.needs_redraw = true;
             }
         }
-        let had_streams = self
-            .opened_streams
-            .iter()
-            .any(|k| k.host_id == host_id && k.session_id == session_id);
+        let had_streams = self.block_states.iter().any(|(k, s)| {
+            k.host_id == host_id
+                && k.session_id == session_id
+                && s.stream_state == BlockStreamState::Open
+        });
         self.pane_store.evict_session(host_id, session_id, None);
-        self.opened_streams
-            .retain(|k| !(k.host_id == host_id && k.session_id == session_id));
-        self.hydrated_blocks
-            .retain(|k| !(k.host_id == host_id && k.session_id == session_id));
-        self.block_activity_at
+        self.block_states
             .retain(|k, _| !(k.host_id == host_id && k.session_id == session_id));
-        self.block_updated_unix
+        self.block_transfers
             .retain(|k, _| !(k.host_id == host_id && k.session_id == session_id));
-        self.block_osc94
-            .retain(|k, _| !(k.host_id == host_id && k.session_id == session_id));
-        self.program_chime_state
-            .retain(|k, _| !(k.host_id == host_id && k.session_id == session_id));
-        self.ports_queried_blocks
-            .retain(|k| !(k.host_id == host_id && k.session_id == session_id));
-        self.pending_transfer_blocks
-            .retain(|k| !(k.host_id == host_id && k.session_id == session_id));
-        self.transfer_closed_source_blocks
-            .retain(|k| !(k.host_id == host_id && k.session_id == session_id));
         self.teardown_tunnels_for_session(host_id, session_id);
         if had_streams {
             self.send_command(HostCommand::EvictSessionStreams {
@@ -2416,7 +2653,7 @@ impl OmarexController {
                 self.open_active_window_streams(&sk, tickets);
                 self.maybe_hydrate_session_metadata(&sk);
                 if server_restarted {
-                    self.force_immediate_resize = true;
+                    self.win.force_immediate_resize = true;
                     if let Some(bid) = focused {
                         self.maybe_claim_ownership(
                             &BlockKey::new(sk.host_id, sk.session_id, bid),
@@ -2468,7 +2705,7 @@ impl OmarexController {
 
         for block_id in block_ids {
             let key = BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), block_id.clone());
-            if self.opened_streams.insert(key.clone()) {
+            if self.mark_stream_open(&key) {
                 let ticket = tickets
                     .get(&(sk.session_id.clone(), block_id.clone()))
                     .cloned();
@@ -2489,7 +2726,9 @@ impl OmarexController {
         let mut to_hydrate = Vec::new();
         for block_id in sess.all_block_ids() {
             let key = BlockKey::new(sk.host_id.clone(), sk.session_id.clone(), block_id.clone());
-            if self.hydrated_blocks.insert(key) {
+            let entry = self.block_states.entry(key).or_default();
+            if !entry.metadata_hydrated {
+                entry.metadata_hydrated = true;
                 to_hydrate.push(block_id);
             }
         }
@@ -2514,7 +2753,7 @@ impl OmarexController {
                 ?mode,
                 ?trigger,
                 caller = %std::panic::Location::caller(),
-                window_focused = self.window_focused,
+                window_focused = self.win.window_focused,
                 "claiming block ownership"
             );
             self.send_command(HostCommand::OwnBlock {
@@ -2536,7 +2775,7 @@ impl OmarexController {
         if self.read_only {
             return;
         }
-        if self.last_pointer_take.as_ref().is_some_and(|(k, t)| {
+        if self.win.last_pointer_take.as_ref().is_some_and(|(k, t)| {
             k == key && now.saturating_duration_since(*t) < POINTER_TAKE_THROTTLE
         }) {
             return;
@@ -2546,7 +2785,7 @@ impl OmarexController {
                 .decide_ownership(key, OwnershipTrigger::ExplicitInteractOrFit),
             OwnershipDecision::Own { .. }
         ) {
-            self.last_pointer_take = Some((key.clone(), now));
+            self.win.last_pointer_take = Some((key.clone(), now));
             self.maybe_claim_ownership(key, OwnershipTrigger::ExplicitInteractOrFit);
         }
     }
@@ -2598,21 +2837,10 @@ impl OmarexController {
             block_id: target.block_id.clone(),
         });
         self.ui.focus.focus_terminal(Some(target.block_id.clone()));
-        self.force_immediate_resize = true;
+        self.win.force_immediate_resize = true;
         let key = BlockKey::new(&target.host, &target.session_id, &target.block_id);
+        self.workspace.clear_bell(&key);
         self.maybe_claim_ownership(&key, OwnershipTrigger::ExplicitInteractOrFit);
-    }
-
-    fn record_nav(&mut self, host_id: String, session_id: String, block_id: Option<String>) {
-        let entry = (host_id, session_id, block_id);
-        if self.nav_history.get(self.nav_index) == Some(&entry) {
-            return;
-        }
-        if self.nav_index + 1 < self.nav_history.len() {
-            self.nav_history.truncate(self.nav_index + 1);
-        }
-        self.nav_history.push(entry);
-        self.nav_index = self.nav_history.len().saturating_sub(1);
     }
 
     pub(super) fn apply_clipboard_with_dedup(
@@ -2672,8 +2900,8 @@ impl OmarexController {
         muted: bool,
         now: Instant,
     ) {
-        let prev = self.program_chime_state.get(key).copied();
-        if prev.is_some_and(|(prev_state, _)| prev_state == state) {
+        let prev = self.block_states.get(key).and_then(|s| s.chime);
+        if prev.is_some_and(|tracker| tracker.last_state == state) {
             return;
         }
         let kind = match state {
@@ -2683,7 +2911,7 @@ impl OmarexController {
                 None
             }
         };
-        let last_chime_at = prev.map(|(_, t)| t);
+        let last_chime_at = prev.and_then(|tracker| tracker.last_chime_at);
         let cooldown_ok = last_chime_at
             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
         let should_play = kind.is_some()
@@ -2693,22 +2921,34 @@ impl OmarexController {
             && cooldown_ok;
 
         if should_play && let Some(chime) = kind {
-            self.program_chime_state.insert(key.clone(), (state, now));
+            self.block_states.entry(key.clone()).or_default().chime = Some(ChimeTracker {
+                last_state: state,
+                last_chime_at: Some(now),
+            });
             self.chime_dispatcher.play(chime);
         } else {
-            let ts = last_chime_at.unwrap_or_else(|| now - Duration::from_secs(10));
-            self.program_chime_state.insert(key.clone(), (state, ts));
+            self.block_states.entry(key.clone()).or_default().chime = Some(ChimeTracker {
+                last_state: state,
+                last_chime_at,
+            });
         }
     }
 
-    fn teardown_tunnels_for_block(&mut self, key: &BlockKey) {
+    fn teardown_tunnels_matching(&mut self, predicate: impl Fn(&ActiveTunnel) -> bool) {
         let mut to_stop = Vec::new();
         self.active_tunnels.retain(|t| {
-            if &t.source_block == key {
+            if predicate(t) {
+                let block_id = t.tunnel_block_id().map(str::to_owned);
+                if matches!(t.phase, TunnelPhase::Starting) {
+                    self.cancelling_tunnels.insert(
+                        t.tunnel_id,
+                        (t.source_block.host_id.clone(), t.tunnel_session_id.clone()),
+                    );
+                }
                 to_stop.push((
                     t.source_block.host_id.clone(),
                     t.tunnel_session_id.clone(),
-                    t.tunnel_block_id.clone(),
+                    block_id,
                     t.tunnel_id,
                 ));
                 false
@@ -2726,56 +2966,19 @@ impl OmarexController {
         }
     }
 
-    fn teardown_tunnels_for_host(&mut self, host_id: &str) {
-        let mut to_stop = Vec::new();
-        self.active_tunnels.retain(|t| {
-            if t.source_block.host_id == host_id {
-                to_stop.push((
-                    t.source_block.host_id.clone(),
-                    t.tunnel_session_id.clone(),
-                    t.tunnel_block_id.clone(),
-                    t.tunnel_id,
-                ));
-                false
-            } else {
-                true
-            }
-        });
-        for (hid, session_id, tunnel_block_id, tunnel_id) in to_stop {
-            self.send_command(HostCommand::StopPortTunnel {
-                host_id: hid,
-                session_id,
-                tunnel_block_id,
-                tunnel_id,
-            });
-        }
+    fn teardown_tunnels_for_block(&mut self, key: &BlockKey) {
+        self.teardown_tunnels_matching(|t| &t.source_block == key);
+    }
+
+    pub(super) fn teardown_tunnels_for_host(&mut self, host_id: &str) {
+        self.teardown_tunnels_matching(|t| t.source_block.host_id == host_id);
     }
 
     fn teardown_tunnels_for_session(&mut self, host_id: &str, session_id: &str) {
-        let mut to_stop = Vec::new();
-        self.active_tunnels.retain(|t| {
-            if t.source_block.host_id == host_id
+        self.teardown_tunnels_matching(|t| {
+            t.source_block.host_id == host_id
                 && (t.source_block.session_id == session_id || t.tunnel_session_id == session_id)
-            {
-                to_stop.push((
-                    t.source_block.host_id.clone(),
-                    t.tunnel_session_id.clone(),
-                    t.tunnel_block_id.clone(),
-                    t.tunnel_id,
-                ));
-                false
-            } else {
-                true
-            }
         });
-        for (hid, sid, tunnel_block_id, tunnel_id) in to_stop {
-            self.send_command(HostCommand::StopPortTunnel {
-                host_id: hid,
-                session_id: sid,
-                tunnel_block_id,
-                tunnel_id,
-            });
-        }
     }
 }
 

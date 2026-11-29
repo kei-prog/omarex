@@ -26,12 +26,74 @@ pub enum Osc94State {
     Paused,
 }
 
+/// Explicit OSC 9;4 progress FSM (only carries `percent` for determinate states).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc94ProgressKind {
+    Normal(u8),
+    Error(u8),
+    Paused(u8),
+    Indeterminate,
+}
+
 /// Optional OSC 9;4 progress bar rendered as a `2px` hairline below the pane header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Osc94Progress {
     pub state: Osc94State,
     /// Percentage `0..=100`.
     pub percent: u8,
+}
+
+impl Osc94Progress {
+    #[must_use]
+    pub const fn from_kind(kind: Osc94ProgressKind) -> Self {
+        match kind {
+            Osc94ProgressKind::Normal(p) => Self {
+                state: Osc94State::Normal,
+                percent: if p > 100 { 100 } else { p },
+            },
+            Osc94ProgressKind::Error(p) => Self {
+                state: Osc94State::Error,
+                percent: if p > 100 { 100 } else { p },
+            },
+            Osc94ProgressKind::Paused(p) => Self {
+                state: Osc94State::Paused,
+                percent: if p > 100 { 100 } else { p },
+            },
+            Osc94ProgressKind::Indeterminate => Self {
+                state: Osc94State::Indeterminate,
+                percent: 0,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> Osc94ProgressKind {
+        let clamped = if self.percent > 100 {
+            100
+        } else {
+            self.percent
+        };
+        match self.state {
+            Osc94State::Normal => Osc94ProgressKind::Normal(clamped),
+            Osc94State::Error => Osc94ProgressKind::Error(clamped),
+            Osc94State::Paused => Osc94ProgressKind::Paused(clamped),
+            Osc94State::Indeterminate => Osc94ProgressKind::Indeterminate,
+        }
+    }
+}
+
+/// Explicit overlay scrollbar visibility FSM (structurally enforces `total_rows > viewport_rows > 0`,
+/// `offset_rows <= max_offset`, and prevents `hovered` when hidden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarState {
+    #[default]
+    Hidden,
+    Visible {
+        total_rows: u32,
+        viewport_rows: u32,
+        offset_rows: u32,
+        hovered: bool,
+    },
 }
 
 /// Mirror of `GHOSTTY_TERMINAL_DATA_SCROLLBAR` metrics for rendering the thin overlay scrollbar.
@@ -45,12 +107,74 @@ pub struct ScrollbarMetrics {
     pub hovered: bool,
 }
 
+impl ScrollbarMetrics {
+    #[must_use]
+    pub const fn from_state(state: ScrollbarState) -> Self {
+        match state {
+            ScrollbarState::Hidden => Self {
+                total_rows: 0,
+                viewport_rows: 0,
+                offset_rows: 0,
+                visible: false,
+                hovered: false,
+            },
+            ScrollbarState::Visible {
+                total_rows,
+                viewport_rows,
+                offset_rows,
+                hovered,
+            } => {
+                let max_off = total_rows.saturating_sub(viewport_rows);
+                let clamped = if offset_rows > max_off {
+                    max_off
+                } else {
+                    offset_rows
+                };
+                Self {
+                    total_rows,
+                    viewport_rows,
+                    offset_rows: clamped,
+                    visible: total_rows > viewport_rows && viewport_rows > 0,
+                    hovered,
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn state(self) -> ScrollbarState {
+        if !self.visible || self.viewport_rows == 0 || self.total_rows <= self.viewport_rows {
+            ScrollbarState::Hidden
+        } else {
+            let max_off = self.total_rows - self.viewport_rows;
+            let offset_rows = if self.offset_rows > max_off {
+                max_off
+            } else {
+                self.offset_rows
+            };
+            ScrollbarState::Visible {
+                total_rows: self.total_rows,
+                viewport_rows: self.viewport_rows,
+                offset_rows,
+                hovered: self.hovered,
+            }
+        }
+    }
+}
+
 /// Listening TCP port badge displayed as a clickable `● :<port>` pill in pane headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortBadge {
     pub port: u16,
     pub label: Option<String>,
     pub tunneled: bool,
+}
+
+/// Explicit trust state for an OSC 7577 Program Resume record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTrust {
+    Trusted { rule: Option<String> },
+    Untrusted { reason: Option<String> },
 }
 
 /// OSC 7577 Program Resume status badge displayed in pane headers.
@@ -60,6 +184,84 @@ pub struct ResumeBadge {
     pub trusted: bool,
     pub rule: Option<String>,
     pub untrusted_reason: Option<String>,
+}
+
+impl ResumeBadge {
+    #[must_use]
+    pub fn from_trust(program: impl Into<String>, trust: ResumeTrust) -> Self {
+        match trust {
+            ResumeTrust::Trusted { rule } => Self {
+                program: program.into(),
+                trusted: true,
+                rule,
+                untrusted_reason: None,
+            },
+            ResumeTrust::Untrusted { reason } => Self {
+                program: program.into(),
+                trusted: false,
+                rule: None,
+                untrusted_reason: reason,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn trust(&self) -> ResumeTrust {
+        if self.trusted {
+            ResumeTrust::Trusted {
+                rule: self.rule.clone(),
+            }
+        } else {
+            ResumeTrust::Untrusted {
+                reason: self.untrusted_reason.clone(),
+            }
+        }
+    }
+}
+
+/// Explicit pane visual style separating standard panes from `tr3x` `/pr` floating drawers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PaneStyle {
+    #[default]
+    Standard,
+    PrDrawer {
+        subtitle: Option<String>,
+    },
+}
+
+/// Typed Vim Copy Mode badge kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyModeKind {
+    Copy,
+    Visual,
+    VisualLine,
+    VisualBlock,
+    CopySearch,
+}
+
+impl CopyModeKind {
+    #[must_use]
+    pub fn from_badge(badge: &str) -> Option<Self> {
+        match badge {
+            "COPY" => Some(Self::Copy),
+            "VISUAL" => Some(Self::Visual),
+            "V-LINE" => Some(Self::VisualLine),
+            "V-BLOCK" => Some(Self::VisualBlock),
+            "COPY /" => Some(Self::CopySearch),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "COPY",
+            Self::Visual => "VISUAL",
+            Self::VisualLine => "V-LINE",
+            Self::VisualBlock => "V-BLOCK",
+            Self::CopySearch => "COPY /",
+        }
+    }
 }
 
 /// Per-pane chrome metadata supplied for rendering tiled or floating panes.
@@ -89,6 +291,24 @@ pub struct PaneMeta {
     pub is_pr_drawer: bool,
     /// Optional PR branch/number subtitle for `tr3x` `/pr` drawer chrome.
     pub pr_subtitle: Option<String>,
+}
+
+impl PaneMeta {
+    #[must_use]
+    pub fn style(&self) -> PaneStyle {
+        if self.is_pr_drawer {
+            PaneStyle::PrDrawer {
+                subtitle: self.pr_subtitle.clone(),
+            }
+        } else {
+            PaneStyle::Standard
+        }
+    }
+
+    #[must_use]
+    pub fn copy_mode(&self) -> Option<CopyModeKind> {
+        self.copy_mode_badge.and_then(CopyModeKind::from_badge)
+    }
 }
 
 /// Visual configuration flags for pane chrome rendering.
@@ -498,20 +718,11 @@ fn render_tiled_pane(
             (geo.card_rect.w - 2.0).max(0.0),
             2.0,
         );
-        let (frac, color) = match prog.state {
-            Osc94State::Normal => (
-                f32::from(prog.percent.min(100)) / 100.0,
-                tokens.status_working,
-            ),
-            Osc94State::Error => (
-                f32::from(prog.percent.min(100)) / 100.0,
-                tokens.status_error,
-            ),
-            Osc94State::Paused => (
-                f32::from(prog.percent.min(100)) / 100.0,
-                tokens.status_blocked,
-            ),
-            Osc94State::Indeterminate => (
+        let (frac, color) = match prog.kind() {
+            Osc94ProgressKind::Normal(p) => (f32::from(p) / 100.0, tokens.status_working),
+            Osc94ProgressKind::Error(p) => (f32::from(p) / 100.0, tokens.status_error),
+            Osc94ProgressKind::Paused(p) => (f32::from(p) / 100.0, tokens.status_blocked),
+            Osc94ProgressKind::Indeterminate => (
                 0.25 + 0.55 * (0.5 + 0.5 * (anim_phase * std::f32::consts::TAU).sin()),
                 tokens.accent_primary,
             ),
@@ -1282,11 +1493,16 @@ fn render_overlay_scrollbar(
     tokens: &UiTokens,
     z: u16,
 ) {
-    if !sb.visible
-        || sb.total_rows <= sb.viewport_rows
-        || sb.viewport_rows == 0
-        || terminal_rect.h < 24.0
-    {
+    let ScrollbarState::Visible {
+        total_rows,
+        viewport_rows,
+        offset_rows,
+        hovered: sb_hovered,
+    } = sb.state()
+    else {
+        return;
+    };
+    if terminal_rect.h < 24.0 || !terminal_rect.is_finite() {
         return;
     }
     let track_target = HitTarget::PaneScrollbarTrack {
@@ -1295,7 +1511,7 @@ fn render_overlay_scrollbar(
     let thumb_target = HitTarget::PaneScrollbarThumb {
         block_id: block_id.to_owned(),
     };
-    let hovered = sb.hovered
+    let hovered = sb_hovered
         || interaction.is_hovered(&track_target)
         || interaction.is_hovered(&thumb_target)
         || interaction.is_pressed(&thumb_target);
@@ -1306,10 +1522,10 @@ fn render_overlay_scrollbar(
         track_w,
         (terminal_rect.h - 8.0).max(0.0),
     );
-    let ratio = (sb.viewport_rows as f32 / sb.total_rows as f32).clamp(0.05, 1.0);
+    let ratio = (viewport_rows as f32 / total_rows as f32).clamp(0.05, 1.0);
     let thumb_h = (track.h * ratio).max(24.0).min(track.h);
-    let max_offset = (sb.total_rows - sb.viewport_rows).max(1) as f32;
-    let frac = (sb.offset_rows as f32 / max_offset).clamp(0.0, 1.0);
+    let max_offset = (total_rows - viewport_rows).max(1) as f32;
+    let frac = (offset_rows as f32 / max_offset).clamp(0.0, 1.0);
     let thumb_y = track.y + (track.h - thumb_h) * frac;
     let thumb = RectF::new(track.x, thumb_y, track.w, thumb_h);
 

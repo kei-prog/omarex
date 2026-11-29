@@ -48,6 +48,41 @@ pub struct ShadowSpec {
     pub color: Rgba,
 }
 
+/// Validated rectangle border pairing color with strictly positive finite width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderSpec {
+    pub color: Rgba,
+    pub width: f32,
+}
+
+impl BorderSpec {
+    #[must_use]
+    pub fn new(color: Rgba, width: f32) -> Option<Self> {
+        (width.is_finite() && width > 0.0).then_some(Self { color, width })
+    }
+}
+
+/// Validated non-empty text highlight pairing UTF-8 byte ranges with a highlight color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextHighlight {
+    pub ranges: Vec<Range<usize>>,
+    pub color: Rgba,
+}
+
+impl TextHighlight {
+    #[must_use]
+    pub fn new(ranges: Vec<Range<usize>>, color: Rgba) -> Option<Self> {
+        (!ranges.is_empty()).then_some(Self { ranges, color })
+    }
+}
+
+/// Unified hovered hit target and its exact bounding rect (prevents hit/rect split).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoveredTarget {
+    pub target: HitTarget,
+    pub rect: RectF,
+}
+
 /// Single colored/styled span inside [`UiPrimitive::RichText`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextSpan {
@@ -143,6 +178,34 @@ pub enum UiPrimitive {
     PopClip,
 }
 
+impl UiPrimitive {
+    /// Returns the validated [`BorderSpec`] for a `RoundedRect` primitive when bordered.
+    #[must_use]
+    pub fn border_spec(&self) -> Option<BorderSpec> {
+        match self {
+            Self::RoundedRect {
+                border_color: Some(color),
+                border_width,
+                ..
+            } => BorderSpec::new(*color, *border_width),
+            _ => None,
+        }
+    }
+
+    /// Returns the validated [`TextHighlight`] for a `Text` primitive when highlighted.
+    #[must_use]
+    pub fn text_highlight(&self) -> Option<TextHighlight> {
+        match self {
+            Self::Text {
+                highlight_ranges,
+                highlight_color: Some(color),
+                ..
+            } => TextHighlight::new(highlight_ranges.clone(), *color),
+            _ => None,
+        }
+    }
+}
+
 /// Visual overlay for dragging a tab to reorder within a session's tab strip or sidebar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabReorderOverlay {
@@ -192,6 +255,9 @@ pub enum SettingsCategory {
 
 /// Strict keyboard focus owner preventing background `session_view_changed` events from
 /// stealing focus away from active modals, palettes, find bars, context menus, or the docked viewer.
+///
+/// Phase-2 compatibility view returned by [`FocusGuard::current`] (`crates/omarex`);
+/// prefer [`FocusOwner`] + [`FocusGuard::owner`] and [`FocusGuard::last_terminal_block`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusTarget {
     Terminal(Option<String>),
@@ -209,26 +275,131 @@ impl Default for FocusTarget {
     }
 }
 
-/// Focus guard maintaining the active `FocusTarget` and the terminal pane to restore when
-/// overlays close.
+/// Canonical keyboard focus owner (single source of truth; does NOT duplicate `last_terminal_block`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusOwner {
+    #[default]
+    Terminal,
+    Viewer,
+    ViewerSearch,
+    Modal(ModalKind),
+    FindBar,
+    SidebarFilter,
+    ContextMenu,
+}
+
+/// Snapshot of currently open chrome overlays used for strict priority-ordered focus restoration.
+///
+/// Restoration priority:
+/// `ContextMenu > Modal(k) > FindBar > SidebarFilter > ViewerSearch > Viewer > Terminal`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayFocusStack {
+    pub context_menu_open: bool,
+    pub modal: Option<ModalKind>,
+    pub find_bar_open: bool,
+    pub sidebar_filter_open: bool,
+    pub viewer_search_open: bool,
+    pub viewer_open: bool,
+}
+
+impl OverlayFocusStack {
+    /// Resolves the highest-priority open overlay, falling back to `Terminal` (or `Viewer` when
+    /// `prefer_viewer_base && self.viewer_open`).
+    #[must_use]
+    pub const fn resolve_owner(self, prefer_viewer_base: bool) -> FocusOwner {
+        if self.context_menu_open {
+            FocusOwner::ContextMenu
+        } else if let Some(kind) = self.modal {
+            FocusOwner::Modal(kind)
+        } else if self.find_bar_open {
+            FocusOwner::FindBar
+        } else if self.sidebar_filter_open {
+            FocusOwner::SidebarFilter
+        } else if self.viewer_search_open && self.viewer_open {
+            FocusOwner::ViewerSearch
+        } else if prefer_viewer_base && self.viewer_open {
+            FocusOwner::Viewer
+        } else {
+            FocusOwner::Terminal
+        }
+    }
+
+    /// Resolves the highest-priority open overlay (or `Terminal` if none are open).
+    #[must_use]
+    pub const fn highest_owner(self) -> FocusOwner {
+        self.resolve_owner(false)
+    }
+}
+
+/// Focus guard maintaining the canonical [`FocusOwner`] and single-source-of-truth
+/// `last_terminal_block`, with overlay-priority focus restoration.
 #[derive(Debug, Clone, Default)]
 pub struct FocusGuard {
-    current: FocusTarget,
     last_terminal_block: Option<String>,
+    owner: FocusOwner,
+    /// Remembers whether the user's non-overlay base pane was the docked Viewer vs Terminal,
+    /// so closing a modal/context-menu returns to whichever base pane the user was actually in.
+    viewer_was_base: bool,
+    /// Synchronized Phase-2 compatibility view for `current() -> &FocusTarget`.
+    compat_current: FocusTarget,
 }
 
 impl FocusGuard {
     #[must_use]
     pub fn new(initial_block: Option<String>) -> Self {
-        Self {
-            current: FocusTarget::Terminal(initial_block.clone()),
+        let mut g = Self {
             last_terminal_block: initial_block,
-        }
+            owner: FocusOwner::Terminal,
+            viewer_was_base: false,
+            compat_current: FocusTarget::Terminal(None),
+        };
+        g.sync_compat();
+        g
     }
 
+    fn sync_compat(&mut self) {
+        self.compat_current = match self.owner {
+            FocusOwner::Terminal => FocusTarget::Terminal(self.last_terminal_block.clone()),
+            FocusOwner::Viewer => FocusTarget::Viewer,
+            FocusOwner::ViewerSearch => FocusTarget::ViewerSearch,
+            FocusOwner::Modal(k) => FocusTarget::Modal(k),
+            FocusOwner::FindBar => FocusTarget::FindBar,
+            FocusOwner::SidebarFilter => FocusTarget::SidebarFilter,
+            FocusOwner::ContextMenu => FocusTarget::ContextMenu,
+        };
+    }
+
+    /// Returns the canonical [`FocusOwner`].
+    #[must_use]
+    pub const fn owner(&self) -> FocusOwner {
+        self.owner
+    }
+
+    /// Sets the canonical [`FocusOwner`] directly.
+    pub fn set_owner(&mut self, owner: FocusOwner) {
+        match owner {
+            FocusOwner::Terminal => self.viewer_was_base = false,
+            FocusOwner::Viewer | FocusOwner::ViewerSearch => self.viewer_was_base = true,
+            _ => {}
+        }
+        self.owner = owner;
+        self.sync_compat();
+    }
+
+    /// Restores focus to the highest-priority open overlay in `stack`, preventing a lower-priority
+    /// close (e.g. closing a context menu or find bar) from stealing focus from a still-open modal.
+    pub fn restore_for_overlays(&mut self, stack: OverlayFocusStack) {
+        if !stack.viewer_open {
+            self.viewer_was_base = false;
+        }
+        self.owner = stack.resolve_owner(self.viewer_was_base);
+        self.sync_compat();
+    }
+
+    /// Phase-2 compatibility accessor returning `&FocusTarget` (kept in lockstep with [`Self::owner`]).
     #[must_use]
     pub fn current(&self) -> &FocusTarget {
-        &self.current
+        &self.compat_current
     }
 
     #[must_use]
@@ -238,56 +409,57 @@ impl FocusGuard {
 
     /// Returns `true` when keyboard input must stay captured by UI chrome rather than the PTY.
     #[must_use]
-    pub fn is_overlay_focused(&self) -> bool {
-        !matches!(self.current, FocusTarget::Terminal(_))
+    pub const fn is_overlay_focused(&self) -> bool {
+        !matches!(self.owner, FocusOwner::Terminal)
     }
 
     /// Updates terminal focus from a background `session_view_changed` event.
     ///
-    /// **Invariant:** Never steals focus away from `Modal`, `FindBar`, `SidebarFilter`, or
-    /// `ContextMenu`. Only remembers `new_active_block` so dismissing the overlay returns there.
+    /// **Invariant:** Never steals focus away from `Modal`, `FindBar`, `SidebarFilter`,
+    /// `ContextMenu`, `Viewer`, or `ViewerSearch`. Only remembers `new_active_block` so
+    /// dismissing overlays returns there.
     pub fn on_session_view_changed(&mut self, new_active_block: Option<String>) {
-        self.last_terminal_block = new_active_block.clone();
-        if matches!(self.current, FocusTarget::Terminal(_)) {
-            self.current = FocusTarget::Terminal(new_active_block);
-        }
+        self.last_terminal_block = new_active_block;
+        self.sync_compat();
     }
 
     /// Explicitly focuses a terminal block (e.g., user clicked a pane surface).
     pub fn focus_terminal(&mut self, block_id: Option<String>) {
-        self.last_terminal_block = block_id.clone();
-        self.current = FocusTarget::Terminal(block_id);
+        self.last_terminal_block = block_id;
+        self.viewer_was_base = false;
+        self.owner = FocusOwner::Terminal;
+        self.sync_compat();
     }
 
     pub fn focus_modal(&mut self, kind: ModalKind) {
-        self.current = FocusTarget::Modal(kind);
+        self.set_owner(FocusOwner::Modal(kind));
     }
 
     pub fn focus_find_bar(&mut self) {
-        self.current = FocusTarget::FindBar;
+        self.set_owner(FocusOwner::FindBar);
     }
 
     pub fn focus_sidebar_filter(&mut self) {
-        self.current = FocusTarget::SidebarFilter;
+        self.set_owner(FocusOwner::SidebarFilter);
     }
 
     pub fn focus_context_menu(&mut self) {
-        self.current = FocusTarget::ContextMenu;
+        self.set_owner(FocusOwner::ContextMenu);
     }
 
     /// Transfers keyboard focus to the docked right-hand Viewer Pane.
     pub fn focus_viewer(&mut self) {
-        self.current = FocusTarget::Viewer;
+        self.set_owner(FocusOwner::Viewer);
     }
 
     /// Transfers keyboard focus to the in-viewer search bar (`Ctrl+F`).
     pub fn focus_viewer_search(&mut self) {
-        self.current = FocusTarget::ViewerSearch;
+        self.set_owner(FocusOwner::ViewerSearch);
     }
 
-    /// Restores keyboard focus to the last active terminal block.
+    /// Restores keyboard focus directly to the last active terminal block.
     pub fn restore_terminal(&mut self) {
-        self.current = FocusTarget::Terminal(self.last_terminal_block.clone());
+        self.set_owner(FocusOwner::Terminal);
     }
 }
 
@@ -729,15 +901,38 @@ impl UiDrawList {
         corner_radius: f32,
         shadow: Option<ShadowSpec>,
     ) {
-        if rect.is_empty() {
+        let border = border_color.and_then(|c| BorderSpec::new(c, border_width));
+        self.push_rect_bordered(rect, fill, border, corner_radius, shadow);
+    }
+
+    /// Pushes a rounded rectangle with a validated [`BorderSpec`] (structurally preventing
+    /// border color/width mismatches).
+    pub fn push_rect_bordered(
+        &mut self,
+        rect: RectF,
+        fill: Rgba,
+        border: Option<BorderSpec>,
+        corner_radius: f32,
+        shadow: Option<ShadowSpec>,
+    ) {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
+        let (border_color, border_width) = match border {
+            Some(b) if b.width.is_finite() && b.width > 0.0 => (Some(b.color), b.width),
+            _ => (None, 0.0),
+        };
+        let corner_radius = if corner_radius.is_finite() {
+            corner_radius.max(0.0)
+        } else {
+            0.0
+        };
         self.primitives.push(UiPrimitive::RoundedRect {
             rect,
             fill,
             border_color,
-            border_width: border_width.max(0.0),
-            corner_radius: corner_radius.max(0.0),
+            border_width,
+            corner_radius,
             shadow,
         });
     }
@@ -754,22 +949,9 @@ impl UiDrawList {
         align: TextAlign,
         ellipsis: bool,
     ) {
-        let text = text.into();
-        if text.is_empty() || rect.is_empty() {
-            return;
-        }
-        self.primitives.push(UiPrimitive::Text {
-            rect,
-            text,
-            color,
-            font,
-            size_px: size_px.max(1.0),
-            weight,
-            align,
-            ellipsis,
-            highlight_ranges: Vec::new(),
-            highlight_color: None,
-        });
+        self.push_text_highlighted(
+            rect, text, color, font, size_px, weight, align, ellipsis, None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -786,26 +968,56 @@ impl UiDrawList {
         highlight_ranges: Vec<Range<usize>>,
         highlight_color: Rgba,
     ) {
+        let highlight = TextHighlight::new(highlight_ranges, highlight_color);
+        self.push_text_highlighted(
+            rect, text, color, font, size_px, weight, align, ellipsis, highlight,
+        );
+    }
+
+    /// Pushes text with an optional validated [`TextHighlight`] (structurally preventing
+    /// empty ranges paired with a highlight color).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_text_highlighted(
+        &mut self,
+        rect: RectF,
+        text: impl Into<String>,
+        color: Rgba,
+        font: FontKind,
+        size_px: f32,
+        weight: FontWeight,
+        align: TextAlign,
+        ellipsis: bool,
+        highlight: Option<TextHighlight>,
+    ) {
         let text = text.into();
-        if text.is_empty() || rect.is_empty() {
+        if text.is_empty() || rect.is_empty() || !rect.is_finite() {
             return;
         }
+        let size_px = if size_px.is_finite() {
+            size_px.max(1.0)
+        } else {
+            12.0
+        };
+        let (highlight_ranges, highlight_color) = match highlight {
+            Some(hl) if !hl.ranges.is_empty() => (hl.ranges, Some(hl.color)),
+            _ => (Vec::new(), None),
+        };
         self.primitives.push(UiPrimitive::Text {
             rect,
             text,
             color,
             font,
-            size_px: size_px.max(1.0),
+            size_px,
             weight,
             align,
             ellipsis,
             highlight_ranges,
-            highlight_color: Some(highlight_color),
+            highlight_color,
         });
     }
 
     pub fn push_icon(&mut self, rect: RectF, icon: IconId, tint: Rgba) {
-        if rect.is_empty() {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
         self.primitives.push(UiPrimitive::Icon { rect, icon, tint });
@@ -820,15 +1032,26 @@ impl UiDrawList {
         line_height: f32,
         mono: bool,
     ) {
-        if rect.is_empty() || spans.iter().all(|s| s.text.is_empty()) {
+        if rect.is_empty() || !rect.is_finite() || spans.iter().all(|s| s.text.is_empty()) {
             return;
         }
+        let clip_rect = clip_rect.filter(|r| r.is_finite());
+        let font_size = if font_size.is_finite() {
+            font_size.max(1.0)
+        } else {
+            12.0
+        };
+        let line_height = if line_height.is_finite() {
+            line_height.max(1.0)
+        } else {
+            16.0
+        };
         self.primitives.push(UiPrimitive::RichText {
             rect,
             clip_rect,
             spans,
-            font_size: font_size.max(1.0),
-            line_height: line_height.max(1.0),
+            font_size,
+            line_height,
             mono,
         });
     }
@@ -841,28 +1064,52 @@ impl UiDrawList {
         track: Rgba,
         corner_radius: f32,
     ) {
-        if rect.is_empty() {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let corner_radius = if corner_radius.is_finite() {
+            corner_radius.max(0.0)
+        } else {
+            0.0
+        };
         self.primitives.push(UiPrimitive::ProgressBar {
             rect,
-            fraction: fraction.clamp(0.0, 1.0),
+            fraction,
             fill,
             track,
-            corner_radius: corner_radius.max(0.0),
+            corner_radius,
         });
     }
 
     pub fn push_clip(&mut self, rect: RectF) {
-        self.primitives.push(UiPrimitive::PushClip { rect });
+        let safe_rect = if rect.is_finite() {
+            RectF::new(rect.x, rect.y, rect.w.max(0.0), rect.h.max(0.0))
+        } else {
+            RectF::default()
+        };
+        self.primitives
+            .push(UiPrimitive::PushClip { rect: safe_rect });
     }
 
     pub fn pop_clip(&mut self) {
         self.primitives.push(UiPrimitive::PopClip);
     }
 
+    /// Executes `f` inside a guaranteed-balanced `PushClip`/`PopClip` scope.
+    pub fn with_clip<R>(&mut self, rect: RectF, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.push_clip(rect);
+        let out = f(self);
+        self.pop_clip();
+        out
+    }
+
     pub fn push_hit(&mut self, rect: RectF, target: HitTarget, z_order: u16) {
-        if rect.is_empty() {
+        if rect.is_empty() || !rect.is_finite() {
             return;
         }
         self.hits.push(HitEntry {
@@ -982,6 +1229,7 @@ impl UiDrawList {
             match prim {
                 UiPrimitive::RoundedRect {
                     rect,
+                    border_color,
                     border_width,
                     corner_radius,
                     ..
@@ -992,16 +1240,33 @@ impl UiDrawList {
                             "primitive {idx}: invalid border_width {border_width}"
                         ));
                     }
+                    if border_color.is_some() != (*border_width > 0.0) {
+                        return Err(format!(
+                            "primitive {idx}: mismatched border_color ({border_color:?}) and border_width ({border_width})"
+                        ));
+                    }
                     if !corner_radius.is_finite() || *corner_radius < 0.0 {
                         return Err(format!(
                             "primitive {idx}: invalid corner_radius {corner_radius}"
                         ));
                     }
                 }
-                UiPrimitive::Text { rect, size_px, .. } => {
+                UiPrimitive::Text {
+                    rect,
+                    size_px,
+                    highlight_ranges,
+                    highlight_color,
+                    ..
+                } => {
                     validate_rect(rect, idx)?;
                     if !size_px.is_finite() || *size_px <= 0.0 {
                         return Err(format!("primitive {idx}: invalid size_px {size_px}"));
+                    }
+                    if (!highlight_ranges.is_empty()) != highlight_color.is_some() {
+                        return Err(format!(
+                            "primitive {idx}: mismatched highlight_ranges (len={}) and highlight_color ({highlight_color:?})",
+                            highlight_ranges.len()
+                        ));
                     }
                 }
                 UiPrimitive::RichText {

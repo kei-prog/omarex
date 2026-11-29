@@ -525,21 +525,23 @@ pub fn plan_proto_remote_call(
     plan_remote_call(ClientCallRequest::from(event), connected_servers).map_err(Into::into)
 }
 
-/// Builds a wire unordered [`proto::ClientReplyRequest`] for a succeeded [`ProxyCallPlan`].
-pub fn proxy_reply_ok(
-    plan: &ProxyCallPlan,
+/// Consumes a [`ProxyCallPlan`] and builds the single unordered [`proto::ClientReplyRequest`]
+/// on remote success (linear at-most-once reply guarantee).
+pub fn into_proxy_reply_ok(
+    plan: ProxyCallPlan,
     result: serde_json::Value,
 ) -> proto::ClientReplyRequest {
-    plan.reply_ok(result).into()
+    plan.into_reply_ok(result).into()
 }
 
-/// Builds a wire unordered [`proto::ClientReplyRequest`] for a failed/timed-out [`ProxyCallPlan`].
-pub fn proxy_reply_error(
-    plan: &ProxyCallPlan,
+/// Consumes a [`ProxyCallPlan`] and builds the single unordered [`proto::ClientReplyRequest`]
+/// on remote failure or timeout (linear at-most-once reply guarantee).
+pub fn into_proxy_reply_error(
+    plan: ProxyCallPlan,
     code: &str,
     message: impl Into<String>,
 ) -> proto::ClientReplyRequest {
-    plan.reply_error(code, message).into()
+    plan.into_reply_error(code, message).into()
 }
 
 // ============================================================================
@@ -979,14 +981,10 @@ mod tests {
 
         // Forwarded sequence (`ctrl+b`, `f`) builds valid rev 24 ClientKeyRequest with `+`-joined mods.
         assert!(matches!(
-            reg.keymap_mut()
-                .resolve_key(KeyChord::new(Modifiers::CTRL, "b")),
+            reg.resolve_key(KeyChord::new(Modifiers::CTRL, "b")),
             KeyResolution::PendingSequence { .. }
         ));
-        match reg
-            .keymap_mut()
-            .resolve_key(KeyChord::new(Modifiers::NONE, "f"))
-        {
+        match reg.resolve_key(KeyChord::new(Modifiers::NONE, "f")) {
             KeyResolution::ForwardToServer { prefix, trigger } => {
                 let key_req = build_client_key_request(
                     "session:1",
@@ -1007,23 +1005,19 @@ mod tests {
         // Non-exclusive mode with `blocked: ["ctrl+shift+p"]` blocks that exact global chord
         // while still allowing other global chords (like Ctrl+Shift+B) through!
         assert!(matches!(
-            reg.keymap_mut()
-                .resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "m")),
+            reg.resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "m")),
             KeyResolution::ModeEntered { mode, .. } if mode == "triage"
         ));
         assert_eq!(
-            reg.keymap_mut()
-                .resolve_key(KeyChord::new(Modifiers::CTRL_SHIFT, "p")),
+            reg.resolve_key(KeyChord::new(Modifiers::CTRL_SHIFT, "p")),
             KeyResolution::Blocked
         );
         assert!(matches!(
-            reg.keymap_mut()
-                .resolve_key(KeyChord::new(Modifiers::CTRL_SHIFT, "b")),
+            reg.resolve_key(KeyChord::new(Modifiers::CTRL_SHIFT, "b")),
             KeyResolution::Action { action, .. } if action == "client.sidebar.toggle"
         ));
         assert_eq!(
-            reg.keymap_mut()
-                .resolve_key(KeyChord::new(Modifiers::NONE, "escape")),
+            reg.resolve_key(KeyChord::new(Modifiers::NONE, "escape")),
             KeyResolution::ModeExited
         );
     }
@@ -1060,13 +1054,18 @@ mod tests {
             ProtoPromptOutcome::Opened
         );
         let active = mgr.active_mut().expect("active prompt");
-        assert_eq!(active.items[0].parsed_icon(), Some(PromptIcon::Clock));
-        assert_eq!(active.items[1].parsed_icon(), Some(PromptIcon::Branch));
+        match active.body() {
+            crate::prompts::PromptBody::PickSingle { items, .. } => {
+                assert_eq!(items[0].parsed_icon(), Some(PromptIcon::Clock));
+                assert_eq!(items[1].parsed_icon(), Some(PromptIcon::Branch));
+            }
+            other => panic!("expected PickSingle body, got {other:?}"),
+        }
         active.set_input_text("45m");
         assert!(active.has_other_row());
 
         let reply: proto::ClientReplyRequest =
-            reply_to_proto(mgr.submit_enter().expect("custom allow_other submit"));
+            reply_to_proto(mgr.submit_enter_at(t0).expect("custom allow_other submit"));
         assert_eq!(reply.call_id, "prompt-snooze-1");
         assert_eq!(reply.result, Some(serde_json::json!({ "text": "45m" })));
         assert!(reply.error.is_none());
@@ -1098,8 +1097,8 @@ mod tests {
             ProtoPromptOutcome::Opened
         );
         mgr.active_mut().expect("multi active").move_focus(2);
-        assert!(mgr.submit_enter().is_none()); // Space/Enter toggles f3
-        let multi_reply = reply_to_proto(mgr.submit_confirm().expect("Ctrl+Enter confirm"));
+        assert!(mgr.submit_enter_at(t0).is_none()); // Space/Enter toggles f3
+        let multi_reply = reply_to_proto(mgr.submit_confirm_at(t0).expect("Ctrl+Enter confirm"));
         assert_eq!(multi_reply.call_id, "prompt-multi-2");
         assert_eq!(
             multi_reply.result,
@@ -1245,7 +1244,7 @@ mod tests {
         let plan = plan_proto_remote_call(&call_ev, &["local", "mac-studio"]).expect("proxy plan");
         assert_eq!(plan.target_server, "mac-studio");
         assert_eq!(plan.method, "session.list");
-        let ok_reply = proxy_reply_ok(&plan, serde_json::json!({ "sessions": [] }));
+        let ok_reply = into_proxy_reply_ok(plan, serde_json::json!({ "sessions": [] }));
         assert_eq!(ok_reply.call_id, "proxy-99");
         assert!(ok_reply.error.is_none());
 
