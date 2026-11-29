@@ -133,6 +133,8 @@ Run microbenchmarks yourself with `cargo run --release -p gpu-renderer --example
 | [docs/protocol-spec.md](docs/protocol-spec.md) | Rex API rev 24 control/data protocol & APC framing |
 | [docs/gui-spec.md](docs/gui-spec.md) | UI layout, typography, theme tokens, and motion spec |
 | [docs/ux-audit.md](docs/ux-audit.md) | UX review notes and interaction ergonomics |
+| [docs/formal-verification-report.md](docs/formal-verification-report.md) | Explicit state-machine refactor, `everystate` TLA+ proofs, bug fixes & metrics |
+| [`formal/`](formal) | 22 TLA+ specs (`everystate`) covering GPU, protocol, bridge, UI, theme, VT & app concurrency |
 | [`crates/rex-proto`](crates/rex-proto) | Async Rex API rev 24 client (`unix://`, `https://`, `ssh://`) & reconnect engine |
 | [`crates/vt-engine`](crates/vt-engine) | Safe `libghostty-vt` FFI, `GHOSTSNP` decoder, Kitty Graphics, selection & search |
 | [`crates/gpu-renderer`](crates/gpu-renderer) | `wgpu` Vulkan/GLES instanced renderer, dual atlas, ligatures & Powerline glyphs |

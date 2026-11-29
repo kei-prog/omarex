@@ -1,6 +1,6 @@
 pkgname=omarex
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Fast native Wayland GUI client for Rex and T3 Code on Omarchy'
 arch=('x86_64' 'aarch64')
 url='https://github.com/omarex/omarex'
