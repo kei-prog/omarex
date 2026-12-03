@@ -4512,12 +4512,56 @@ fn set_system_clipboard_text(text: &str) {
 }
 
 /// Scrubs URL embedded credentials (`scheme://user:pass@host`), sensitive query parameters
-/// (`token=`, `api_key=`, `secret=`, `password=`, `auth=`, `key=`, etc.), and `Bearer` /
-/// `Authorization` credential strings from diagnostics output (`F20`).
+/// (`token=`, `api_key=`, `secret=`, `password=`, `auth=`, `key=`, etc.), `Bearer` /
+/// `Authorization` credential strings, and PEM/OpenSSH private key blocks from diagnostics (`F20`).
 pub(crate) fn redact_diagnostics_text(input: &str) -> String {
-    let step1 = scrub_url_userinfo(input);
-    let step2 = scrub_sensitive_query_params(&step1);
-    scrub_auth_headers_and_bearer(&step2)
+    let step1 = scrub_private_key_blocks(input);
+    let step2 = scrub_url_userinfo(&step1);
+    let step3 = scrub_sensitive_query_params(&step2);
+    scrub_auth_headers_and_bearer(&step3)
+}
+
+fn scrub_private_key_blocks(s: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+
+    if !s.contains(BEGIN_PREFIX) {
+        return s.to_owned();
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(begin_pos) = rest.find(BEGIN_PREFIX) {
+        let after_begin = &rest[begin_pos..];
+        let Some(header_end_rel) = after_begin.find('\n').or(Some(after_begin.len())) else {
+            break;
+        };
+        let header_line = &after_begin[..header_end_rel];
+        if !header_line.contains(PRIVATE_KEY_MARKER) {
+            let advance = begin_pos + BEGIN_PREFIX.len();
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+            continue;
+        }
+        out.push_str(&rest[..begin_pos]);
+        out.push_str("[REDACTED PRIVATE KEY]");
+
+        // Skip through the matching `-----END ... PRIVATE KEY-----` footer if present,
+        // otherwise redact the remainder to prevent leaking a truncated key body.
+        let body_start = &after_begin[header_end_rel..];
+        if let Some(end_pos) = body_start.find(END_PREFIX) {
+            let after_end = &body_start[end_pos..];
+            if let Some(footer_marker) = after_end.find(PRIVATE_KEY_MARKER) {
+                rest = &after_end[footer_marker + PRIVATE_KEY_MARKER.len()..];
+                continue;
+            }
+        }
+        rest = "";
+        break;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_url_authority_end(ch: char) -> bool {

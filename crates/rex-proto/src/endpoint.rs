@@ -258,6 +258,28 @@ fn parse_tcp_endpoint(rest: &str, tls: bool, default_port: u16) -> Result<RexEnd
     })
 }
 
+fn validate_ssh_token(field: &str, value: &str) -> Result<(), ProtoError> {
+    if value.is_empty() {
+        return Err(ProtoError::Endpoint(format!(
+            "empty {field} in ssh:// endpoint"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(ProtoError::Endpoint(format!(
+            "invalid {field} `{value}` in ssh:// endpoint: must not start with '-'"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err(ProtoError::Endpoint(format!(
+            "invalid {field} `{value}` in ssh:// endpoint: contains forbidden characters"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_ssh_endpoint(rest: &str) -> Result<RexEndpoint, ProtoError> {
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
@@ -266,7 +288,10 @@ fn parse_ssh_endpoint(rest: &str) -> Result<RexEndpoint, ProtoError> {
         ));
     }
     let (user, host_port) = match authority.rsplit_once('@') {
-        Some((u, hp)) if !u.is_empty() => (Some(u.to_string()), hp),
+        Some((u, hp)) if !u.is_empty() => {
+            validate_ssh_token("username", u)?;
+            (Some(u.to_string()), hp)
+        }
         Some((_, _)) => {
             return Err(ProtoError::Endpoint(
                 "empty username before '@' in ssh:// endpoint".into(),
@@ -275,6 +300,7 @@ fn parse_ssh_endpoint(rest: &str) -> Result<RexEndpoint, ProtoError> {
         None => (None, authority),
     };
     let (host, port) = split_host_port(host_port)?;
+    validate_ssh_token("host", &host)?;
     Ok(RexEndpoint::Ssh { user, host, port })
 }
 
@@ -451,6 +477,10 @@ mod tests {
         assert!(RexEndpoint::parse("unix://").is_err());
         assert!(RexEndpoint::parse("ftp://example.com").is_err());
         assert!(RexEndpoint::parse("ssh://@host").is_err());
+        assert!(RexEndpoint::parse("ssh://-oProxyCommand=id").is_err());
+        assert!(RexEndpoint::parse("ssh://-oProxyCommand=id@host").is_err());
+        assert!(RexEndpoint::parse("ssh://alice@-oForwardAgent=yes").is_err());
+        assert!(RexEndpoint::parse("ssh://host with space").is_err());
         assert!(RexEndpoint::parse("http://host:notaport").is_err());
     }
 }

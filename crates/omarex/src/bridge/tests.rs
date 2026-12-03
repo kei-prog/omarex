@@ -4624,6 +4624,17 @@ fn m4_r3_f20_redacts_url_fragments_and_raw_authorization_headers() {
     assert!(bundle.contains("Authorization: Bearer [REDACTED]"));
     assert!(bundle.contains("Authorization: DPoP [REDACTED] ok"));
 
+    let key_sample = "ssh failed: -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\nnext=ok";
+    let key_redacted = redact_diagnostics_text(key_sample);
+    assert!(!key_redacted.contains("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU="));
+    assert!(key_redacted.contains("[REDACTED PRIVATE KEY]"));
+    assert!(key_redacted.contains("next=ok"));
+
+    let truncated_key = "leak: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenbody";
+    let truncated_redacted = redact_diagnostics_text(truncated_key);
+    assert!(!truncated_redacted.contains("MIIEpAIBAAKCAQEAtokenbody"));
+    assert!(truncated_redacted.contains("[REDACTED PRIVATE KEY]"));
+
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
     }
