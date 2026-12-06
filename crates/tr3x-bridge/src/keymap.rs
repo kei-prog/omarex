@@ -1187,6 +1187,8 @@ pub fn omarex_default_bindings() -> Vec<KeyBinding> {
     add(Modifiers::CTRL_ALT, "w", "client.tab.close", None);
     add(Modifiers::CTRL_ALT_SHIFT, "z", "session.undo_close", None);
     add(Modifiers::CTRL, "tab", "client.tab.next", None);
+    add(Modifiers::ALT, "j", "client.tab.next", None);
+    add(Modifiers::ALT, "k", "client.tab.previous", None);
     add(Modifiers::CTRL_SHIFT, "tab", "client.tab.previous", None);
     add(Modifiers::CTRL, "page_down", "client.tab.next", None);
     add(Modifiers::CTRL, "page_up", "client.tab.previous", None);
