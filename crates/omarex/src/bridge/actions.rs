@@ -2513,8 +2513,14 @@ impl OmarexController {
                 }
             }
             ClientCommand::NextTab => self.cycle_active_tab(1, now),
-            ClientCommand::NextTabAll => self.cycle_tab_across_sidebar(1, now),
-            ClientCommand::PrevTabAll => self.cycle_tab_across_sidebar(-1, now),
+            ClientCommand::NextTabAll { enter_mode } => {
+                self.cycle_tab_across_sidebar(1, now);
+                self.enter_key_mode_after_move(enter_mode);
+            }
+            ClientCommand::PrevTabAll { enter_mode } => {
+                self.cycle_tab_across_sidebar(-1, now);
+                self.enter_key_mode_after_move(enter_mode);
+            }
             ClientCommand::PrevTab => self.cycle_active_tab(-1, now),
             ClientCommand::GotoTab { index } => self.goto_tab_index(index, now),
             ClientCommand::MoveTab { forward } => self.move_active_tab(forward),
@@ -2813,18 +2819,7 @@ impl OmarexController {
             }
             ClientCommand::FocusNextPane => self.cycle_pane_focus(1, now),
             ClientCommand::FocusPrevPane => self.cycle_pane_focus(-1, now),
-            ClientCommand::EnterKeyMode { mode } => {
-                let hints = self.actions.enter_mode(&mode);
-                if self.actions.keymap().active_mode().is_some() {
-                    self.ui.which_key = Some(WhichKeyState {
-                        header: format!("MODE: {}", mode.to_uppercase()),
-                        exclusive: false,
-                        hints,
-                    });
-                } else {
-                    self.refresh_which_key_overlay();
-                }
-            }
+            ClientCommand::EnterKeyMode { mode } => self.enter_key_mode(&mode),
             ClientCommand::ExitKeyMode => {
                 self.actions.exit_mode();
                 self.refresh_which_key_overlay();
@@ -3092,6 +3087,31 @@ impl OmarexController {
         }
     }
 
+    fn enter_key_mode(&mut self, mode: &str) {
+        let hints = self.actions.enter_mode(mode);
+        if self.actions.keymap().active_mode().is_some() {
+            self.ui.which_key = Some(WhichKeyState {
+                header: format!("MODE: {}", mode.to_uppercase()),
+                exclusive: false,
+                hints,
+            });
+        } else {
+            self.refresh_which_key_overlay();
+        }
+    }
+
+    /// Enters `mode` after a tab move, unless it is already the active mode. The move may
+    /// have changed host, so that host's keymap is loaded first.
+    fn enter_key_mode_after_move(&mut self, mode: Option<String>) {
+        let Some(mode) = mode else {
+            return;
+        };
+        self.sync_keymap_to_active_host();
+        if self.actions.keymap().active_mode() != Some(mode.as_str()) {
+            self.enter_key_mode(&mode);
+        }
+    }
+
     /// Keeps `keymap` as `host_id`'s keymap, and loads it if that host owns the active
     /// session (or if no keymap is loaded yet).
     pub(super) fn store_host_keymap(
@@ -3099,7 +3119,13 @@ impl OmarexController {
         host_id: String,
         keymap: Box<rex_proto::types::ClientKeymapResponse>,
     ) {
-        if self.keymap_host.as_deref() == Some(host_id.as_str()) {
+        // Reload if this host's keymap is loaded, or is the local one under a remote host's.
+        let is_local = self
+            .workspace
+            .hosts
+            .get(&host_id)
+            .is_some_and(|h| h.is_local);
+        if is_local || self.keymap_host.as_deref() == Some(host_id.as_str()) {
             self.keymap_host = None;
         }
         self.host_keymaps.insert(host_id.clone(), keymap);
@@ -3128,8 +3154,26 @@ impl OmarexController {
         let Some(keymap) = self.host_keymaps.get(host_id) else {
             return;
         };
-        self.keymap_diagnostics = keymap.diagnostics.clone();
-        tr3x_bridge::apply_proto_keymap(&mut self.actions, keymap);
+        // On a remote host, this machine's own keymap stays underneath the remote one, so
+        // keys and modes from the local init.lua keep working on remote tabs. Bindings are
+        // listed top first: the remote host's win for a key both define.
+        let local_keymap = self
+            .workspace
+            .hosts
+            .values()
+            .find(|h| h.is_local && h.id != host_id)
+            .and_then(|h| self.host_keymaps.get(&h.id));
+        let mut merged = (**keymap).clone();
+        if let Some(local) = local_keymap {
+            merged.bindings.extend(local.bindings.iter().cloned());
+            for mode in &local.modes {
+                if !merged.modes.iter().any(|m| m.name == mode.name) {
+                    merged.modes.push(mode.clone());
+                }
+            }
+        }
+        self.keymap_diagnostics = merged.diagnostics.clone();
+        tr3x_bridge::apply_proto_keymap(&mut self.actions, &merged);
         self.keymap_host = Some(host_id.to_owned());
 
         if !self.initial_key_mode_entered

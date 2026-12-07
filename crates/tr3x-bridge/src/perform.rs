@@ -200,8 +200,12 @@ pub enum ClientCommand {
     NextTab,
     PrevTab,
     /// Next tab in sidebar order, crossing session and host boundaries.
-    NextTabAll,
-    PrevTabAll,
+    NextTabAll {
+        enter_mode: Option<String>,
+    },
+    PrevTabAll {
+        enter_mode: Option<String>,
+    },
     GotoTab {
         /// 1-based tab index (`-1` means last tab per Rex spec).
         index: i32,
@@ -367,11 +371,16 @@ pub fn parse_client_command(
         "pane.close" => ClientCommand::ClosePane,
         "session.undo_close" => ClientCommand::UndoClose,
         // `scope = "all"` walks every tab in the sidebar, across sessions and hosts.
+        // `enter_mode` names a key mode to enter after moving.
         "client.tab.next" if get_str("scope").as_deref() == Some("all") => {
-            ClientCommand::NextTabAll
+            ClientCommand::NextTabAll {
+                enter_mode: get_str("enter_mode"),
+            }
         }
         "client.tab.previous" if get_str("scope").as_deref() == Some("all") => {
-            ClientCommand::PrevTabAll
+            ClientCommand::PrevTabAll {
+                enter_mode: get_str("enter_mode"),
+            }
         }
         "client.tab.next" => ClientCommand::NextTab,
         "client.tab.previous" => ClientCommand::PrevTab,

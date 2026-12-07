@@ -103,7 +103,7 @@ impl OmarexController {
                 continue;
             }
             // Cell columns equal byte offsets only on ASCII lines; elsewhere test every cell.
-            let ascii = line.is_ascii().then(|| line.as_bytes());
+            let ascii = line.is_ascii().then_some(line.as_bytes());
             let mut col = 0u16;
             while col < cols {
                 let blank =
