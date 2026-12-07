@@ -327,12 +327,13 @@ pub struct KeyMode {
     pub name: String,
     #[serde(default)]
     pub exclusive: bool,
-    /// Specific key specs explicitly blocked in this mode (Go sends `null` or `[]` when empty).
+    /// Key sequences explicitly blocked in this mode, each spelled like a binding's `keys`
+    /// (Go sends `null` or `[]` when empty).
     #[serde(
         default,
         deserialize_with = "rex_proto::types::deserialize_null_default"
     )]
-    pub blocked: Vec<String>,
+    pub blocked: Vec<Vec<String>>,
 }
 
 impl KeyMode {
@@ -341,10 +342,15 @@ impl KeyMode {
         if self.blocked.is_empty() || candidate.is_empty() {
             return false;
         }
-        self.blocked.iter().any(|spec| {
-            KeyChord::parse_spec(spec)
-                .map(|(_, seq)| seq.as_slice() == candidate)
-                .unwrap_or(false)
+        self.blocked.iter().any(|keys| {
+            let mut seq = Vec::with_capacity(keys.len());
+            for raw in keys {
+                match KeyChord::parse_spec(raw) {
+                    Ok((_, chords)) => seq.extend(chords),
+                    Err(_) => return false,
+                }
+            }
+            seq.as_slice() == candidate
         })
     }
 }

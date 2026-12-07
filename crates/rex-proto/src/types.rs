@@ -1891,8 +1891,9 @@ pub struct KeymapDiagnostic {
 pub struct KeymapMode {
     pub name: String,
     pub exclusive: bool,
+    /// Each entry is one key sequence, spelled like a binding's `keys`.
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub blocked: Vec<String>,
+    pub blocked: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
