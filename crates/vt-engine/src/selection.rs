@@ -1139,11 +1139,19 @@ pub fn screen_word_motion(
 /// Extracts the OSC 8 hyperlink URI at viewport coordinate `(col, row)`, if present.
 pub fn hyperlink_at(terminal: &Terminal, col: u16, row: u32) -> Result<Option<String>, VtError> {
     let guard = terminal.inner.lock();
+    hyperlink_at_locked(guard.raw, col, row)
+}
+
+fn hyperlink_at_locked(
+    raw: ffi::GhosttyTerminal,
+    col: u16,
+    row: u32,
+) -> Result<Option<String>, VtError> {
     let mut grid_ref = ffi::GhosttyGridRef::default();
-    // SAFETY: `guard.raw` is locked for the full grid-ref lifetime.
+    // SAFETY: Caller holds `terminal.inner` lock for the full grid-ref lifetime.
     let rc = unsafe {
         ffi::ghostty_terminal_grid_ref(
-            guard.raw,
+            raw,
             ffi::GhosttyPoint::viewport(col, row),
             &raw mut grid_ref,
         )
@@ -1157,7 +1165,7 @@ pub fn hyperlink_at(terminal: &Terminal, col: u16, row: u32) -> Result<Option<St
 
     let mut stack_buf = [0u8; 512];
     let mut len: usize = 0;
-    // SAFETY: `grid_ref` is valid under `guard`.
+    // SAFETY: `grid_ref` is valid under the caller's terminal lock.
     let rc = unsafe {
         ffi::ghostty_grid_ref_hyperlink_uri(
             &raw const grid_ref,
@@ -2097,6 +2105,109 @@ pub fn viewport_text_lines(terminal: &Terminal) -> Result<Vec<String>, VtError> 
     }
 
     Ok(out)
+}
+
+/// A contiguous single-row OSC 8 hyperlink span extracted from the viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc8HyperlinkSpan {
+    pub uri: String,
+    pub span: RowCellSpan,
+}
+
+/// One-pass snapshot of all stitched logical viewport lines (with per-character cell origins)
+/// and OSC 8 hyperlink spans, captured under a single terminal lock.
+#[derive(Debug, Clone)]
+pub struct ViewportLinkSnapshot {
+    pub lines: Vec<UnwrappedLine>,
+    pub osc8_spans: Vec<Osc8HyperlinkSpan>,
+}
+
+/// Captures every visible stitched logical line (with exact cell coordinates) and resolves
+/// OSC 8 hyperlink spans for `hyperlink_cells` (`(row, col, cell_width)`) in a single lock.
+pub fn viewport_link_snapshot(
+    terminal: &Terminal,
+    hyperlink_cells: &[(u32, u16, u8)],
+) -> Result<ViewportLinkSnapshot, VtError> {
+    let guard = terminal.inner.lock();
+    let mut cols: u16 = 0;
+    let mut rows: u16 = 0;
+    // SAFETY: `guard.raw` is locked.
+    let rc_c = unsafe {
+        ffi::ghostty_terminal_get(
+            guard.raw,
+            ffi::GHOSTTY_TERMINAL_DATA_COLS,
+            (&raw mut cols).cast(),
+        )
+    };
+    let rc_r = unsafe {
+        ffi::ghostty_terminal_get(
+            guard.raw,
+            ffi::GHOSTTY_TERMINAL_DATA_ROWS,
+            (&raw mut rows).cast(),
+        )
+    };
+    if rc_c != ffi::GHOSTTY_SUCCESS || rc_r != ffi::GHOSTTY_SUCCESS || cols == 0 || rows == 0 {
+        return Ok(ViewportLinkSnapshot {
+            lines: Vec::new(),
+            osc8_spans: Vec::new(),
+        });
+    }
+
+    let mut osc8_spans: Vec<Osc8HyperlinkSpan> = Vec::new();
+    for &(row, col, width) in hyperlink_cells {
+        if row >= u32::from(rows) || col >= cols {
+            continue;
+        }
+        let Some(uri) = hyperlink_at_locked(guard.raw, col, row)? else {
+            continue;
+        };
+        if uri.trim().is_empty() {
+            continue;
+        }
+        let cell_end = col.saturating_add(u16::from(width.max(1))).min(cols);
+        if let Some(last) = osc8_spans.last_mut()
+            && last.span.row == row
+            && last.uri == uri
+            && col <= last.span.end_col
+        {
+            last.span.end_col = last.span.end_col.max(cell_end);
+        } else {
+            osc8_spans.push(Osc8HyperlinkSpan {
+                uri,
+                span: RowCellSpan {
+                    row,
+                    start_col: col,
+                    end_col: cell_end,
+                },
+            });
+        }
+    }
+
+    let mut raw_rows = Vec::with_capacity(usize::from(rows));
+    for r in 0..u32::from(rows) {
+        if let Some(parsed) = read_viewport_row(guard.raw, cols, rows, r)? {
+            raw_rows.push(parsed);
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut i = 0usize;
+    while i < raw_rows.len() {
+        let mut end = i;
+        while end + 1 < raw_rows.len()
+            && should_stitch_tui_rows(&raw_rows[end], &raw_rows[end + 1], cols)
+        {
+            end += 1;
+        }
+        if let Some((text, char_cells, _)) = stitch_row_group(&raw_rows[i..=end], None)
+            && let Some(unwrapped) = UnwrappedLine::try_new(text, 0, char_cells)
+        {
+            lines.push(unwrapped);
+        }
+        i = end + 1;
+    }
+
+    Ok(ViewportLinkSnapshot { lines, osc8_spans })
 }
 
 /// Returns the topmost Kitty image placement covering viewport cell `(col, row)`, if any.

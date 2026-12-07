@@ -35,6 +35,41 @@ use vt_engine::{
 use crate::host_manager::{DataStreamEvent, DataStreamEventKind, LOCAL_HOST_ID};
 use crate::workspace::{BlockKey, WorkspaceState};
 
+fn draw_search_match(pane: &PaneRuntime, viewport: &TerminalViewport, draw: &mut DrawList) {
+    let Some(search) = &pane.search else { return };
+    let Ok(Some((start, end))) = search.searcher.selected_match_range() else {
+        return;
+    };
+    let top = pane.last_update_snapshot.scrollbar.offset;
+    let bottom = top.saturating_add(u64::from(viewport.rows));
+    let cell = viewport.metrics;
+    draw.with_layer(gpu_renderer::layers::TERMINAL_FG, |draw| {
+        draw.with_clip(viewport.rect, |draw| {
+            for row in u64::from(start.row).max(top)..(u64::from(end.row) + 1).min(bottom) {
+                let left = if row == u64::from(start.row) {
+                    start.col
+                } else {
+                    0
+                };
+                let right = if row == u64::from(end.row) {
+                    end.col.saturating_add(1).min(viewport.cols)
+                } else {
+                    viewport.cols
+                };
+                let rect = Rect::new(
+                    viewport.rect.x + f32::from(left) * cell.cell_width,
+                    viewport.rect.y
+                        + (row - top) as f32 * cell.cell_height
+                        + viewport.scroll_offset_y,
+                    f32::from(right.saturating_sub(left)) * cell.cell_width,
+                    cell.cell_height,
+                );
+                draw.push_rect(rect, viewport.hyperlink_color.with_alpha(0.48));
+            }
+        });
+    });
+}
+
 /// Default per-tick CPU budget for background `GHOSTSNP` history & image decoding (`<= 2 ms`).
 pub const DEFAULT_BACKGROUND_SNAPSHOT_BUDGET: Duration = Duration::from_millis(2);
 
@@ -1427,6 +1462,7 @@ impl PaneStore {
         let (kitty_placements, kitty_uploads) =
             emit_kitty_placements_with_renderer(pane, &term, viewport, renderer, draw_list)?;
 
+        draw_search_match(pane, viewport, draw_list);
         if !held {
             pane.render_state.clean()?;
             pane.dirty = false;
@@ -1525,6 +1561,7 @@ impl PaneStore {
             draw_list,
         )?;
 
+        draw_search_match(pane, viewport, draw_list);
         if !held {
             pane.render_state.clean()?;
             pane.dirty = false;
@@ -1904,6 +1941,27 @@ impl PaneStore {
         Ok(vt_engine::viewport_text_lines(term)?)
     }
 
+    /// Captures all visible stitched logical lines (with cell spans) and OSC 8 hyperlink spans
+    /// for `key` in a single pass without disturbing the pane's incremental render cache.
+    pub fn viewport_link_snapshot(
+        &mut self,
+        key: &BlockKey,
+    ) -> Result<vt_engine::ViewportLinkSnapshot, PaneStoreError> {
+        let pane = self.ready_pane_mut(key)?;
+        let term = pane
+            .terminal()
+            .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))?
+            .clone();
+        let hyperlink_cells = if pane.has_rendered_once && !pane.dirty {
+            pane.render_state.viewport_hyperlink_cells()?
+        } else {
+            let mut scratch = RenderState::new()?;
+            scratch.start_update(&term, Overscan::default())?.finish()?;
+            scratch.viewport_hyperlink_cells()?
+        };
+        Ok(vt_engine::viewport_link_snapshot(&term, &hyperlink_cells)?)
+    }
+
     /// Returns the topmost Kitty image placement covering viewport cell `(col, row)`, if any.
     pub fn kitty_placement_at(
         &self,
@@ -2135,6 +2193,10 @@ impl PaneStore {
         active.searcher.set_needle(needle)?;
         if !needle.is_empty() {
             active.searcher.run()?;
+            if active.searcher.selected_index()?.is_none() && active.searcher.select_next()? {
+                pane.scroll_accum_px = 0.0;
+                pane.scroll_inertia = ScrollInertia::Idle;
+            }
         }
         let status = active.searcher.status()?;
         let total_matches = active.searcher.total_matches()?;
@@ -2180,6 +2242,11 @@ impl PaneStore {
             pane.dirty = true;
         }
         Ok(moved)
+    }
+
+    pub fn search_position(&self, key: &BlockKey) -> Option<(usize, Option<usize>)> {
+        let search = &self.panes.get(key)?.search.as_ref()?.searcher;
+        Some((search.total_matches().ok()?, search.selected_index().ok()?))
     }
 
     /// Closes the pane's active search session and frees its native searcher handle.
@@ -3490,7 +3557,31 @@ mod tests {
             .search_query(&key, "needle-token")
             .expect("search_query");
         assert_eq!(summary.total_matches, 60);
-        assert!(store.search_next(&key).expect("search_next"));
+        assert_eq!(summary.selected_index, Some(0));
+        for index in 1..40 {
+            assert!(store.search_next(&key).expect("search_next"));
+            assert_eq!(store.search_position(&key), Some((60, Some(index))));
+        }
+        let (start, _) = store
+            .search_selected_match_screen_range(&key)
+            .unwrap()
+            .unwrap();
+        let sb = store.scrollbar(&key).unwrap();
+        assert!((sb.offset..sb.offset + sb.len).contains(&u64::from(start.row)));
+        assert!(store.search_prev(&key).unwrap());
+        assert_eq!(store.search_position(&key), Some((60, Some(38))));
+        store
+            .render_pane(
+                &key,
+                &vp,
+                Overscan::default(),
+                &mut renderer,
+                &mut draw_list,
+            )
+            .unwrap();
+        let mut highlight = DrawList::new(960, 540, 1.0);
+        draw_search_match(&store.panes[&key], &vp, &mut highlight);
+        assert!(!highlight.finish().layers.is_empty());
         store.search_close(&key);
 
         // 10. Evicting the session cleans up its Kitty Graphics textures from ImageTextureCache!

@@ -1065,7 +1065,7 @@ fn open_uri_detached(uri: &str) -> std::io::Result<()> {
     }
 }
 
-fn looks_like_remote_file_path(path: &str) -> bool {
+pub(super) fn looks_like_remote_file_path(path: &str) -> bool {
     if path.starts_with('/')
         || path.starts_with("~/")
         || path.starts_with("./")

@@ -38,13 +38,13 @@ pub use input::{
     should_bypass_mouse_reporting,
 };
 pub use selection::{
-    CharCellOrigin, GesturePhase, RowCellSpan, ScreenPoint, SearchPhase, SearchScroll,
-    SearchStatus, SelectionAutoscroll, SelectionBehavior, SelectionGeometry, SelectionGesture,
-    SelectionMode, TerminalSearch, UnwrappedLine, ViewportMatch, WordMotion, clear_selection,
-    hyperlink_at, kitty_placement_at, logical_line_at, logical_line_with_tui_unwrap_at,
-    screen_first_non_blank_col, screen_line_end_col, screen_row_bounds, screen_word_motion,
-    select_all, select_line, select_range, select_word, selection_text, viewport_row_span_is_blank,
-    viewport_text_lines,
+    CharCellOrigin, GesturePhase, Osc8HyperlinkSpan, RowCellSpan, ScreenPoint, SearchPhase,
+    SearchScroll, SearchStatus, SelectionAutoscroll, SelectionBehavior, SelectionGeometry,
+    SelectionGesture, SelectionMode, TerminalSearch, UnwrappedLine, ViewportLinkSnapshot,
+    ViewportMatch, WordMotion, clear_selection, hyperlink_at, kitty_placement_at, logical_line_at,
+    logical_line_with_tui_unwrap_at, screen_first_non_blank_col, screen_line_end_col,
+    screen_row_bounds, screen_word_motion, select_all, select_line, select_range, select_word,
+    selection_text, viewport_link_snapshot, viewport_row_span_is_blank, viewport_text_lines,
 };
 pub use snapshot::{BackgroundStep, SnapshotDecoder, SnapshotFeedStatus};
 
@@ -3191,6 +3191,68 @@ impl RenderState {
         Ok(())
     }
 
+    /// Returns `(viewport_row, col, cell_width)` for every visible cell carrying an OSC 8
+    /// hyperlink flag. Scans only packed 64-bit `GhosttyCell` bits without decoding styles or
+    /// graphemes.
+    pub fn viewport_hyperlink_cells(&mut self) -> Result<Vec<(u32, u16, u8)>, VtError> {
+        let rows = i32::from(self.ready_meta()?.rows);
+        if rows <= 0 {
+            return Ok(Vec::new());
+        }
+        self.populate_row_iterator()?;
+        let mut out = Vec::new();
+        // SAFETY: `self.row_iter` was just populated from `self.raw` in `Ready` phase.
+        while unsafe { ffi::ghostty_render_state_row_iterator_next(self.row_iter) } {
+            let mut viewport_y: i32 = 0;
+            let mut cells_view = ffi::GhosttyCellsView {
+                ptr: ptr::null(),
+                len: 0,
+            };
+            // SAFETY: `self.row_iter` is positioned on a valid row.
+            let rc_cells = unsafe {
+                let _ = ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y,
+                    (&raw mut viewport_y).cast(),
+                );
+                ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                    (&raw mut cells_view).cast(),
+                )
+            };
+            if rc_cells != ffi::GHOSTTY_SUCCESS
+                || viewport_y < 0
+                || viewport_y >= rows
+                || cells_view.ptr.is_null()
+                || cells_view.len == 0
+            {
+                continue;
+            }
+            // SAFETY: `cells_view` is borrowed from `self.raw` while unmutated.
+            let raw_cells = unsafe { std::slice::from_raw_parts(cells_view.ptr, cells_view.len) };
+            let row = viewport_y as u32;
+            for (col_idx, &raw_cell) in raw_cells.iter().enumerate() {
+                if !ffi::cell_has_hyperlink(raw_cell) {
+                    continue;
+                }
+                let wide = ffi::cell_wide(raw_cell);
+                if wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL {
+                    continue;
+                }
+                let width = if wide == ffi::GHOSTTY_CELL_WIDE_WIDE {
+                    2
+                } else {
+                    1
+                };
+                if let Ok(col) = u16::try_from(col_idx) {
+                    out.push((row, col, width));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Samples a fullscreen TUI program background color (`!= default_bg`) from viewport border
     /// cells after `end_update()`.
     ///
@@ -4582,6 +4644,56 @@ mod tests {
         assert_eq!(
             encode_color_scheme_report(ColorScheme::Dark).unwrap(),
             b"\x1b[?997;1n"
+        );
+    }
+
+    #[test]
+    fn viewport_link_snapshot_captures_osc8_and_lines_after_blanks() {
+        let term = Terminal::new(80, 12, TerminalConfig::default()).unwrap();
+        term.write(
+            b"Top https://top.example\r\n\
+              \r\n\
+              \r\n\
+              \r\n\
+              Visit \x1b]8;;https://superlogical.com/rex\x1b\\Rex Docs\x1b]8;;\x1b\\ now\r\n\
+              \r\n\
+              \r\n\
+              Bottom https://bottom.example",
+        );
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl_cells = rs.viewport_hyperlink_cells().unwrap();
+        let snap = viewport_link_snapshot(&term, &hl_cells).unwrap();
+
+        assert_eq!(snap.osc8_spans.len(), 1);
+        assert_eq!(snap.osc8_spans[0].uri, "https://superlogical.com/rex");
+        assert_eq!(
+            snap.osc8_spans[0].span,
+            RowCellSpan {
+                row: 4,
+                start_col: 6,
+                end_col: 14,
+            }
+        );
+
+        let bottom = snap
+            .lines
+            .iter()
+            .find(|l| l.text().contains("https://bottom.example"))
+            .expect("bottom line after blank rows must be present");
+        let start = bottom.text().find("https://bottom.example").unwrap();
+        let spans = bottom.cell_spans_for_char_range(start..start + "https://bottom.example".len());
+        assert_eq!(
+            spans,
+            vec![RowCellSpan {
+                row: 7,
+                start_col: 7,
+                end_col: 29,
+            }]
         );
     }
 

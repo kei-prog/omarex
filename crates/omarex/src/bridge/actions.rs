@@ -794,7 +794,13 @@ impl OmarexController {
                 {
                     self.ui.viewer.next_search_match();
                 } else if let Some(key) = self.focused_block_key() {
-                    let _ = self.pane_store.search_next(&key);
+                    if self.pane_store.search_next(&key).unwrap_or(false)
+                        && let Some((total, index)) = self.pane_store.search_position(&key)
+                    {
+                        let summary =
+                            find_match_summary(self.ui.find_bar.input.text(), total, index);
+                        self.ui.find_bar.set_match_summary(summary);
+                    }
                 }
             }
 
@@ -806,7 +812,13 @@ impl OmarexController {
                 {
                     self.ui.viewer.prev_search_match();
                 } else if let Some(key) = self.focused_block_key() {
-                    let _ = self.pane_store.search_prev(&key);
+                    if self.pane_store.search_prev(&key).unwrap_or(false)
+                        && let Some((total, index)) = self.pane_store.search_position(&key)
+                    {
+                        let summary =
+                            find_match_summary(self.ui.find_bar.input.text(), total, index);
+                        self.ui.find_bar.set_match_summary(summary);
+                    }
                 }
             }
 

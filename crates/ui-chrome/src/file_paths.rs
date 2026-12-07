@@ -3,6 +3,7 @@
 //! Replaces `orex`'s expensive per-mouseover `QRegularExpression` scanning with a single-pass
 //! byte-slice scanner over the hovered wrapped line.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1222,6 +1223,380 @@ pub fn detect_link_at_char_col(
     None
 }
 
+fn detected_path_to_link(line_text: &str, hit: DetectedFilePath<'_>) -> DetectedLink {
+    let raw_span = &line_text[hit.byte_span.clone()];
+    let parsed = if raw_span.starts_with("file://") {
+        parse_file_uri(raw_span).unwrap_or(ParsedFilePath {
+            path: percent_decode(hit.path),
+            line: hit.line,
+            end_line: None,
+            column: hit.column,
+        })
+    } else {
+        let (_base, line, end_line, col, _) = split_path_and_location_with_hash(raw_span);
+        ParsedFilePath {
+            path: hit.path.to_owned(),
+            line: line.or(hit.line),
+            end_line,
+            column: col.or(hit.column),
+        }
+    };
+    let target = classify_path(&parsed.path, parsed.line, parsed.end_line, parsed.column);
+    DetectedLink {
+        target,
+        display_text: raw_span.to_owned(),
+        char_span: hit.char_span,
+    }
+}
+
+fn register_viewport_basename(map: &mut HashMap<String, String>, decoded_path: &str) {
+    let Some(base) = Path::new(decoded_path).file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if base.is_empty() {
+        return;
+    }
+    let is_preferred = decoded_path.starts_with('/') || decoded_path.starts_with("~/");
+    match map.get(base) {
+        None => {
+            map.insert(base.to_owned(), decoded_path.to_owned());
+        }
+        Some(existing)
+            if is_preferred && !(existing.starts_with('/') || existing.starts_with("~/")) =>
+        {
+            map.insert(base.to_owned(), decoded_path.to_owned());
+        }
+        _ => {}
+    }
+}
+
+fn detect_unquoted_path_in_token(
+    line_text: &str,
+    trimmed_start: usize,
+    trimmed_end: usize,
+    hover_byte: usize,
+) -> Option<DetectedFilePath<'_>> {
+    if trimmed_start >= trimmed_end || hover_byte < trimmed_start || hover_byte >= trimmed_end {
+        return None;
+    }
+    let token = &line_text[trimmed_start..trimmed_end];
+    if let Some(hit) = detect_file_uri_token(line_text, trimmed_start, trimmed_end, hover_byte) {
+        return Some(hit);
+    }
+    if looks_like_url(token) {
+        return None;
+    }
+
+    let (token_start, token) = if let Some(eq_pos) = token.find('=') {
+        let rhs_start = trimmed_start + eq_pos + 1;
+        if hover_byte >= rhs_start && rhs_start < trimmed_end {
+            let (s, e) = strip_wrappers(line_text, rhs_start, trimmed_end);
+            if s < e && hover_byte >= s && hover_byte < e {
+                (s, &line_text[s..e])
+            } else {
+                (trimmed_start, token)
+            }
+        } else {
+            (trimmed_start, token)
+        }
+    } else {
+        (trimmed_start, token)
+    };
+    let token_end = token_start + token.len();
+
+    if let Some(hit) = detect_file_uri_token(line_text, token_start, token_end, hover_byte) {
+        return Some(hit);
+    }
+    if looks_like_url(token) {
+        return None;
+    }
+
+    let (path_slice, line, column, link_len) = split_path_and_location(token);
+    if !is_plausible_path(path_slice) {
+        return None;
+    }
+
+    let final_end = (token_start + link_len).min(token_end);
+    if hover_byte < token_start || hover_byte >= final_end {
+        return None;
+    }
+
+    let char_start = line_text[..token_start].chars().count();
+    let char_len = line_text[token_start..final_end].chars().count();
+    Some(DetectedFilePath {
+        path: path_slice,
+        line,
+        column,
+        byte_span: token_start..final_end,
+        char_span: char_start..(char_start + char_len),
+    })
+}
+
+fn detect_url_in_trimmed_token(tok: &str) -> Option<&str> {
+    let lower = tok.get(..8).unwrap_or(tok);
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.eq_ignore_ascii_case("https://")
+        || tok
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        let host_part = tok.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        if !host_part.is_empty() && !host_part.starts_with('/') {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn detect_bare_filename_in_token(
+    line_text: &str,
+    trimmed_start: usize,
+    trimmed_end: usize,
+    hover_byte: usize,
+) -> Option<DetectedFilePath<'_>> {
+    if trimmed_start >= trimmed_end || hover_byte < trimmed_start || hover_byte >= trimmed_end {
+        return None;
+    }
+    let tok = &line_text[trimmed_start..trimmed_end];
+    if looks_like_url(tok) || tok.contains('/') {
+        return None;
+    }
+
+    let (token_start, token) = if let Some(eq_pos) = tok.find('=') {
+        let rhs_start = trimmed_start + eq_pos + 1;
+        if hover_byte >= rhs_start && rhs_start < trimmed_end {
+            let (s, e) = strip_wrappers(line_text, rhs_start, trimmed_end);
+            if s < e && hover_byte >= s && hover_byte < e {
+                (s, &line_text[s..e])
+            } else {
+                (trimmed_start, tok)
+            }
+        } else {
+            (trimmed_start, tok)
+        }
+    } else {
+        (trimmed_start, tok)
+    };
+    let token_end = token_start + token.len();
+
+    let (base, line, _end_line, column, link_len) = split_path_and_location_with_hash(token);
+    if !is_plausible_bare_filename(base) {
+        return None;
+    }
+
+    let final_end = (token_start + link_len).min(token_end);
+    if hover_byte < token_start || hover_byte >= final_end {
+        return None;
+    }
+
+    let char_start = line_text[..token_start].chars().count();
+    let char_len = line_text[token_start..final_end].chars().count();
+    Some(DetectedFilePath {
+        path: base,
+        line,
+        column,
+        byte_span: token_start..final_end,
+        char_span: char_start..(char_start + char_len),
+    })
+}
+
+struct PendingBareLink<'a> {
+    line_idx: usize,
+    base: &'a str,
+    raw_span: &'a str,
+    line: Option<u32>,
+    column: Option<u32>,
+    char_span: Range<usize>,
+}
+
+/// Scans every line in `lines` in a single token pass and returns all detected links per line
+/// (URLs, thread deep links, quoted/unquoted file paths, `file://` URIs, and bare filenames
+/// resolved against visible paths or `cwd`).
+#[must_use]
+pub fn detect_all_links_in_lines(lines: &[&str], cwd: Option<&Path>) -> Vec<Vec<DetectedLink>> {
+    let mut results: Vec<Vec<DetectedLink>> = (0..lines.len()).map(|_| Vec::new()).collect();
+    let mut viewport_basenames: HashMap<String, String> = HashMap::new();
+    let mut pending_bare: Vec<PendingBareLink<'_>> = Vec::new();
+
+    for (line_idx, &line_text) in lines.iter().enumerate() {
+        let bytes = line_text.as_bytes();
+        let len = bytes.len();
+        let mut pos = 0usize;
+
+        while pos < len {
+            let b = bytes[pos];
+            if matches!(b, b'\'' | b'"' | b'`') {
+                // Fast check for quoted path containing spaces (e.g. `'/tmp/my clip.mp4'`).
+                let mut close = None;
+                let mut j = pos + 1;
+                while j < len {
+                    let bj = bytes[j];
+                    if bj == b'\n' || bj == b'\r' {
+                        break;
+                    }
+                    if bj == b {
+                        close = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close_idx) = close {
+                    let inner_start = pos + 1;
+                    if inner_start < close_idx
+                        && bytes[inner_start..close_idx].contains(&b' ')
+                        && let Some(hit) = detect_quoted_path_at_byte(line_text, inner_start)
+                    {
+                        let decoded = if line_text[hit.byte_span.clone()].starts_with("file://") {
+                            percent_decode(hit.path)
+                        } else {
+                            hit.path.to_owned()
+                        };
+                        register_viewport_basename(&mut viewport_basenames, &decoded);
+                        results[line_idx].push(detected_path_to_link(line_text, hit));
+                        pos = close_idx + 1;
+                        continue;
+                    }
+                }
+                pos += 1;
+                continue;
+            }
+
+            if is_hard_delimiter(b) {
+                pos += 1;
+                continue;
+            }
+
+            let tok_start = pos;
+            while pos < len && !is_hard_delimiter(bytes[pos]) {
+                pos += 1;
+            }
+            let tok_end = pos;
+
+            let (trimmed_start, trimmed_end) = strip_wrappers(line_text, tok_start, tok_end);
+            if trimmed_start >= trimmed_end {
+                continue;
+            }
+            let tok = &line_text[trimmed_start..trimmed_end];
+
+            // 1. Explicit path or `file://` URI (also checks RHS of `key=value` if needed).
+            let mut explicit_hit =
+                detect_unquoted_path_in_token(line_text, trimmed_start, trimmed_end, trimmed_start);
+            let eq_rhs_probe = tok.find('=').and_then(|eq_pos| {
+                let rhs = trimmed_start + eq_pos + 1;
+                if rhs < trimmed_end {
+                    let (s, e) = strip_wrappers(line_text, rhs, trimmed_end);
+                    (s < e).then_some(s)
+                } else {
+                    None
+                }
+            });
+            if explicit_hit.is_none()
+                && let Some(rhs_probe) = eq_rhs_probe
+            {
+                explicit_hit =
+                    detect_unquoted_path_in_token(line_text, trimmed_start, trimmed_end, rhs_probe);
+            }
+            if let Some(hit) = explicit_hit {
+                let decoded = if line_text[hit.byte_span.clone()].starts_with("file://") {
+                    percent_decode(hit.path)
+                } else {
+                    hit.path.to_owned()
+                };
+                register_viewport_basename(&mut viewport_basenames, &decoded);
+                results[line_idx].push(detected_path_to_link(line_text, hit));
+                continue;
+            }
+
+            // 2. `t3-thread://` or `t3code://` deep link.
+            if is_thread_uri(tok) {
+                let char_start = line_text[..trimmed_start].chars().count();
+                let char_len = tok.chars().count();
+                results[line_idx].push(DetectedLink {
+                    target: ResolvedTarget::ThreadLink {
+                        uri: tok.to_owned(),
+                    },
+                    display_text: tok.to_owned(),
+                    char_span: char_start..(char_start + char_len),
+                });
+                continue;
+            }
+
+            // 3. `http://` or `https://` URL.
+            if let Some(url) = detect_url_in_trimmed_token(tok) {
+                let char_start = line_text[..trimmed_start].chars().count();
+                let char_len = url.chars().count();
+                results[line_idx].push(DetectedLink {
+                    target: ResolvedTarget::ExternalUrl {
+                        url: url.to_owned(),
+                    },
+                    display_text: url.to_owned(),
+                    char_span: char_start..(char_start + char_len),
+                });
+                continue;
+            }
+
+            // 4. Bare filename candidate (resolved once every explicit path is indexed).
+            let mut bare_hit =
+                detect_bare_filename_in_token(line_text, trimmed_start, trimmed_end, trimmed_start);
+            if bare_hit.is_none()
+                && let Some(rhs_probe) = eq_rhs_probe
+            {
+                bare_hit =
+                    detect_bare_filename_in_token(line_text, trimmed_start, trimmed_end, rhs_probe);
+            }
+            if let Some(bare) = bare_hit {
+                pending_bare.push(PendingBareLink {
+                    line_idx,
+                    base: bare.path,
+                    raw_span: &line_text[bare.byte_span.clone()],
+                    line: bare.line,
+                    column: bare.column,
+                    char_span: bare.char_span,
+                });
+            }
+        }
+    }
+
+    if !pending_bare.is_empty() {
+        let mut cwd_cache: HashMap<&str, Option<String>> = HashMap::new();
+        let mut touched_lines: Vec<bool> = vec![false; lines.len()];
+        for bare in pending_bare {
+            let target_name = Path::new(bare.base)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(bare.base);
+            let resolved_path = viewport_basenames.get(target_name).cloned().or_else(|| {
+                let dir = cwd?;
+                cwd_cache
+                    .entry(bare.base)
+                    .or_insert_with(|| {
+                        resolve_bare_filename_in_cwd(bare.base, dir)
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .clone()
+            });
+            if let Some(full_path) = resolved_path {
+                let (_, _, end_line, _, _) = split_path_and_location_with_hash(bare.raw_span);
+                let target = classify_path(&full_path, bare.line, end_line, bare.column);
+                results[bare.line_idx].push(DetectedLink {
+                    target,
+                    display_text: bare.raw_span.to_owned(),
+                    char_span: bare.char_span,
+                });
+                touched_lines[bare.line_idx] = true;
+            }
+        }
+        for (idx, touched) in touched_lines.into_iter().enumerate() {
+            if touched {
+                results[idx].sort_by_key(|l| l.char_span.start);
+            }
+        }
+    }
+
+    results
+}
+
 fn token_around_char_col(line_text: &str, hover_char_col: usize) -> Option<(&str, Range<usize>)> {
     let hover_byte = char_col_to_byte(line_text, hover_char_col)?;
     token_around_byte(line_text, hover_byte)
@@ -1515,5 +1890,83 @@ mod tests {
                 uri: "t3-thread://v2/env-1234/thread-5678".into(),
             }
         );
+    }
+
+    #[test]
+    fn detect_all_links_in_lines_covers_urls_paths_quoted_and_bare() {
+        let lines = [
+            "Open https://example.com/a and '/tmp/my clips/demo.mp4' or --cfg=/etc/hosts",
+            "See demo.mp4 and t3-thread://v2/e/t and 日本語 src/lib.rs:42",
+        ];
+        let detected = detect_all_links_in_lines(&lines, None);
+        assert_eq!(detected.len(), 2);
+
+        let line0: Vec<_> = detected[0]
+            .iter()
+            .map(|l| (l.display_text.as_str(), l.target.clone()))
+            .collect();
+        assert_eq!(
+            line0,
+            vec![
+                (
+                    "https://example.com/a",
+                    ResolvedTarget::ExternalUrl {
+                        url: "https://example.com/a".into(),
+                    }
+                ),
+                (
+                    "/tmp/my clips/demo.mp4",
+                    ResolvedTarget::Video {
+                        path: "/tmp/my clips/demo.mp4".into(),
+                    }
+                ),
+                (
+                    "/etc/hosts",
+                    ResolvedTarget::OtherFile {
+                        path: "/etc/hosts".into(),
+                    }
+                ),
+            ]
+        );
+
+        let line1: Vec<_> = detected[1]
+            .iter()
+            .map(|l| (l.display_text.as_str(), l.target.clone()))
+            .collect();
+        assert_eq!(
+            line1,
+            vec![
+                (
+                    "demo.mp4",
+                    ResolvedTarget::Video {
+                        path: "/tmp/my clips/demo.mp4".into(),
+                    }
+                ),
+                (
+                    "t3-thread://v2/e/t",
+                    ResolvedTarget::ThreadLink {
+                        uri: "t3-thread://v2/e/t".into(),
+                    }
+                ),
+                (
+                    "src/lib.rs:42",
+                    ResolvedTarget::TextCode {
+                        path: "src/lib.rs".into(),
+                        line: Some(42),
+                        end_line: None,
+                        col: None,
+                    }
+                ),
+            ]
+        );
+
+        // Verify Unicode char_span matches the actual substring on line 1.
+        let src_link = &detected[1][2];
+        let slice: String = lines[1]
+            .chars()
+            .skip(src_link.char_span.start)
+            .take(src_link.char_span.len())
+            .collect();
+        assert_eq!(slice, "src/lib.rs:42");
     }
 }

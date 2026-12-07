@@ -37,10 +37,11 @@ pub use drawer::{
 };
 pub use file_paths::{
     DetectedFilePath, DetectedLink, FileLocation, ParsedFilePath, ResolvedTarget, TargetKind,
-    classify_extension, classify_path, classify_uri, detect_at_byte_offset, detect_at_char_col,
-    detect_bare_filename_at_char_col, detect_link_at_char_col, detect_thread_uri_at_char_col,
-    detect_url_at_char_col, is_thread_uri, parse_file_uri, parse_path_with_location,
-    percent_decode, resolve_bare_filename_in_cwd, resolve_bare_filename_in_viewport,
+    classify_extension, classify_path, classify_uri, detect_all_links_in_lines,
+    detect_at_byte_offset, detect_at_char_col, detect_bare_filename_at_char_col,
+    detect_link_at_char_col, detect_thread_uri_at_char_col, detect_url_at_char_col, is_thread_uri,
+    parse_file_uri, parse_path_with_location, percent_decode, resolve_bare_filename_in_cwd,
+    resolve_bare_filename_in_viewport,
 };
 pub use icons::IconId;
 pub use layout::{

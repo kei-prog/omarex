@@ -1,13 +1,15 @@
 //! Keyboard link hints: label every URL and file path visible in the focused pane, then open
 //! (or copy) the one whose label is typed. Reuses the pointer hover/click link detection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gpu_renderer::{Color, DrawList, FontWeight, Rect, TextRun, layers};
-use ui_chrome::RectF;
+use ui_chrome::{RectF, ResolvedTarget, classify_uri, detect_all_links_in_lines};
 use vt_engine::RowCellSpan;
 
+use super::viewer::looks_like_remote_file_path;
 use super::*;
 
 /// Keys used for hint labels, home row first.
@@ -85,56 +87,176 @@ impl OmarexController {
         self.win.needs_redraw = true;
     }
 
-    /// Walks the pane's visible cells and returns each distinct link once, in reading order.
+    /// Scans the pane's visible viewport in one pass and returns each distinct link once, in
+    /// reading order (top-to-bottom, left-to-right).
     fn collect_visible_links(
-        &self,
+        &mut self,
         key: &BlockKey,
     ) -> Vec<(HoveredTerminalTarget, Vec<RowCellSpan>)> {
-        let Some((cols, rows)) = self.pane_store.size(key) else {
+        let Ok(snapshot) = self.pane_store.viewport_link_snapshot(key) else {
             return Vec::new();
         };
-        let lines = self.pane_store.viewport_text_lines(key).unwrap_or_default();
-        let mut found = Vec::new();
+
+        let is_local = self.is_block_local(key);
+        let block_pwd = self
+            .workspace
+            .block(key)
+            .and_then(|b| b.pwd.as_deref())
+            .and_then(normalize_osc7_pwd)
+            .or_else(|| {
+                self.pane_store
+                    .pwd(key)
+                    .as_deref()
+                    .and_then(normalize_osc7_pwd)
+            });
+        let cwd_path = if is_local {
+            block_pwd
+                .as_deref()
+                .or(self.default_working_dir.as_deref())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+
+        let mut exists_cache: HashMap<PathBuf, bool> = HashMap::new();
+        let mut found: Vec<(HoveredTerminalTarget, Vec<RowCellSpan>)> = Vec::new();
         let mut covered: HashSet<(u32, u16)> = HashSet::new();
 
-        for row in 0..u32::from(rows) {
-            let line = lines.get(row as usize).map(String::as_str).unwrap_or("");
-            if line.trim().is_empty() {
+        // 1. Explicit OSC 8 hyperlinks always take priority over plain text on the same cells.
+        for osc8 in &snapshot.osc8_spans {
+            let trimmed = osc8.uri.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            // Cell columns equal byte offsets only on ASCII lines; elsewhere test every cell.
-            let ascii = line.is_ascii().then_some(line.as_bytes());
-            let mut col = 0u16;
-            while col < cols {
-                let blank =
-                    ascii.is_some_and(|b| b.get(usize::from(col)).is_none_or(|c| *c == b' '));
-                if blank || covered.contains(&(row, col)) {
-                    col += 1;
+            let classified = classify_uri(trimmed);
+            let target = match &classified {
+                ResolvedTarget::ThreadLink { uri } => {
+                    Some(HoveredTerminalTarget::ThreadLink(uri.clone()))
+                }
+                ResolvedTarget::ExternalUrl { url } => {
+                    Some(HoveredTerminalTarget::Url(url.clone()))
+                }
+                _ => {
+                    if let Some(raw_path) = classified.path() {
+                        let line = classified.line();
+                        let column = classified.col();
+                        if is_local {
+                            self.resolve_local_file_path(raw_path, block_pwd.as_deref())
+                                .filter(|resolved| {
+                                    *exists_cache
+                                        .entry(resolved.clone())
+                                        .or_insert_with(|| resolved.exists())
+                                })
+                                .map(|resolved| HoveredTerminalTarget::LocalFile {
+                                    resolved_path: resolved,
+                                    display_path: raw_path.to_owned(),
+                                    target: classified.clone(),
+                                    line,
+                                    column,
+                                    is_osc8: true,
+                                })
+                        } else {
+                            Some(HoveredTerminalTarget::RemoteFile {
+                                remote_path: raw_path.to_owned(),
+                                target: classified.clone(),
+                                line,
+                                column,
+                                is_osc8: true,
+                            })
+                        }
+                    } else if trimmed.contains("://") {
+                        Some(HoveredTerminalTarget::Url(trimmed.to_owned()))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(target) = target {
+                for c in osc8.span.start_col..osc8.span.end_col {
+                    covered.insert((osc8.span.row, c));
+                }
+                found.push((target, vec![osc8.span]));
+            }
+        }
+
+        // 2. Plain text URLs, thread deep links, file paths, and bare filenames in one token pass.
+        let line_strs: Vec<&str> = snapshot
+            .lines
+            .iter()
+            .map(vt_engine::UnwrappedLine::text)
+            .collect();
+        let detected_per_line = detect_all_links_in_lines(&line_strs, cwd_path.as_deref());
+
+        for (unwrapped, links) in snapshot.lines.iter().zip(detected_per_line) {
+            for link in links {
+                let spans = unwrapped.cell_spans_for_char_range(link.char_span);
+                if spans.is_empty() {
                     continue;
                 }
-                match self.resolve_terminal_target(key, col, row) {
-                    Some((target, spans))
-                        if !spans.is_empty()
-                            && !matches!(target, HoveredTerminalTarget::KittyImage { .. }) =>
-                    {
-                        for span in &spans {
-                            for c in span.start_col..span.end_col {
-                                covered.insert((span.row, c));
-                            }
-                        }
-                        let next = spans
-                            .iter()
-                            .filter(|s| s.row == row)
-                            .map(|s| s.end_col)
-                            .max()
-                            .unwrap_or(col);
-                        col = next.max(col + 1);
-                        found.push((target, spans));
+                let overlaps_covered = spans.iter().any(|span| {
+                    (span.start_col..span.end_col).any(|c| covered.contains(&(span.row, c)))
+                });
+                if overlaps_covered {
+                    continue;
+                }
+                let target = match &link.target {
+                    ResolvedTarget::ThreadLink { uri } => {
+                        Some(HoveredTerminalTarget::ThreadLink(uri.clone()))
                     }
-                    _ => col += 1,
+                    ResolvedTarget::ExternalUrl { url } => {
+                        Some(HoveredTerminalTarget::Url(url.clone()))
+                    }
+                    _ => {
+                        if let Some(raw_path) = link.target.path().map(str::to_owned) {
+                            let line = link.target.line();
+                            let column = link.target.col();
+                            if is_local {
+                                self.resolve_local_file_path(&raw_path, block_pwd.as_deref())
+                                    .filter(|resolved| {
+                                        *exists_cache
+                                            .entry(resolved.clone())
+                                            .or_insert_with(|| resolved.exists())
+                                    })
+                                    .map(|resolved| HoveredTerminalTarget::LocalFile {
+                                        resolved_path: resolved,
+                                        display_path: raw_path,
+                                        target: link.target,
+                                        line,
+                                        column,
+                                        is_osc8: false,
+                                    })
+                            } else if looks_like_remote_file_path(&raw_path) {
+                                Some(HoveredTerminalTarget::RemoteFile {
+                                    remote_path: raw_path,
+                                    target: link.target,
+                                    line,
+                                    column,
+                                    is_osc8: false,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(target) = target {
+                    for span in &spans {
+                        for c in span.start_col..span.end_col {
+                            covered.insert((span.row, c));
+                        }
+                    }
+                    found.push((target, spans));
                 }
             }
         }
+
+        found.sort_by_key(|(_, spans)| {
+            spans
+                .first()
+                .map_or((u32::MAX, u16::MAX), |s| (s.row, s.start_col))
+        });
         found
     }
 
