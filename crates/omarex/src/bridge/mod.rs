@@ -1078,6 +1078,8 @@ pub struct OmarexController {
     pub(super) host_keymaps: HashMap<String, Box<rex_proto::types::ClientKeymapResponse>>,
     /// Host whose keymap is currently loaded into `actions`.
     pub(super) keymap_host: Option<String>,
+    /// Set once `settings.initial_key_mode` has been entered, so it happens only at startup.
+    pub(super) initial_key_mode_entered: bool,
     chime_dispatcher: ChimeDispatcher,
     pub(super) shared_settings_gen: u64,
     pub(super) shared_modal_snapshot_gen: u64,
@@ -1185,6 +1187,7 @@ impl OmarexController {
             keymap_diagnostics: Vec::new(),
             host_keymaps: HashMap::new(),
             keymap_host: None,
+            initial_key_mode_entered: false,
             chime_dispatcher: ChimeDispatcher::new(),
             shared_settings_gen: 0,
             shared_modal_snapshot_gen: 0,

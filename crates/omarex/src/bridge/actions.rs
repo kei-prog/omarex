@@ -2510,6 +2510,8 @@ impl OmarexController {
                 }
             }
             ClientCommand::NextTab => self.cycle_active_tab(1, now),
+            ClientCommand::NextTabAll => self.cycle_tab_across_sidebar(1, now),
+            ClientCommand::PrevTabAll => self.cycle_tab_across_sidebar(-1, now),
             ClientCommand::PrevTab => self.cycle_active_tab(-1, now),
             ClientCommand::GotoTab { index } => self.goto_tab_index(index, now),
             ClientCommand::MoveTab { forward } => self.move_active_tab(forward),
@@ -2938,6 +2940,62 @@ impl OmarexController {
         }
     }
 
+    /// Selects the next/previous tab in sidebar order, crossing session and host boundaries.
+    /// Tabs hidden inside a collapsed host or session are skipped. A session whose tabs are
+    /// not loaded yet counts as one stop: selecting it opens the session.
+    fn cycle_tab_across_sidebar(&mut self, delta: isize, now: Instant) {
+        let frame = self.build_ui_frame_input(now);
+        let mut stops: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut current = None;
+        for host in frame.hosts.iter().filter(|h| !h.collapsed) {
+            for session in host.sessions.iter().filter(|s| !s.collapsed) {
+                let in_active_session = host.host_id == frame.active_host_id
+                    && session.session_id == frame.active_session_id;
+                if session.tabs.is_empty() {
+                    if in_active_session {
+                        current = Some(stops.len());
+                    }
+                    stops.push((host.host_id.clone(), session.session_id.clone(), None));
+                    continue;
+                }
+                for tab in &session.tabs {
+                    if in_active_session && tab.active {
+                        current = Some(stops.len());
+                    }
+                    stops.push((
+                        host.host_id.clone(),
+                        session.session_id.clone(),
+                        Some(tab.window_id.clone()),
+                    ));
+                }
+            }
+        }
+        if stops.is_empty() {
+            return;
+        }
+        let next = match current {
+            Some(cur) => (cur as isize + delta).rem_euclid(stops.len() as isize) as usize,
+            None if delta >= 0 => 0,
+            None => stops.len() - 1,
+        };
+        if current == Some(next) {
+            return;
+        }
+        match stops.swap_remove(next) {
+            (host_id, session_id, Some(window_id)) => self.dispatch_ui_action(
+                UiAction::SelectTab {
+                    host_id,
+                    session_id,
+                    window_id,
+                },
+                now,
+            ),
+            (host_id, session_id, None) => {
+                self.activate_session(SessionKey::new(host_id, session_id), &HashMap::new());
+            }
+        }
+    }
+
     fn goto_tab_index(&mut self, index: i32, now: Instant) {
         let Some(sk) = self.workspace.active_session.clone() else {
             return;
@@ -3070,6 +3128,14 @@ impl OmarexController {
         self.keymap_diagnostics = keymap.diagnostics.clone();
         tr3x_bridge::apply_proto_keymap(&mut self.actions, keymap);
         self.keymap_host = Some(host_id.to_owned());
+
+        if !self.initial_key_mode_entered
+            && let Some(mode) = self.settings.initial_key_mode.clone()
+            && self.actions.keymap().is_known_mode(&mode)
+        {
+            self.initial_key_mode_entered = true;
+            self.actions.enter_mode(&mode);
+        }
     }
 
     pub(super) fn refresh_which_key_overlay(&mut self) {

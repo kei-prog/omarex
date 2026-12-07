@@ -199,6 +199,9 @@ pub enum ClientCommand {
     UndoClose,
     NextTab,
     PrevTab,
+    /// Next tab in sidebar order, crossing session and host boundaries.
+    NextTabAll,
+    PrevTabAll,
     GotoTab {
         /// 1-based tab index (`-1` means last tab per Rex spec).
         index: i32,
@@ -359,6 +362,13 @@ pub fn parse_client_command(
         "client.tab.close" => ClientCommand::CloseTab,
         "pane.close" => ClientCommand::ClosePane,
         "session.undo_close" => ClientCommand::UndoClose,
+        // `scope = "all"` walks every tab in the sidebar, across sessions and hosts.
+        "client.tab.next" if get_str("scope").as_deref() == Some("all") => {
+            ClientCommand::NextTabAll
+        }
+        "client.tab.previous" if get_str("scope").as_deref() == Some("all") => {
+            ClientCommand::PrevTabAll
+        }
         "client.tab.next" => ClientCommand::NextTab,
         "client.tab.previous" => ClientCommand::PrevTab,
         "client.tab.goto" => {
