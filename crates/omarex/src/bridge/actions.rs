@@ -3031,6 +3031,47 @@ impl OmarexController {
         }
     }
 
+    /// Keeps `keymap` as `host_id`'s keymap, and loads it if that host owns the active
+    /// session (or if no keymap is loaded yet).
+    pub(super) fn store_host_keymap(
+        &mut self,
+        host_id: String,
+        keymap: Box<rex_proto::types::ClientKeymapResponse>,
+    ) {
+        if self.keymap_host.as_deref() == Some(host_id.as_str()) {
+            self.keymap_host = None;
+        }
+        self.host_keymaps.insert(host_id.clone(), keymap);
+        self.sync_keymap_to_active_host();
+        if self.keymap_host.is_none() && self.workspace.active_session.is_none() {
+            self.load_host_keymap(&host_id);
+        }
+    }
+
+    /// Loads the keymap of the active session's host, if another host's is loaded.
+    pub(super) fn sync_keymap_to_active_host(&mut self) {
+        let Some(host_id) = self
+            .workspace
+            .active_session
+            .as_ref()
+            .map(|sk| sk.host_id.clone())
+        else {
+            return;
+        };
+        if self.keymap_host.as_deref() != Some(host_id.as_str()) {
+            self.load_host_keymap(&host_id);
+        }
+    }
+
+    fn load_host_keymap(&mut self, host_id: &str) {
+        let Some(keymap) = self.host_keymaps.get(host_id) else {
+            return;
+        };
+        self.keymap_diagnostics = keymap.diagnostics.clone();
+        tr3x_bridge::apply_proto_keymap(&mut self.actions, keymap);
+        self.keymap_host = Some(host_id.to_owned());
+    }
+
     pub(super) fn refresh_which_key_overlay(&mut self) {
         let mode = self.actions.keymap().active_mode().map(str::to_owned);
         let pending = self.actions.keymap().pending_sequence().to_vec();

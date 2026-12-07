@@ -1073,6 +1073,11 @@ pub struct OmarexController {
     pub frame_times_us: VecDeque<u32>,
     pub last_frame_stats: Option<FrameStats>,
     pub keymap_diagnostics: Vec<KeymapDiagnostic>,
+    /// Latest `client.keymap` answer from each connected host. Each host has its own
+    /// `init.lua`, so only the active session's host decides what the keys do.
+    pub(super) host_keymaps: HashMap<String, Box<rex_proto::types::ClientKeymapResponse>>,
+    /// Host whose keymap is currently loaded into `actions`.
+    pub(super) keymap_host: Option<String>,
     chime_dispatcher: ChimeDispatcher,
     pub(super) shared_settings_gen: u64,
     pub(super) shared_modal_snapshot_gen: u64,
@@ -1178,6 +1183,8 @@ impl OmarexController {
             frame_times_us: VecDeque::with_capacity(120),
             last_frame_stats: None,
             keymap_diagnostics: Vec::new(),
+            host_keymaps: HashMap::new(),
+            keymap_host: None,
             chime_dispatcher: ChimeDispatcher::new(),
             shared_settings_gen: 0,
             shared_modal_snapshot_gen: 0,

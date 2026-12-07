@@ -110,6 +110,7 @@ impl OmarexController {
 
         // Keymap resolution applies on key press (non-composing).
         if input.pressed && !input.composing {
+            self.sync_keymap_to_active_host();
             let chord = KeyChord::new(input.mods, &input.canonical_key);
             match self.actions.resolve_key(chord) {
                 KeyResolution::Action { action, args, .. } => {

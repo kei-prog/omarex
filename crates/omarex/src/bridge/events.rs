@@ -11,7 +11,7 @@ use rex_proto::types::{
     SessionSummary, TerminalPortsResponse,
 };
 use tr3x_bridge::{
-    ProtoPromptOutcome, apply_proto_keymap, build_proto_keymap_request,
+    ProtoPromptOutcome, build_proto_keymap_request,
     dispatch_proto_queued_actions, handle_proto_perform_request, into_proxy_reply_error,
     keymap_changed_needs_refresh, on_proto_prompt_ended, on_proto_prompt_requested,
     plan_proto_remote_call,
@@ -925,9 +925,10 @@ impl OmarexController {
                     self.win.metadata_hydrated_count.saturating_add(updated);
             }
 
-            RuntimeEvent::KeymapUpdated { keymap, .. } => {
-                self.keymap_diagnostics = keymap.diagnostics.clone();
-                apply_proto_keymap(&mut self.actions, &keymap);
+            RuntimeEvent::KeymapUpdated {
+                host_id, keymap, ..
+            } => {
+                self.store_host_keymap(host_id, keymap);
                 if contexts.is_empty() {
                     self.refresh_which_key_overlay();
                 } else {
