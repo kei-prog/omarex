@@ -6,7 +6,7 @@
 --   Ctrl+Esc     back to navigation mode
 --   Alt+J/Alt+K  move from inside the terminal, and land in navigation mode
 --   Ctrl+Tab / Ctrl+Shift+Tab  next / previous tab across sessions and hosts (without changing mode)
---   f / Shift+F  link hints: open / copy a URL or file path shown in the pane
+--   f / Shift+F (nav), Alt+F / Alt+Shift+F (normal)  link hints: open / copy a URL or file path
 --
 -- To start in this mode, add "initial_key_mode": "nav" to ~/.config/omarex/settings.json.
 
@@ -17,6 +17,8 @@ rex.bind("alt+j", "client.tab.next", { scope = "all", enter_mode = "nav" })
 rex.bind("alt+k", "client.tab.previous", { scope = "all", enter_mode = "nav" })
 rex.bind("ctrl+tab", "client.tab.next", { scope = "all" })
 rex.bind("ctrl+shift+tab", "client.tab.previous", { scope = "all" })
+rex.bind("alt+f", "pane.hints")
+rex.bind("alt+shift+f", "pane.hints", { action = "copy" })
 
 rex.bind("nav/j", "client.tab.next", { scope = "all" })
 rex.bind("nav/k", "client.tab.previous", { scope = "all" })

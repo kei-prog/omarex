@@ -3166,24 +3166,16 @@ impl OmarexController {
         let Some(keymap) = self.host_keymaps.get(host_id) else {
             return;
         };
-        // On a remote host, this machine's own keymap stays underneath the remote one, so
-        // keys and modes from the local init.lua keep working on remote tabs. Bindings are
-        // listed top first: the remote host's win for a key both define.
         let local_keymap = self
             .workspace
             .hosts
             .values()
             .find(|h| h.is_local && h.id != host_id)
             .and_then(|h| self.host_keymaps.get(&h.id));
-        let mut merged = (**keymap).clone();
-        if let Some(local) = local_keymap {
-            merged.bindings.extend(local.bindings.iter().cloned());
-            for mode in &local.modes {
-                if !merged.modes.iter().any(|m| m.name == mode.name) {
-                    merged.modes.push(mode.clone());
-                }
-            }
-        }
+        let merged = match local_keymap {
+            Some(local) => merge_remote_and_local_keymap(keymap, local),
+            None => (**keymap).clone(),
+        };
         self.keymap_diagnostics = merged.diagnostics.clone();
         tr3x_bridge::apply_proto_keymap(&mut self.actions, &merged);
         self.keymap_host = Some(host_id.to_owned());
@@ -3774,5 +3766,117 @@ impl OmarexController {
             remote_host: host,
             remote_port: port,
         });
+    }
+}
+
+/// Merges a remote host's `client.keymap` with this machine's local keymap in 3 layers
+/// (listed top first, first binding per key wins):
+///   1. Remote host's explicit bindings (`source != "default"`)
+///   2. Local host's explicit bindings (`source != "default"`)
+///   3. Default bindings (remote then local)
+///
+/// This keeps the remote host's `init.lua` on top when both define a key, while preventing
+/// the remote host's built-in defaults (e.g. `ctrl+tab` without `scope = "all"`) from
+/// shadowing keys overridden in the local `init.lua`.
+fn merge_remote_and_local_keymap(
+    remote: &rex_proto::types::ClientKeymapResponse,
+    local: &rex_proto::types::ClientKeymapResponse,
+) -> rex_proto::types::ClientKeymapResponse {
+    let is_default = |b: &rex_proto::types::KeyBinding| {
+        b.source.as_deref() == Some(tr3x_bridge::OMAREX_DEFAULT_KEYMAP_LAYER)
+    };
+    let mut merged = remote.clone();
+    let mut layered = Vec::with_capacity(remote.bindings.len() + local.bindings.len());
+    layered.extend(remote.bindings.iter().filter(|b| !is_default(b)).cloned());
+    layered.extend(local.bindings.iter().filter(|b| !is_default(b)).cloned());
+    layered.extend(remote.bindings.iter().filter(|b| is_default(b)).cloned());
+    layered.extend(local.bindings.iter().filter(|b| is_default(b)).cloned());
+    merged.bindings = layered;
+    for mode in &local.modes {
+        if !merged.modes.iter().any(|m| m.name == mode.name) {
+            merged.modes.push(mode.clone());
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod keymap_merge_tests {
+    use super::merge_remote_and_local_keymap;
+    use rex_proto::types::{ClientKeymapResponse, KeyBinding, KeymapConfigInfo};
+    use tr3x_bridge::{ActionRegistry, KeyChord, KeyResolution, KeymapOptions, Modifiers};
+
+    fn config_info(hash: &str) -> KeymapConfigInfo {
+        KeymapConfigInfo {
+            path: "init.lua".to_owned(),
+            exists: true,
+            generation: 1,
+            instance_id: "inst".to_owned(),
+            hash: hash.to_owned(),
+        }
+    }
+
+    fn binding(key: &str, action: &str, args: Option<serde_json::Value>, source: &str) -> KeyBinding {
+        KeyBinding {
+            keys: vec![key.to_owned()],
+            action: action.to_owned(),
+            args,
+            source: Some(source.to_owned()),
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn local_init_lua_beats_remote_default_but_yields_to_remote_init_lua() {
+        let remote = ClientKeymapResponse {
+            bindings: vec![
+                binding("ctrl+k", "remote.custom", None, "init.lua:5"),
+                binding("ctrl+tab", "client.tab.next", None, "default"),
+                binding("ctrl+w", "client.close", None, "default"),
+            ],
+            diagnostics: Vec::new(),
+            actions: Vec::new(),
+            modes: Vec::new(),
+            config: config_info("remote-hash"),
+        };
+        let local = ClientKeymapResponse {
+            bindings: vec![
+                binding("ctrl+k", "local.custom", None, "init.lua:2"),
+                binding(
+                    "ctrl+tab",
+                    "client.tab.next",
+                    Some(serde_json::json!({ "scope": "all" })),
+                    "init.lua:18",
+                ),
+                binding("ctrl+tab", "client.tab.next", None, "default"),
+            ],
+            diagnostics: Vec::new(),
+            actions: Vec::new(),
+            modes: Vec::new(),
+            config: config_info("local-hash"),
+        };
+
+        let merged = merge_remote_and_local_keymap(&remote, &local);
+        let mut reg = ActionRegistry::new(KeymapOptions::default());
+        tr3x_bridge::apply_proto_keymap(&mut reg, &merged);
+
+        // Local init.lua override wins over remote default.
+        match reg.resolve_key(KeyChord::new(Modifiers::CTRL, "tab")) {
+            KeyResolution::Action { action, args, .. } => {
+                assert_eq!(action, "client.tab.next");
+                assert_eq!(args, Some(serde_json::json!({ "scope": "all" })));
+            }
+            other => panic!("expected ctrl+tab action, got {other:?}"),
+        }
+        // Remote init.lua still wins over local init.lua.
+        match reg.resolve_key(KeyChord::new(Modifiers::CTRL, "k")) {
+            KeyResolution::Action { action, .. } => assert_eq!(action, "remote.custom"),
+            other => panic!("expected remote.custom, got {other:?}"),
+        }
+        // Untouched remote default stays active.
+        match reg.resolve_key(KeyChord::new(Modifiers::CTRL, "w")) {
+            KeyResolution::Action { action, .. } => assert_eq!(action, "client.close"),
+            other => panic!("expected client.close, got {other:?}"),
+        }
     }
 }
