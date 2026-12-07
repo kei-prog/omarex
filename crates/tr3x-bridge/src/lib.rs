@@ -805,6 +805,41 @@ mod tests {
     }
 
     #[test]
+    fn keymap_config_binding_wins_over_echoed_client_default_for_same_key() {
+        // Real `client.keymap` answer shape: the config file's binding first, then the
+        // default this client sent in its own request, both for `ctrl+tab`.
+        let mut engine = KeymapEngine::default();
+        let resp = ClientKeymapResponse {
+            bindings: vec![
+                WireKeyBinding {
+                    keys: vec!["ctrl+tab".to_owned()],
+                    action: "nav_down".to_owned(),
+                    args: None,
+                    mode: None,
+                    source: Some("init.lua:36".to_owned()),
+                },
+                WireKeyBinding {
+                    keys: vec!["ctrl+tab".to_owned()],
+                    action: "client.tab.next".to_owned(),
+                    args: None,
+                    mode: None,
+                    source: Some("default".to_owned()),
+                },
+            ],
+            actions: vec![],
+            modes: vec![],
+            diagnostics: vec![],
+            config: KeymapConfigMeta::default(),
+        };
+        engine.apply_server_keymap(&resp);
+
+        assert!(matches!(
+            engine.resolve_key(KeyChord::new(Modifiers::CTRL, "tab")),
+            KeyResolution::Action { action, .. } if action == "nav_down"
+        ));
+    }
+
+    #[test]
     fn keymap_handles_sequences_which_key_and_exclusive_modes() {
         let mut engine = KeymapEngine::default();
         let resp = ClientKeymapResponse {

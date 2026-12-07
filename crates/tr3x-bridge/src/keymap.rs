@@ -711,10 +711,17 @@ impl KeymapEngine {
                 .insert(mode.name.to_ascii_lowercase(), mode.clone());
         }
 
-        let mut parsed = Vec::with_capacity(response.bindings.len());
+        // The server lists each key's stack top first (config file above the defaults this
+        // client sent), so the first binding seen for a key is the one that applies.
+        let mut parsed: Vec<KeyBinding> = Vec::with_capacity(response.bindings.len());
+        let mut seen: HashSet<(Option<String>, Vec<KeyChord>)> = HashSet::new();
         for wire in &response.bindings {
             match parse_wire_binding(wire) {
-                Ok(binding) => parsed.push(binding),
+                Ok(binding) => {
+                    if seen.insert((binding.mode.clone(), binding.keys.clone())) {
+                        parsed.push(binding);
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         action = %wire.action,
