@@ -946,7 +946,7 @@ mod tests {
                 { "name": "com.superlogical.terminal.write", "kind": "block", "args": { "type": "object" } }
             ],
             "modes": [
-                { "name": "triage", "exclusive": false, "blocked": ["ctrl+shift+p"] },
+                { "name": "triage", "exclusive": false, "blocked": [["ctrl+shift+p"], ["ctrl+b", "x"]] },
                 { "name": "empty_mode", "exclusive": false, "blocked": null }
             ],
             "config": {
@@ -1002,7 +1002,7 @@ mod tests {
             other => panic!("expected ForwardToServer, got {other:?}"),
         }
 
-        // Non-exclusive mode with `blocked: ["ctrl+shift+p"]` blocks that exact global chord
+        // Non-exclusive mode with `blocked: [["ctrl+shift+p"], ...]` blocks that exact global chord
         // while still allowing other global chords (like Ctrl+Shift+B) through!
         assert!(matches!(
             reg.resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "m")),
