@@ -108,6 +108,16 @@ impl OmarexController {
             return;
         }
 
+        if let Some(hint_key) = self.win.link_hints.as_ref().map(|h| h.block_key.clone()) {
+            if self.focused_block_key().as_ref() == Some(&hint_key) {
+                if input.pressed && !input.composing {
+                    self.handle_link_hint_key(input, now);
+                }
+                return;
+            }
+            self.win.link_hints = None;
+        }
+
         // Keymap resolution applies on key press (non-composing).
         if input.pressed && !input.composing {
             self.sync_keymap_to_active_host();

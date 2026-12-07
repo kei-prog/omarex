@@ -589,6 +589,12 @@ pub fn builtin_client_actions() -> Vec<ActionEntry> {
             "vim scrollback yank",
         ),
         (
+            "pane.hints",
+            "Link Hints",
+            "Edit",
+            "url path open copy keyboard label",
+        ),
+        (
             "pane.go_to_directory",
             "Go to Directory…",
             "Navigation",

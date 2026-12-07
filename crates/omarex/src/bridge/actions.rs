@@ -2336,6 +2336,9 @@ impl OmarexController {
             ClientCommand::EnterCopyMode => {
                 self.enter_copy_mode();
             }
+            ClientCommand::LinkHints { copy } => {
+                self.start_link_hints(copy, now);
+            }
             ClientCommand::InsertPath => {
                 self.open_file_picker(FilePickerPurpose::InsertPath);
             }

@@ -222,6 +222,10 @@ pub enum ClientCommand {
     MinimizeAllFloating,
     BalancePanes,
     EnterCopyMode,
+    /// Label every visible URL / file path in the focused pane; `copy` copies instead of opening.
+    LinkHints {
+        copy: bool,
+    },
     QuickLook,
     ViewerOpen {
         path: String,
@@ -422,6 +426,9 @@ pub fn parse_client_command(
         "pane.minimize_all_floating" => ClientCommand::MinimizeAllFloating,
         "pane.balance" => ClientCommand::BalancePanes,
         "pane.copy_mode.enter" => ClientCommand::EnterCopyMode,
+        "pane.hints" => ClientCommand::LinkHints {
+            copy: get_str("action").as_deref() == Some("copy"),
+        },
         "client.quick_look" => ClientCommand::QuickLook,
         "client.viewer.open" => {
             let path = get_str("path")

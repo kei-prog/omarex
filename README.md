@@ -187,6 +187,7 @@ Run microbenchmarks yourself with `cargo run --release -p gpu-renderer --example
 | `Ctrl+Alt+Shift+Z` | `session.undo_close` | Undo last closed pane or tab |
 | `Alt+1` .. `Alt+9` | `client.tab.goto` | Jump to tab 1–9 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `client.tab.next` / `previous` | Next / previous tab (`Ctrl+PageDown` / `Ctrl+PageUp`) |
+| *(bind in `init.lua`)* | `client.tab.next` / `previous` with `{ scope = "all" }` | Next / previous tab across sessions and hosts, in sidebar order |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | `pane.split.right` / `down` | Split pane right / down (`Ctrl+Shift+Arrows` for all 4 directions) |
 | `Ctrl+Alt+Arrows` | `pane.focus.*` | Move focus between split panes |
 | `Ctrl+Alt+Shift+Arrows` | `pane.move.*` | Swap / move pane directionally |
@@ -201,9 +202,14 @@ Run microbenchmarks yourself with `cargo run --release -p gpu-renderer --example
 | `Ctrl+Shift+C` / `Ctrl+Insert` | `pane.copy` | Copy selection |
 | `Ctrl+Shift+V` / `Shift+Insert` | `pane.paste` | Paste text or rich image (Mode 5522 / `upload_begin`) |
 | `Ctrl+Shift+X` | `pane.copy_mode.enter` | Enter Vim-style Copy Mode |
+| *(bind in `init.lua`)* | `pane.hints` | Label every visible URL / file path; type a label to open it (`{ action = "copy" }` copies instead) |
 | `Ctrl+Shift+F` | `client.find.open` | Find in terminal scrollback (`F3` / `Shift+F3` next/prev) |
 | `Ctrl+Shift+Home` / `End` | `client.prompt.previous` / `next` | Jump to previous / next OSC 133 shell prompt |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `client.font.*` | Increase / decrease / reset font size |
+
+### Navigation Mode (optional)
+
+[`docs/examples/nav-mode.lua`](docs/examples/nav-mode.lua) is an `init.lua` that makes moving between tabs the default: plain `j` / `k` walk every tab across sessions and hosts, `Enter` starts typing into the terminal, `Ctrl+Esc` goes back to moving, and `f` shows link hints. Add `"initial_key_mode": "nav"` to `~/.config/omarex/settings.json` to start in that mode. Each Rex host reads its own `init.lua`, so put the file on every host you connect to.
 
 </details>
 

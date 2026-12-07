@@ -11,10 +11,9 @@ use rex_proto::types::{
     SessionSummary, TerminalPortsResponse,
 };
 use tr3x_bridge::{
-    ProtoPromptOutcome, build_proto_keymap_request,
-    dispatch_proto_queued_actions, handle_proto_perform_request, into_proxy_reply_error,
-    keymap_changed_needs_refresh, on_proto_prompt_ended, on_proto_prompt_requested,
-    plan_proto_remote_call,
+    ProtoPromptOutcome, build_proto_keymap_request, dispatch_proto_queued_actions,
+    handle_proto_perform_request, into_proxy_reply_error, keymap_changed_needs_refresh,
+    on_proto_prompt_ended, on_proto_prompt_requested, plan_proto_remote_call,
 };
 use ui_chrome::{FilePickerEntry, FilePickerPurpose, Osc94Progress, Osc94State, ToastSeverity};
 use vt_engine::{ProgramStatusState, ProgressState, TerminalEvent};

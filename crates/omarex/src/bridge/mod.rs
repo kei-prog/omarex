@@ -58,6 +58,7 @@ use crate::workspace::{
 mod actions;
 mod events;
 mod input;
+mod link_hints;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -696,6 +697,7 @@ struct WindowPerSurfaceState {
     modal_companion: ModalCompanion,
     session_lifecycle: WindowSessionLifecycle,
     copy_mode: Option<CopyModeState>,
+    link_hints: Option<link_hints::LinkHintState>,
     synced_settings_gen: u64,
     synced_modal_snapshot_gen: u64,
     synced_resize_gen: u64,
@@ -745,6 +747,7 @@ impl WindowPerSurfaceState {
             modal_companion: ModalCompanion::None,
             session_lifecycle: WindowSessionLifecycle::NormalOpen,
             copy_mode: None,
+            link_hints: None,
             synced_settings_gen,
             synced_modal_snapshot_gen,
             synced_resize_gen,
@@ -3542,6 +3545,27 @@ impl OmarexController {
                             metrics,
                             scroll_y,
                             Color::from(tokens.accent_primary),
+                            &mut draw_list,
+                        );
+                    }
+
+                    if let Some(hints) = &self.win.link_hints
+                        && hints.block_key == key
+                    {
+                        let hint_clip = rectf_to_gpu(if scroll_y.abs() > 0.01 {
+                            geo.terminal_rect
+                        } else {
+                            content_rect
+                        });
+                        link_hints::emit_link_hint_labels(
+                            hints,
+                            content_rect,
+                            hint_clip,
+                            metrics,
+                            scroll_y,
+                            Color::from(tokens.accent_primary),
+                            Color::from(self.theme.palette.terminal.background),
+                            Color::from(self.theme.palette.terminal.foreground),
                             &mut draw_list,
                         );
                     }

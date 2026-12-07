@@ -852,7 +852,9 @@ impl KeymapEngine {
             return false;
         };
         let keys = std::slice::from_ref(chord);
-        self.modes.get(mode).is_some_and(|m| m.blocks_sequence(keys))
+        self.modes
+            .get(mode)
+            .is_some_and(|m| m.blocks_sequence(keys))
             || self
                 .effective
                 .iter()
