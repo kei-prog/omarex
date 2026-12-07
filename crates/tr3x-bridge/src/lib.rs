@@ -840,6 +840,66 @@ mod tests {
     }
 
     #[test]
+    fn escape_stays_in_a_mode_that_blocks_or_binds_it() {
+        let mode_enter = |key: &str, mode: &str| WireKeyBinding {
+            keys: vec![key.to_owned()],
+            action: "client.mode.enter".to_owned(),
+            args: Some(serde_json::json!({ "name": mode })),
+            mode: None,
+            source: None,
+        };
+        let mut engine = KeymapEngine::default();
+        let resp = ClientKeymapResponse {
+            bindings: vec![
+                mode_enter("ctrl+alt+1", "blocks"),
+                mode_enter("ctrl+alt+2", "binds"),
+                mode_enter("ctrl+alt+3", "plain"),
+                WireKeyBinding {
+                    keys: vec!["esc".to_owned()],
+                    action: "pane.zoom".to_owned(),
+                    args: None,
+                    mode: Some("binds".to_owned()),
+                    source: None,
+                },
+                WireKeyBinding {
+                    keys: vec!["j".to_owned()],
+                    action: "client.tab.next".to_owned(),
+                    args: None,
+                    mode: Some("plain".to_owned()),
+                    source: None,
+                },
+            ],
+            actions: vec![],
+            modes: vec![KeyMode {
+                name: "blocks".to_owned(),
+                exclusive: true,
+                blocked: vec![vec!["esc".to_owned()]],
+            }],
+            diagnostics: vec![],
+            config: KeymapConfigMeta::default(),
+        };
+        engine.apply_server_keymap(&resp);
+        let esc = || KeyChord::new(Modifiers::NONE, "escape");
+
+        engine.resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "1"));
+        assert_eq!(engine.resolve_key(esc()), KeyResolution::Blocked);
+        assert_eq!(engine.active_mode(), Some("blocks"));
+        engine.exit_all_modes();
+
+        engine.resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "2"));
+        assert!(matches!(
+            engine.resolve_key(esc()),
+            KeyResolution::Action { action, .. } if action == "pane.zoom"
+        ));
+        assert_eq!(engine.active_mode(), Some("binds"));
+        engine.exit_all_modes();
+
+        engine.resolve_key(KeyChord::new(Modifiers::CTRL_ALT, "3"));
+        assert_eq!(engine.resolve_key(esc()), KeyResolution::ModeExited);
+        assert_eq!(engine.active_mode(), None);
+    }
+
+    #[test]
     fn keymap_handles_sequences_which_key_and_exclusive_modes() {
         let mut engine = KeymapEngine::default();
         let resp = ClientKeymapResponse {

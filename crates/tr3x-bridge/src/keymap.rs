@@ -846,6 +846,19 @@ impl KeymapEngine {
         }
     }
 
+    /// Returns `true` if the active mode binds `chord` as a single key or blocks it.
+    fn active_mode_claims(&self, chord: &KeyChord) -> bool {
+        let Some(mode) = self.active_mode() else {
+            return false;
+        };
+        let keys = std::slice::from_ref(chord);
+        self.modes.get(mode).is_some_and(|m| m.blocks_sequence(keys))
+            || self
+                .effective
+                .iter()
+                .any(|b| b.mode.as_deref() == Some(mode) && b.keys.as_slice() == keys)
+    }
+
     /// Exits all stacked key modes and cancels any pending sequence.
     pub fn exit_all_modes(&mut self) {
         self.input_state = KeymapInputState::Normal;
@@ -859,7 +872,8 @@ impl KeymapEngine {
                 self.clear_pending_sequence();
                 return KeyResolution::ModeExited;
             }
-            if self.exit_mode() {
+            // Escape leaves the mode unless the mode binds or blocks Escape itself.
+            if !self.active_mode_claims(&chord) && self.exit_mode() {
                 return KeyResolution::ModeExited;
             }
         }
