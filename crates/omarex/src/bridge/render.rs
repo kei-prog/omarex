@@ -1155,7 +1155,7 @@ fn open_headless_viewer_paths(controller: &mut OmarexController, viewer_paths: &
             );
         }
     }
-    let load_deadline = Instant::now() + Duration::from_secs(3);
+    let load_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < load_deadline {
         controller.poll_media_events();
         let any_loading = controller.ui.viewer.tabs.iter().any(|t| {

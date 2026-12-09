@@ -7,6 +7,7 @@ pub mod config;
 #[cfg(test)]
 mod formal_conform;
 pub mod host_manager;
+pub(crate) mod html_renderer;
 pub(crate) mod media_viewer;
 pub mod pane_store;
 #[cfg(test)]

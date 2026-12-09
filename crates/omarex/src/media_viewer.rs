@@ -149,7 +149,7 @@ pub struct InlineMarkdownImage {
 }
 
 /// Loaded text/code file content and metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextContent {
     /// Human-readable display path (remote path for remote files, local path otherwise).
     pub display_path: String,
@@ -163,6 +163,10 @@ pub struct TextContent {
     pub inline_images: Vec<InlineMarkdownImage>,
     /// Git diff/status metadata if the file resides inside a git repository.
     pub git_diff: Option<GitFileDiff>,
+    /// Pre-rendered HTML vertical raster tiles (for `.html`/`.htm` files when Chromium is available).
+    pub html_preview: Option<crate::html_renderer::HtmlRenderedDocument>,
+    /// Non-fatal fallback notice when HTML rendering failed or Chromium is unavailable.
+    pub html_preview_notice: Option<String>,
 }
 
 /// Metadata returned for a decoded raster image or SVG.
@@ -440,6 +444,8 @@ pub fn load_text_file(path: &Path, display_path: Option<&str>) -> Result<TextCon
         file_size_bytes,
         inline_images: Vec::new(),
         git_diff: None,
+        html_preview: None,
+        html_preview_notice: None,
     })
 }
 
@@ -697,7 +703,7 @@ fn decode_static_raster_bytes(
     })
 }
 
-fn dynamic_image_to_rgba_frame(img: DynamicImage) -> RgbaFrame {
+pub(crate) fn dynamic_image_to_rgba_frame(img: DynamicImage) -> RgbaFrame {
     let w = img.width().max(1);
     let h = img.height().max(1);
     let resized = if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
@@ -4628,6 +4634,17 @@ fn execute_load(
                 if is_markdown_path(&local_path, &display_path) {
                     content.inline_images =
                         extract_inline_markdown_images(&local_path, &content.lines);
+                } else if crate::html_renderer::is_html_path(&local_path, &display_path) {
+                    match crate::html_renderer::render_html_file_to_tiles(&local_path) {
+                        Ok(doc) => content.html_preview = Some(doc),
+                        Err(err) => {
+                            warn!(
+                                path = %local_path.display(),
+                                "HTML preview render failed, falling back to source: {err}"
+                            );
+                            content.html_preview_notice = Some(err);
+                        }
+                    }
                 }
                 content.git_diff = compute_git_diff(&local_path);
                 WorkerResult::Text {

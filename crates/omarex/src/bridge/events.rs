@@ -1534,6 +1534,156 @@ impl OmarexController {
         }
     }
 
+    fn ingest_or_stage_remote_html(
+        &mut self,
+        host_id: &str,
+        pending: &PendingRemoteViewerDownload,
+        remote_path: String,
+        local_path: PathBuf,
+    ) {
+        if crate::html_renderer::is_html_path(&local_path, &remote_path)
+            && let Some(block_key) = pending.source_block.clone()
+            && let Ok(html_bytes) = std::fs::read(&local_path)
+        {
+            let html_text = String::from_utf8_lossy(&html_bytes);
+            let asset_refs = crate::html_renderer::extract_html_local_asset_refs(&html_text);
+            if !asset_refs.is_empty() {
+                let remote_parent = remote_path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir)
+                    .unwrap_or("");
+                let bundle_root = crate::media_viewer::viewer_remote_cache_dir()
+                    .join("html-bundles")
+                    .join(format!("tab-{}-gen-{}", pending.tab_id, pending.load_gen));
+                let html_name = Path::new(&remote_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("index.html");
+                let bundle_html_path = bundle_root.join(html_name);
+                if std::fs::create_dir_all(&bundle_root).is_ok()
+                    && std::fs::copy(&local_path, &bundle_html_path).is_ok()
+                {
+                    let mut remaining = 0usize;
+                    for rel_path in asset_refs {
+                        let asset_remote = if remote_parent.is_empty() {
+                            rel_path.clone()
+                        } else {
+                            format!("{remote_parent}/{rel_path}")
+                        };
+                        let if_none_match = self
+                            .downloaded_file_cache
+                            .get(&(host_id.to_owned(), asset_remote.clone()))
+                            .and_then(|(p, ver)| p.exists().then(|| ver.clone()).flatten());
+                        let transfer_id = format!("viewer-html-asset-{}", self.next_transfer_id);
+                        self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+                        self.win.pending_viewer_downloads.insert(
+                            transfer_id.clone(),
+                            PendingRemoteViewerDownload {
+                                tab_id: pending.tab_id,
+                                load_gen: pending.load_gen,
+                                remote_path: asset_remote.clone(),
+                                kind: MediaKind::Auto,
+                                source_block: Some(block_key.clone()),
+                                html_asset_rel_path: Some(rel_path),
+                            },
+                        );
+                        self.send_command(HostCommand::DownloadFile {
+                            host_id: block_key.host_id.clone(),
+                            session_id: block_key.session_id.clone(),
+                            block_id: block_key.block_id.clone(),
+                            transfer_id,
+                            remote_path: asset_remote,
+                            cache_dir: crate::media_viewer::viewer_remote_cache_dir(),
+                            if_none_match,
+                            max_bytes: None,
+                        });
+                        remaining += 1;
+                    }
+                    if remaining > 0 {
+                        self.win.pending_html_bundles.insert(
+                            pending.tab_id,
+                            PendingRemoteHtmlBundle {
+                                load_gen: pending.load_gen,
+                                remote_path,
+                                bundle_root,
+                                bundle_html_path,
+                                kind: pending.kind,
+                                remaining_assets: remaining,
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        self.win
+            .viewer_tab_load_gens
+            .insert(pending.tab_id, pending.load_gen);
+        self.win.media_backend.ingest_remote_file(
+            pending.tab_id,
+            remote_path,
+            local_path,
+            pending.kind,
+        );
+    }
+
+    fn apply_remote_html_asset_download(
+        &mut self,
+        host_id: String,
+        pending: PendingRemoteViewerDownload,
+        rel_path: String,
+        result: Result<DownloadResult, String>,
+    ) {
+        let local_asset = match result {
+            Ok(DownloadResult::Downloaded {
+                remote_path,
+                local_path,
+                version,
+                ..
+            }) => {
+                self.downloaded_file_cache
+                    .insert((host_id, remote_path), (local_path.clone(), version));
+                Some(local_path)
+            }
+            Ok(DownloadResult::NotModified { remote_path, .. }) => self
+                .downloaded_file_cache
+                .get(&(host_id, remote_path))
+                .map(|(p, _)| p.clone())
+                .filter(|p| p.exists()),
+            Err(_) => None,
+        };
+
+        let finish_bundle = if let Some(bundle) =
+            self.win.pending_html_bundles.get_mut(&pending.tab_id)
+            && bundle.load_gen == pending.load_gen
+        {
+            if let Some(src_path) = local_asset {
+                let dst = bundle.bundle_root.join(&rel_path);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&src_path, &dst);
+            }
+            bundle.remaining_assets = bundle.remaining_assets.saturating_sub(1);
+            bundle.remaining_assets == 0
+        } else {
+            false
+        };
+
+        if finish_bundle && let Some(bundle) = self.win.pending_html_bundles.remove(&pending.tab_id)
+        {
+            self.win
+                .viewer_tab_load_gens
+                .insert(pending.tab_id, bundle.load_gen);
+            self.win.media_backend.ingest_remote_file(
+                pending.tab_id,
+                bundle.remote_path,
+                bundle.bundle_html_path,
+                bundle.kind,
+            );
+        }
+    }
+
     pub(super) fn apply_viewer_download_result(
         &mut self,
         host_id: String,
@@ -1546,6 +1696,10 @@ impl OmarexController {
         if tab.load_gen() != pending.load_gen {
             return;
         }
+        if let Some(rel_path) = pending.html_asset_rel_path.clone() {
+            self.apply_remote_html_asset_download(host_id, pending, rel_path, result);
+            return;
+        }
         match result {
             Ok(DownloadResult::Downloaded {
                 remote_path,
@@ -1554,35 +1708,19 @@ impl OmarexController {
                 ..
             }) => {
                 self.downloaded_file_cache.insert(
-                    (host_id, remote_path.clone()),
+                    (host_id.clone(), remote_path.clone()),
                     (local_path.clone(), version),
                 );
-                self.win
-                    .viewer_tab_load_gens
-                    .insert(pending.tab_id, pending.load_gen);
-                self.win.media_backend.ingest_remote_file(
-                    pending.tab_id,
-                    remote_path,
-                    local_path,
-                    pending.kind,
-                );
+                self.ingest_or_stage_remote_html(&host_id, &pending, remote_path, local_path);
             }
             Ok(DownloadResult::NotModified { remote_path, .. }) => {
                 if let Some((cached_path, _)) = self
                     .downloaded_file_cache
-                    .get(&(host_id, remote_path.clone()))
+                    .get(&(host_id.clone(), remote_path.clone()))
                     .cloned()
                     && cached_path.exists()
                 {
-                    self.win
-                        .viewer_tab_load_gens
-                        .insert(pending.tab_id, pending.load_gen);
-                    self.win.media_backend.ingest_remote_file(
-                        pending.tab_id,
-                        remote_path,
-                        cached_path,
-                        pending.kind,
-                    );
+                    self.ingest_or_stage_remote_html(&host_id, &pending, remote_path, cached_path);
                 } else {
                     self.ui.viewer.set_tab_error_for_gen(
                         pending.tab_id,
