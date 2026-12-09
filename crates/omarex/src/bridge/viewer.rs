@@ -552,6 +552,7 @@ impl OmarexController {
             .and_then(|(path, ver)| path.exists().then(|| ver.clone()).flatten());
         let transfer_id = format!("viewer-dl-{}", self.next_transfer_id);
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+        self.win.pending_html_bundles.remove(&tab_id);
         self.win.pending_viewer_downloads.insert(
             transfer_id.clone(),
             PendingRemoteViewerDownload {
@@ -559,6 +560,8 @@ impl OmarexController {
                 load_gen,
                 remote_path: remote_path.to_owned(),
                 kind: media_kind,
+                source_block: Some(key.clone()),
+                html_asset_rel_path: None,
             },
         );
         self.send_command(HostCommand::DownloadFile {

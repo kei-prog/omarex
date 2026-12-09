@@ -38,6 +38,7 @@ pub enum ViewerTabKind {
     Text,
     Code,
     Markdown,
+    Html,
     Image,
     Video,
     Audio,
@@ -55,6 +56,7 @@ impl ViewerTabKind {
             .map(|(_, e)| e.to_ascii_lowercase());
         match ext.as_deref() {
             Some("md" | "mdx" | "markdown") => Self::Markdown,
+            Some("html" | "htm") => Self::Html,
             Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif") => {
                 Self::Image
             }
@@ -65,9 +67,8 @@ impl ViewerTabKind {
                 "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "c"
                 | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "java" | "kt" | "kts" | "sh" | "bash"
                 | "zsh" | "fish" | "toml" | "json" | "jsonc" | "jsonl" | "ndjson" | "yaml" | "yml"
-                | "html" | "htm" | "css" | "scss" | "sql" | "wgsl" | "glsl" | "lua" | "nix" | "rb"
-                | "php" | "zig" | "swift" | "dockerfile" | "xml" | "graphql" | "proto" | "diff"
-                | "patch",
+                | "css" | "scss" | "sql" | "wgsl" | "glsl" | "lua" | "nix" | "rb" | "php" | "zig"
+                | "swift" | "dockerfile" | "xml" | "graphql" | "proto" | "diff" | "patch",
             ) => Self::Code,
             Some("txt" | "log" | "csv" | "tsv" | "env" | "ini" | "conf" | "cfg") => Self::Text,
             _ => {
@@ -90,6 +91,7 @@ impl ViewerTabKind {
             Self::Text => "TXT",
             Self::Code => "CODE",
             Self::Markdown => "MD",
+            Self::Html => "HTML",
             Self::Image => "IMG",
             Self::Video => "VID",
             Self::Audio => "AUD",
@@ -103,7 +105,7 @@ impl ViewerTabKind {
     pub const fn icon(self) -> IconId {
         match self {
             Self::Code => IconId::Code,
-            Self::Text | Self::Markdown | Self::Pdf => IconId::Document,
+            Self::Text | Self::Markdown | Self::Html | Self::Pdf => IconId::Document,
             Self::Image => IconId::Star,
             Self::Video => IconId::ChevronRight,
             Self::Audio => IconId::Activity,
@@ -115,6 +117,7 @@ impl ViewerTabKind {
         let ansi = &theme.palette.terminal.ansi;
         match self {
             Self::Markdown => ansi[4].opaque(),
+            Self::Html => ansi[3].opaque(),
             Self::Code => ansi[6].opaque(),
             Self::Image => ansi[2].opaque(),
             Self::Video => ansi[5].opaque(),
@@ -449,11 +452,33 @@ impl ViewerSearchState {
     }
 }
 
+/// One vertical raster tile of a rendered HTML page in [`HtmlPreviewState`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlPreviewTile {
+    pub texture_key: u64,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub logical_y: f32,
+    pub logical_w: f32,
+    pub logical_h: f32,
+}
+
+/// Rendered HTML preview state attached to an HTML [`TextViewerState`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HtmlPreviewState {
+    pub tiles: Vec<HtmlPreviewTile>,
+    pub page_width: f32,
+    pub page_height: f32,
+    /// Optional non-fatal status/fallback notice (e.g. Chromium unavailable).
+    pub notice: Option<String>,
+}
+
 /// Explicit document classification for [`TextViewerState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextDocKind {
     PlainOrCode { lang: SyntaxLanguage },
     Markdown { inline_image_count: usize },
+    Html { tile_count: usize },
 }
 
 /// Explicit line-wrapping and horizontal scroll mode (`Wrapped` never carries horizontal scroll).
@@ -469,6 +494,7 @@ pub enum WrapMode {
 pub enum TextViewMode {
     Source { wrap: WrapMode },
     MarkdownPreview { wrap: WrapMode },
+    HtmlPreview,
     UnifiedDiff { wrap: WrapMode },
 }
 
@@ -518,8 +544,11 @@ pub struct TextViewerState {
     pub lines: Vec<String>,
     pub language: Option<String>,
     pub is_markdown: bool,
-    /// When `is_markdown == true`, `false` renders formatted markdown and `true` renders raw source.
+    pub is_html: bool,
+    /// When `is_markdown` or `is_html` is `true`, `false` renders preview and `true` renders raw source.
     pub raw_markdown: bool,
+    /// Rendered HTML page tiles (populated asynchronously via Headless Chromium for `.html`/`.htm`).
+    pub html_preview: Option<HtmlPreviewState>,
     pub word_wrap: bool,
     /// Optional 1-based highlighted target line from `:line` / `#L` jump.
     pub highlight_line: Option<usize>,
@@ -572,13 +601,19 @@ impl TextViewerState {
             });
         let syntax_tokens = syntax::tokenize_lines(&lines, syntax_lang);
         let default_row_map = build_default_row_map(&lines, 7.5);
+        let is_html = !is_markdown
+            && language
+                .as_deref()
+                .is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "html" | "htm"));
         Self {
             file_size_bytes: Some(text.len() as u64),
             text,
             lines,
             language,
             is_markdown,
+            is_html,
             raw_markdown: false,
+            html_preview: None,
             word_wrap: false,
             highlight_line: None,
             highlight_col: None,
@@ -615,6 +650,10 @@ impl TextViewerState {
             TextDocKind::Markdown {
                 inline_image_count: self.inline_images.len(),
             }
+        } else if self.is_html {
+            TextDocKind::Html {
+                tile_count: self.html_preview.as_ref().map_or(0, |p| p.tiles.len()),
+            }
         } else {
             let lang = self
                 .language
@@ -625,7 +664,23 @@ impl TextViewerState {
         }
     }
 
-    /// Returns the canonical [`TextViewMode`] resolving precedence (`UnifiedDiff > MarkdownPreview > Source`).
+    /// Returns `true` when this HTML tab has rendered preview tiles available.
+    #[must_use]
+    pub fn has_html_preview(&self) -> bool {
+        self.is_html
+            && self
+                .html_preview
+                .as_ref()
+                .is_some_and(|p| !p.tiles.is_empty())
+    }
+
+    /// Attaches or replaces rendered HTML preview state and bumps layout epoch.
+    pub fn set_html_preview(&mut self, preview: Option<HtmlPreviewState>) {
+        self.html_preview = preview;
+        self.bump_layout_epoch();
+    }
+
+    /// Returns the canonical [`TextViewMode`] resolving precedence (`UnifiedDiff > MarkdownPreview > HtmlPreview > Source`).
     #[must_use]
     pub fn view_mode(&self) -> TextViewMode {
         let wrap = if self.word_wrap {
@@ -643,6 +698,8 @@ impl TextViewerState {
             TextViewMode::UnifiedDiff { wrap }
         } else if self.is_markdown && !self.raw_markdown {
             TextViewMode::MarkdownPreview { wrap }
+        } else if self.has_html_preview() && !self.raw_markdown {
+            TextViewMode::HtmlPreview
         } else {
             TextViewMode::Source { wrap }
         }
@@ -838,6 +895,10 @@ impl TextViewerState {
 
     /// Highlights `line` (1-based) and scrolls so it sits comfortably inside the viewport.
     pub fn jump_to_line(&mut self, line: usize, col: Option<usize>, viewport_h: Option<f32>) {
+        if self.is_html && !self.raw_markdown {
+            self.raw_markdown = true;
+            self.bump_layout_epoch();
+        }
         if let Some(vh) = viewport_h
             && vh.is_finite()
             && vh > 0.0
@@ -2038,9 +2099,12 @@ impl ViewerContent {
             Self::Text(t) => {
                 if t.is_markdown {
                     ViewerTabKind::Markdown
+                } else if t.is_html {
+                    ViewerTabKind::Html
                 } else {
                     match ViewerTabKind::from_path(path) {
                         ViewerTabKind::Code => ViewerTabKind::Code,
+                        ViewerTabKind::Html => ViewerTabKind::Html,
                         _ => ViewerTabKind::Text,
                     }
                 }
@@ -2731,7 +2795,7 @@ impl ViewerState {
                 return false;
             };
             match &mut tab.content {
-                ViewerContent::Text(txt) if txt.is_markdown => {
+                ViewerContent::Text(txt) if txt.is_markdown || txt.has_html_preview() => {
                     if txt.diff_mode {
                         // Exiting diff mode so switching Raw/Preview has immediate visible effect.
                         txt.diff_mode = false;
@@ -2860,6 +2924,15 @@ impl ViewerState {
     /// Opens the in-viewer `Ctrl+F` search bar (only on Text/Code/Markdown tabs),
     /// optionally pre-seeding from single-line selection.
     pub fn open_search(&mut self) {
+        if let Some(tab) = self.active_tab_mut()
+            && let ViewerContent::Text(txt) = &mut tab.content
+            && txt.has_html_preview()
+            && !txt.raw_markdown
+        {
+            txt.raw_markdown = true;
+            txt.clear_selection();
+            txt.bump_layout_epoch();
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -3873,10 +3946,12 @@ fn render_viewer_breadcrumb(
             );
             draw_list.push_hit(wrap_rect, wrap_hit, z);
 
-            // [Rendered / Raw] pill for Markdown (Preview only highlighted when actually in MarkdownPreview mode)
-            if txt.is_markdown {
-                let preview_active =
-                    matches!(txt.view_mode(), TextViewMode::MarkdownPreview { .. });
+            // [Rendered / Raw] pill for Markdown and HTML
+            if txt.is_markdown || txt.has_html_preview() {
+                let preview_active = matches!(
+                    txt.view_mode(),
+                    TextViewMode::MarkdownPreview { .. } | TextViewMode::HtmlPreview
+                );
                 let raw_label = if txt.raw_markdown { "Raw" } else { "Preview" };
                 let raw_w = 56.0;
                 let raw_rect = RectF::new(
@@ -4282,6 +4357,132 @@ struct TextRenderOutput {
     inline_images: Vec<ViewerImagePlacement>,
 }
 
+fn render_viewer_vertical_scrollbar(
+    draw_list: &mut UiDrawList,
+    body: RectF,
+    content_h: f32,
+    scroll_y: f32,
+    interaction: UiInteraction<'_>,
+    tokens: &UiTokens,
+) {
+    let max_scroll = (content_h - body.h).max(0.0);
+    if max_scroll <= 0.5 || body.h <= 20.0 {
+        return;
+    }
+    let track = RectF::new(
+        body.right() - 10.0,
+        body.y + 4.0,
+        8.0,
+        (body.h - 8.0).max(0.0),
+    );
+    let min_thumb = 24.0_f32.min(track.h);
+    let thumb_h = ((body.h / content_h) * track.h).clamp(min_thumb, track.h);
+    let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track.y + frac * (track.h - thumb_h);
+    let thumb = RectF::new(track.x + 1.0, thumb_y, 6.0, thumb_h);
+    let sb_hot = interaction.is_hovered(&HitTarget::ViewerScrollbarThumb)
+        || interaction.is_pressed(&HitTarget::ViewerScrollbarThumb)
+        || interaction.is_hovered(&HitTarget::ViewerScrollbarTrack);
+    draw_list.push_rect(
+        thumb,
+        if sb_hot {
+            tokens.scrollbar_thumb_hover
+        } else {
+            tokens.scrollbar_thumb
+        },
+        None,
+        0.0,
+        3.0,
+        None,
+    );
+    draw_list.push_hit(
+        track,
+        HitTarget::ViewerScrollbarTrack,
+        z_layer::PANE_CHROME + 2,
+    );
+    draw_list.push_hit(
+        thumb,
+        HitTarget::ViewerScrollbarThumb,
+        z_layer::PANE_CHROME + 3,
+    );
+}
+
+fn render_html_preview_content(
+    draw_list: &mut UiDrawList,
+    body: RectF,
+    txt: &TextViewerState,
+    preview: &HtmlPreviewState,
+    interaction: UiInteraction<'_>,
+    tokens: &UiTokens,
+) -> TextRenderOutput {
+    let scrollbar_reserve = 12.0;
+    let pad_x = 10.0;
+    let pad_y = 10.0;
+    let avail_w = (body.w - scrollbar_reserve - pad_x * 2.0).max(64.0);
+    let page_w = preview.page_width.max(1.0);
+    let page_h = preview.page_height.max(1.0);
+    // Fit page width to viewer pane without upscaling blurry pixels.
+    let scale = (avail_w / page_w).clamp(0.1, 1.0);
+    let scaled_w = page_w * scale;
+    let scaled_h = page_h * scale;
+    let content_h = (scaled_h + pad_y * 2.0).max(body.h);
+    let max_scroll = (content_h - body.h).max(0.0);
+    let scroll_y = if txt.scroll_y.is_finite() {
+        txt.scroll_y.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let page_x = body.x + pad_x + ((avail_w - scaled_w) * 0.5).max(0.0);
+    let page_top = body.y + pad_y - scroll_y;
+
+    let mut placements = Vec::new();
+    draw_list.with_clip(body, |draw_list| {
+        let backdrop = RectF::new(page_x - 1.0, page_top - 1.0, scaled_w + 2.0, scaled_h + 2.0);
+        if backdrop.bottom() >= body.y && backdrop.y <= body.bottom() {
+            draw_list.push_rect(
+                backdrop,
+                Rgba::new(255, 255, 255, 255),
+                Some(tokens.border_hairline),
+                1.0,
+                4.0,
+                None,
+            );
+        }
+
+        for tile in &preview.tiles {
+            let tile_y = page_top + tile.logical_y * scale;
+            let tile_h = tile.logical_h * scale;
+            let tile_w = tile.logical_w * scale;
+            if tile_y + tile_h < body.y - 2.0 || tile_y > body.bottom() + 2.0 {
+                continue;
+            }
+            let tile_rect = RectF::new(page_x, tile_y, tile_w, tile_h);
+            // Emit transparent anchor rect matching `dest_rect` so `bridge/render.rs`
+            // splices the GPU ImageQuad strictly above the page backdrop and below
+            // scrollbars, modals, and menus.
+            draw_list.push_rect(tile_rect, Rgba::new(0, 0, 0, 0), None, 0.0, 0.0, None);
+            placements.push(ViewerImagePlacement {
+                texture_key: tile.texture_key,
+                dest_rect: tile_rect,
+                uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                clip_rect: body,
+                corner_radius: 0.0,
+                opacity: 1.0,
+                pixel_crisp: false,
+            });
+        }
+
+        render_viewer_vertical_scrollbar(draw_list, body, content_h, scroll_y, interaction, tokens);
+    });
+
+    TextRenderOutput {
+        viewport_h: body.h,
+        content_h,
+        row_map: Vec::new(),
+        inline_images: placements,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_text_content(
     draw_list: &mut UiDrawList,
@@ -4295,6 +4496,11 @@ fn render_text_content(
     tokens: &UiTokens,
     measurer: &mut Option<&mut dyn UiTextMeasurer>,
 ) -> TextRenderOutput {
+    if matches!(txt.view_mode(), TextViewMode::HtmlPreview)
+        && let Some(preview) = &txt.html_preview
+    {
+        return render_html_preview_content(draw_list, body, txt, preview, interaction, tokens);
+    }
     let scrollbar_reserve = 12.0;
     let formatted_md = txt.is_markdown && !txt.raw_markdown && !txt.diff_mode;
     let effective_cell_w = if mono_cell_w > 1.0 {
@@ -5246,45 +5452,7 @@ fn render_text_content(
         }
 
         // Thin vertical scrollbar when content overflows
-        if max_scroll > 0.5 && body.h > 20.0 {
-            let track = RectF::new(
-                body.right() - 10.0,
-                body.y + 4.0,
-                8.0,
-                (body.h - 8.0).max(0.0),
-            );
-            let min_thumb = 24.0_f32.min(track.h);
-            let thumb_h = ((body.h / content_h) * track.h).clamp(min_thumb, track.h);
-            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-            let thumb_y = track.y + frac * (track.h - thumb_h);
-            let thumb = RectF::new(track.x + 1.0, thumb_y, 6.0, thumb_h);
-
-            let sb_hot = interaction.is_hovered(&HitTarget::ViewerScrollbarThumb)
-                || interaction.is_pressed(&HitTarget::ViewerScrollbarThumb)
-                || interaction.is_hovered(&HitTarget::ViewerScrollbarTrack);
-            draw_list.push_rect(
-                thumb,
-                if sb_hot {
-                    tokens.scrollbar_thumb_hover
-                } else {
-                    tokens.scrollbar_thumb
-                },
-                None,
-                0.0,
-                3.0,
-                None,
-            );
-            draw_list.push_hit(
-                track,
-                HitTarget::ViewerScrollbarTrack,
-                z_layer::PANE_CHROME + 2,
-            );
-            draw_list.push_hit(
-                thumb,
-                HitTarget::ViewerScrollbarThumb,
-                z_layer::PANE_CHROME + 3,
-            );
-        }
+        render_viewer_vertical_scrollbar(draw_list, body, content_h, scroll_y, interaction, tokens);
 
         inline_images
     });
@@ -8998,5 +9166,96 @@ iiiiilllll [Click Link](https://example.com \"Tip\") end
             .expect("scrollbar thumb hit");
         assert!(thumb_hit.rect.h <= body.h - 8.0 + 0.01);
         assert!(thumb_hit.rect.h > 0.0);
+    }
+
+    #[test]
+    fn html_preview_renders_vertical_tiles_and_toggles_raw_source() {
+        let mut txt = TextViewerState::new(
+            "<!doctype html><html><body><h1>Hi</h1></body></html>",
+            Some("html".into()),
+            false,
+        );
+        assert!(txt.is_html);
+        assert!(!txt.has_html_preview());
+        assert!(matches!(txt.view_mode(), TextViewMode::Source { .. }));
+
+        txt.set_html_preview(Some(HtmlPreviewState {
+            tiles: vec![
+                HtmlPreviewTile {
+                    texture_key: 0xA000_0000_0001_0000,
+                    pixel_width: 2160,
+                    pixel_height: 2048,
+                    logical_y: 0.0,
+                    logical_w: 1080.0,
+                    logical_h: 1024.0,
+                },
+                HtmlPreviewTile {
+                    texture_key: 0xA000_0000_0001_0001,
+                    pixel_width: 2160,
+                    pixel_height: 1024,
+                    logical_y: 1024.0,
+                    logical_w: 1080.0,
+                    logical_h: 512.0,
+                },
+            ],
+            page_width: 1080.0,
+            page_height: 1536.0,
+            notice: None,
+        }));
+        assert!(txt.has_html_preview());
+        assert_eq!(txt.view_mode(), TextViewMode::HtmlPreview);
+
+        let mut state = ViewerState::new();
+        state.open_or_focus_tab("/tmp/report.html", None, ViewerContent::Text(txt));
+        assert_eq!(state.active_tab().unwrap().kind, ViewerTabKind::Html);
+
+        let split = layout_workspace_with_viewer(
+            RectF::new(0.0, 0.0, 1280.0, 800.0),
+            true,
+            false,
+            0.5,
+            &crate::ChromeLayoutConfig::default(),
+        )
+        .expect("viewer split");
+        let mut dl = UiDrawList::new();
+        let out = render_viewer(
+            &mut dl,
+            split,
+            &state,
+            true,
+            true,
+            1.0,
+            UiInteraction::default(),
+            &Theme::default(),
+            0.0,
+        );
+        dl.validate_invariants()
+            .expect("html preview draw list valid");
+        assert!(
+            !out.images.is_empty(),
+            "expected at least one visible HTML tile placement"
+        );
+        assert!(
+            dl.hits
+                .iter()
+                .any(|h| h.target == HitTarget::ViewerRawToggle),
+            "expected Preview/Raw toggle hit target for HTML tab"
+        );
+
+        // Toggling raw mode switches HtmlPreview -> Source -> HtmlPreview
+        assert!(state.toggle_raw_markdown());
+        if let ViewerContent::Text(t) = &state.active_tab().unwrap().content {
+            assert!(matches!(t.view_mode(), TextViewMode::Source { .. }));
+        }
+        assert!(state.toggle_raw_markdown());
+        if let ViewerContent::Text(t) = &state.active_tab().unwrap().content {
+            assert_eq!(t.view_mode(), TextViewMode::HtmlPreview);
+        }
+
+        // Opening search switches back to Source automatically
+        state.open_search();
+        if let ViewerContent::Text(t) = &state.active_tab().unwrap().content {
+            assert!(matches!(t.view_mode(), TextViewMode::Source { .. }));
+        }
     }
 }

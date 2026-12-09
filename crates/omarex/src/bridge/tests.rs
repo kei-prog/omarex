@@ -8123,6 +8123,8 @@ fn phase2_r2_stale_remote_viewer_download_cannot_clobber_reopened_tab() {
             load_gen: 1,
             remote_path: "/remote/report.md".into(),
             kind: MediaKind::Text,
+            source_block: None,
+            html_asset_rel_path: None,
         },
         Err("direct stale failure".into()),
     );
@@ -8385,6 +8387,114 @@ fn phase2_r2_sidebar_filter_escape_respects_overlay_focus_priority() {
     assert!(!ctrl.ui.sidebar.filter_open);
     assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
 
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn remote_html_viewer_bundles_relative_assets_and_renders_preview() {
+    let mut ctrl = make_test_controller();
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:html", "block:html");
+    let tmp = std::env::temp_dir().join(format!("omarex-remote-html-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let html_file = tmp.join("report.html");
+    let png_file = tmp.join("pic.png");
+    let rgba = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    gpu_renderer::save_rgba_png(&png_file, 2, 2, &rgba).expect("write png");
+    std::fs::write(
+        &html_file,
+        "<!doctype html><html><body><h1>Remote</h1><img src='./assets/pic.png' /></body></html>",
+    )
+    .expect("write html");
+
+    let tab_id = ctrl.open_remote_path_in_viewer(
+        &key,
+        "/remote/dir/report.html",
+        TargetKind::TextCode,
+        None,
+        None,
+    );
+    let dl_tid = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("initial html DownloadFile");
+    let pending_html = ctrl.win.pending_viewer_downloads.remove(&dl_tid).unwrap();
+    ctrl.apply_viewer_download_result(
+        LOCAL_HOST_ID.to_owned(),
+        pending_html,
+        Ok(rex_proto::DownloadResult::Downloaded {
+            remote_path: "/remote/dir/report.html".to_owned(),
+            name: "report.html".to_owned(),
+            local_path: html_file.clone(),
+            bytes_downloaded: std::fs::metadata(&html_file).unwrap().len(),
+            modified_at: String::new(),
+            version: None,
+        }),
+    );
+
+    // Controller should automatically request the relative image asset from the remote host.
+    let asset_dl = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            HostCommand::DownloadFile {
+                transfer_id,
+                remote_path,
+                ..
+            } => Some((transfer_id, remote_path)),
+            _ => None,
+        })
+        .expect("relative asset DownloadFile");
+    assert_eq!(asset_dl.1, "/remote/dir/assets/pic.png");
+
+    let pending_asset = ctrl
+        .win
+        .pending_viewer_downloads
+        .remove(&asset_dl.0)
+        .unwrap();
+    ctrl.apply_viewer_download_result(
+        LOCAL_HOST_ID.to_owned(),
+        pending_asset,
+        Ok(rex_proto::DownloadResult::Downloaded {
+            remote_path: "/remote/dir/assets/pic.png".to_owned(),
+            name: "pic.png".to_owned(),
+            local_path: png_file.clone(),
+            bytes_downloaded: std::fs::metadata(&png_file).unwrap().len(),
+            modified_at: String::new(),
+            version: None,
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut loaded = false;
+    while Instant::now() < deadline {
+        ctrl.poll_media_events();
+        if let Some(tab) = ctrl.ui.viewer.tab_by_id(tab_id)
+            && let ViewerContent::Text(txt) = &tab.content
+        {
+            assert!(txt.is_html);
+            if crate::html_renderer::find_chromium_binary().is_some() {
+                assert!(
+                    txt.has_html_preview(),
+                    "expected rendered HTML preview tiles"
+                );
+                assert_eq!(txt.view_mode(), ui_chrome::TextViewMode::HtmlPreview);
+            }
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(loaded, "remote bundled HTML should finish loading");
+
+    let _ = std::fs::remove_dir_all(&tmp);
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
     }

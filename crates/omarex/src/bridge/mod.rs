@@ -680,6 +680,7 @@ struct WindowPerSurfaceState {
     /// Latest `ViewerTab::load_gen` dispatched into `media_backend` (or loaded inline) per `tab_id`.
     viewer_tab_load_gens: HashMap<u64, u64>,
     pending_viewer_downloads: HashMap<String, PendingRemoteViewerDownload>,
+    pending_html_bundles: HashMap<u64, PendingRemoteHtmlBundle>,
     pending_tab_jump_lines: HashMap<u64, (u32, Option<u32>)>,
     last_viewer_click: Option<(Instant, (f32, f32), u8)>,
     viewer_upload_gen: u64,
@@ -730,6 +731,7 @@ impl WindowPerSurfaceState {
             viewer_tab_texture_keys: HashMap::new(),
             viewer_tab_load_gens: HashMap::new(),
             pending_viewer_downloads: HashMap::new(),
+            pending_html_bundles: HashMap::new(),
             pending_tab_jump_lines: HashMap::new(),
             last_viewer_click: None,
             viewer_upload_gen: 1,
@@ -927,6 +929,18 @@ struct PendingRemoteViewerDownload {
     load_gen: u64,
     remote_path: String,
     kind: MediaKind,
+    source_block: Option<BlockKey>,
+    html_asset_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRemoteHtmlBundle {
+    load_gen: u64,
+    remote_path: String,
+    bundle_root: PathBuf,
+    bundle_html_path: PathBuf,
+    kind: MediaKind,
+    remaining_assets: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2898,6 +2912,46 @@ impl OmarexController {
                             }));
                     }
 
+                    let html_preview_state = if let Some(rendered) = content.html_preview {
+                        let mut tiles = Vec::with_capacity(rendered.tiles.len());
+                        for (idx, tile) in rendered.tiles.into_iter().enumerate() {
+                            let texture_key = 0xA000_0000_0000_0000
+                                | ((tab_id & 0xFFFF_FFFF) << 16)
+                                | (idx as u64 & 0xFFFF);
+                            self.record_viewer_tab_texture_key(tab_id, texture_key);
+                            tiles.push(ui_chrome::HtmlPreviewTile {
+                                texture_key,
+                                pixel_width: tile.frame.width,
+                                pixel_height: tile.frame.height,
+                                logical_y: tile.logical_y,
+                                logical_w: tile.logical_w,
+                                logical_h: tile.logical_h,
+                            });
+                            self.win
+                                .pending_viewer_texture_ops
+                                .push(ViewerTextureOp::Upload(PendingViewerUpload {
+                                    texture_key,
+                                    generation: inline_gen,
+                                    frame: tile.frame,
+                                }));
+                        }
+                        Some(ui_chrome::HtmlPreviewState {
+                            tiles,
+                            page_width: rendered.page_width,
+                            page_height: rendered.page_height,
+                            notice: content.html_preview_notice,
+                        })
+                    } else {
+                        content
+                            .html_preview_notice
+                            .map(|notice| ui_chrome::HtmlPreviewState {
+                                tiles: Vec::new(),
+                                page_width: 0.0,
+                                page_height: 0.0,
+                                notice: Some(notice),
+                            })
+                    };
+
                     if is_reload
                         && let Some(tab) = self.ui.viewer.tab_by_id_mut(tab_id)
                         && let ViewerContent::Text(existing) = &mut tab.content
@@ -2905,6 +2959,7 @@ impl OmarexController {
                         existing.set_text(joined);
                         existing.file_size_bytes = Some(content.file_size_bytes);
                         existing.inline_images = inline_map;
+                        existing.set_html_preview(html_preview_state);
                         existing.set_git_diff(content.git_diff);
                         if self.ui.viewer.active_tab().map(|t| t.id) == Some(tab_id)
                             && self.ui.viewer.search.open
@@ -2918,6 +2973,7 @@ impl OmarexController {
                     state.mono_cell_w = self.ui.viewer.mono_cell_w;
                     state.file_size_bytes = Some(content.file_size_bytes);
                     state.inline_images = inline_map;
+                    state.set_html_preview(html_preview_state);
                     state.set_git_diff(content.git_diff);
                     if let Some((line, col)) = self.win.pending_tab_jump_lines.remove(&tab_id) {
                         let viewport_h = self
