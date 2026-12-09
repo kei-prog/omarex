@@ -3162,15 +3162,12 @@ async fn run_host_manager(
                                 continue;
                             }
                             Some(HostSlot::Dialing { .. }) => {
-                                emitter.emit(RuntimeEvent::ServerLifecycleFinished {
-                                    host_id,
-                                    action: "start".to_owned(),
-                                    result: Err(
-                                        "Local Rex server connection already in progress"
-                                            .to_owned(),
-                                    ),
-                                });
-                                continue;
+                                // Cancel an in-flight / retrying initial dial so Settings → Start
+                                // Local Rex Server can launch the server and transition cleanly to
+                                // a fresh dial once the socket comes up.
+                                if let Some(old_dial) = hosts.remove(&host_id) {
+                                    old_dial.teardown();
+                                }
                             }
                             None => {}
                         }
@@ -5617,14 +5614,28 @@ mod tests {
         )));
     }
 
+    fn resolve_test_rex_binary() -> Option<PathBuf> {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join("rex");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let fallback = PathBuf::from("/usr/bin/rex");
+        fallback.is_file().then_some(fallback)
+    }
+
     #[tokio::test]
     async fn initial_dial_retries_transient_failure_until_isolated_rex_server_comes_online() {
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Child, Command, Stdio};
 
-        if !std::path::Path::new("/usr/bin/rex").exists() {
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping initial_dial_retries test: rex binary absent");
             return;
-        }
+        };
 
         struct IsolatedRexGuard {
             dir: PathBuf,
@@ -5714,7 +5725,7 @@ mod tests {
         );
 
         // 2. Bring the isolated Rex server online without sending any manual reconnect command.
-        let child = Command::new("/usr/bin/rex")
+        let child = Command::new(&rex_bin)
             .args([
                 "server",
                 "run",
@@ -5774,6 +5785,10 @@ mod tests {
             saw_bootstrap,
             "expected automatic BootstrapReady after server came online"
         );
+        eprintln!(
+            "verified isolated initial dial retry recovery against {}",
+            rex_bin.display()
+        );
 
         mgr.shutdown();
     }
@@ -5783,9 +5798,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Child, Command, Stdio};
 
-        if !std::path::Path::new("/usr/bin/rex").exists() {
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping initial_dial_retry_cancels test: rex binary absent");
             return;
-        }
+        };
 
         struct IsolatedRexGuard {
             dir: PathBuf,
@@ -5866,7 +5882,7 @@ mod tests {
         .expect("send RemoveHost");
 
         // Start the server afterwards — cancelled dial MUST NOT resurrect a zombie connection.
-        let child = Command::new("/usr/bin/rex")
+        let child = Command::new(&rex_bin)
             .args([
                 "server",
                 "run",
@@ -5898,6 +5914,10 @@ mod tests {
                 Ok(None) | Err(_) => break,
             }
         }
+        eprintln!(
+            "verified RemoveHost cancelled retrying dial cleanly against {}",
+            rex_bin.display()
+        );
 
         mgr.shutdown();
     }
@@ -5962,6 +5982,160 @@ mod tests {
         assert!(
             saw_error,
             "expected immediate HostError on non-retryable endpoint error"
+        );
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn start_local_server_cancels_retrying_dial_and_connects() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping start_local_server test: rex binary absent");
+            return;
+        };
+
+        struct IsolatedRexGuard {
+            dir: PathBuf,
+            child: Option<Child>,
+        }
+        impl Drop for IsolatedRexGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = PathBuf::from(format!("/tmp/omx-start-retrying-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = dir.join("local.sock");
+        let listen_ep = format!("unix://{}", sock_path.display());
+
+        let mut guard = IsolatedRexGuard {
+            dir: dir.clone(),
+            child: None,
+        };
+
+        // Long initial backoff keeps LOCAL_HOST_ID in HostSlot::Dialing while we invoke StartLocalServer.
+        let cfg = HostManagerConfig {
+            local_endpoint: Some(RexEndpoint::Unix(sock_path.clone())),
+            saved_hosts: Vec::new(),
+            client_label: Some("omarex-start-during-dial-test".into()),
+            start_theme_watchers: false,
+            start_notifier: false,
+            initial_dial_retry: InitialDialRetryConfig {
+                enabled: true,
+                initial_backoff: Duration::from_secs(30),
+                max_backoff: Duration::from_secs(30),
+            },
+            ..HostManagerConfig::default()
+        };
+
+        let (mgr, mut events) = HostManager::spawn(cfg);
+
+        // 1. Wait until startup dial fails once and enters retry backoff in HostSlot::Dialing.
+        let mut saw_retrying = false;
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < retry_deadline {
+            let rem = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            if matches!(
+                ev,
+                RuntimeEvent::HostDisconnected {
+                    host_id: ref h,
+                    will_reconnect: true,
+                    ..
+                } if h == LOCAL_HOST_ID
+            ) {
+                saw_retrying = true;
+                break;
+            }
+        }
+        assert!(saw_retrying, "expected local startup dial to enter retry backoff");
+
+        // 2. Bring up the isolated server socket, then trigger StartLocalServer while old dial sleeps.
+        let child = Command::new(&rex_bin)
+            .args([
+                "server",
+                "run",
+                "--listen",
+                &listen_ep,
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--restore=false",
+                "--exit-empty",
+                "--no-fs",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+        guard.child = Some(child);
+
+        let wait_sock = std::time::Instant::now();
+        while !sock_path.exists() {
+            assert!(
+                wait_sock.elapsed() < Duration::from_secs(5),
+                "isolated rex socket did not appear"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        mgr.send(HostCommand::StartLocalServer {
+            host_id: LOCAL_HOST_ID.to_owned(),
+        })
+        .expect("send StartLocalServer");
+
+        // 3. StartLocalServer must succeed (not reject with "already in progress") and connect promptly.
+        let mut saw_started = false;
+        let mut saw_connected = false;
+        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < done_deadline {
+            let rem = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            match ev {
+                RuntimeEvent::ServerLifecycleFinished {
+                    host_id,
+                    action,
+                    result,
+                } if host_id == LOCAL_HOST_ID && action == "start" => {
+                    assert!(
+                        result.is_ok(),
+                        "StartLocalServer while retrying dial must not fail: {result:?}"
+                    );
+                    saw_started = true;
+                }
+                RuntimeEvent::HostConnected { host_id, .. } if host_id == LOCAL_HOST_ID => {
+                    saw_connected = true;
+                }
+                _ => {}
+            }
+            if saw_started && saw_connected {
+                break;
+            }
+        }
+        assert!(saw_started, "expected StartLocalServer to complete Ok");
+        assert!(
+            saw_connected,
+            "expected immediate HostConnected after StartLocalServer cancelled sleeping dial"
+        );
+        eprintln!(
+            "verified StartLocalServer cancelled retrying dial and connected via {}",
+            rex_bin.display()
         );
 
         mgr.shutdown();
