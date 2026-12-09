@@ -236,7 +236,12 @@ pub enum ClientCommand {
         line: Option<u32>,
         col: Option<u32>,
         remote_host: Option<String>,
+        session_id: Option<String>,
+        block_id: Option<String>,
+        focus: Option<bool>,
     },
+    ViewerClose,
+    ViewerFocusToggle,
     GoToDirectory,
     InsertPath,
     PromptJump {
@@ -458,13 +463,29 @@ pub fn parse_client_command(
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| n > 0);
             let remote_host = get_str("remote_host").or_else(|| get_str("host"));
+            let session_id =
+                get_str("session_id").or_else(|| fallback_session_id.map(ToOwned::to_owned));
+            let block_id =
+                get_str("block_id").or_else(|| fallback_block_id.map(ToOwned::to_owned));
+            let focus = args.and_then(|v| v.get("focus")).and_then(|v| {
+                v.as_bool().or_else(|| match v.as_str() {
+                    Some("true" | "1" | "yes") => Some(true),
+                    Some("false" | "0" | "no") => Some(false),
+                    _ => None,
+                })
+            });
             ClientCommand::ViewerOpen {
                 path,
                 line,
                 col,
                 remote_host,
+                session_id,
+                block_id,
+                focus,
             }
         }
+        "client.viewer.close" => ClientCommand::ViewerClose,
+        "client.viewer.focus" => ClientCommand::ViewerFocusToggle,
         "pane.go_to_directory" => ClientCommand::GoToDirectory,
         "pane.insert_path" => ClientCommand::InsertPath,
         "client.prompt.next" => ClientCommand::PromptJump { next: true },
@@ -684,10 +705,16 @@ mod tests {
             "path": "/home/user/projects/omarex/README.md",
             "line": 42,
             "col": 7,
-            "remote_host": "mac-studio"
+            "remote_host": "mac-studio",
+            "focus": true
         });
-        let cmd = parse_client_command("client.viewer.open", Some(&args), None, None)
-            .expect("client.viewer.open should parse");
+        let cmd = parse_client_command(
+            "client.viewer.open",
+            Some(&args),
+            Some("sess-1"),
+            Some("blk-1"),
+        )
+        .expect("client.viewer.open should parse");
         assert_eq!(
             cmd,
             ClientCommand::ViewerOpen {
@@ -695,7 +722,19 @@ mod tests {
                 line: Some(42),
                 col: Some(7),
                 remote_host: Some("mac-studio".to_owned()),
+                session_id: Some("sess-1".to_owned()),
+                block_id: Some("blk-1".to_owned()),
+                focus: Some(true),
             }
+        );
+
+        assert_eq!(
+            parse_client_command("client.viewer.close", None, None, None).unwrap(),
+            ClientCommand::ViewerClose
+        );
+        assert_eq!(
+            parse_client_command("client.viewer.focus", None, None, None).unwrap(),
+            ClientCommand::ViewerFocusToggle
         );
 
         assert!(

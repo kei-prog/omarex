@@ -2281,7 +2281,7 @@ fn viewer_client_command_image_load_and_keyboard_shortcuts_work_end_to_end() {
     ];
     gpu_renderer::save_rgba_png(&png_path, 2, 2, &rgba).expect("write sample.png");
 
-    // Open via Rex `client.viewer.open` command.
+    // Open via Rex `client.viewer.open` command with `focus: Some(true)`.
     ctrl.execute_client_command(
         LOCAL_HOST_ID,
         ClientCommand::ViewerOpen {
@@ -2289,6 +2289,9 @@ fn viewer_client_command_image_load_and_keyboard_shortcuts_work_end_to_end() {
             line: None,
             col: None,
             remote_host: None,
+            session_id: None,
+            block_id: None,
+            focus: Some(true),
         },
         now,
     );
@@ -8495,6 +8498,245 @@ fn remote_html_viewer_bundles_relative_assets_and_renders_preview() {
     assert!(loaded, "remote bundled HTML should finish loading");
 
     let _ = std::fs::remove_dir_all(&tmp);
+    if let Some(parent) = ctrl.settings_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+#[test]
+fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
+    let mut ctrl = make_test_controller();
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+
+    // 1. Keymap registration advertises `client.viewer.open` with JSON Schema for `path`/`focus`.
+    let keymap_req = build_proto_keymap_request(&ctrl.actions);
+    let viewer_open_def = keymap_req
+        .actions
+        .as_ref()
+        .and_then(|acts| acts.iter().find(|a| a.name == "client.viewer.open"))
+        .expect("client.viewer.open must be advertised in client.keymap");
+    let schema = viewer_open_def
+        .args
+        .as_ref()
+        .expect("client.viewer.open must advertise args JSON schema");
+    assert!(
+        schema["properties"]["path"]["type"].as_str() == Some("string"),
+        "path property must be typed string"
+    );
+    assert!(
+        schema["properties"]["focus"]["type"].as_str() == Some("boolean"),
+        "focus property must be typed boolean"
+    );
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("omarex-viewer-ux-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let png_path = tmp_dir.join("preview.png");
+    let rgba = vec![255u8; 64 * 64 * 4];
+    gpu_renderer::save_rgba_png(&png_path, 64, 64, &rgba).expect("write preview.png");
+
+    // 2. CLI open with `focus: None` opens preview WITHOUT stealing keyboard focus from terminal.
+    ctrl.execute_client_command(
+        LOCAL_HOST_ID,
+        ClientCommand::ViewerOpen {
+            path: png_path.to_string_lossy().into_owned(),
+            line: None,
+            col: None,
+            remote_host: None,
+            session_id: None,
+            block_id: None,
+            focus: None,
+        },
+        now,
+    );
+    assert!(ctrl.ui.viewer.open);
+    assert!(
+        matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)),
+        "default CLI viewer open must not steal keyboard focus from terminal"
+    );
+
+    // Wait for image decode and render a frame so `last_ui_output` has `tiled_panes` + `viewer_split`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        ctrl.poll_media_events();
+        if ctrl
+            .ui
+            .viewer
+            .active_tab()
+            .is_some_and(|t| matches!(t.content, ViewerContent::Image(_)))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let frame_in = ctrl.build_ui_frame_input(now);
+    let out = ctrl.ui.render(&frame_in, &ctrl.theme, now, 0.0);
+    ctrl.win.last_ui_output = Some(out);
+
+    // 3. `pane.focus.right` moves focus into the open preview pane; terminal meta is unfocused.
+    ctrl.execute_client_command(
+        LOCAL_HOST_ID,
+        ClientCommand::FocusPane(tr3x_bridge::PaneDirection::Right),
+        now,
+    );
+    assert_eq!(ctrl.ui.focus.current(), &FocusTarget::Viewer);
+    let frame_while_viewer_focused = ctrl.build_ui_frame_input(now);
+    assert!(
+        frame_while_viewer_focused.pane_metas.iter().all(|m| !m.focused),
+        "terminal panes must not appear focused while viewer owns keyboard focus"
+    );
+
+    // 4. Keymap shortcut `Ctrl+Alt+Left` (`pane.focus.left`) works WHILE viewer is focused!
+    ctrl.handle_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::Unidentified,
+            canonical_key: "left".to_owned(),
+            text: None,
+            unshifted_codepoint: 0,
+            mods: Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(
+        matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)),
+        "pane.focus.left keybinding must return focus from viewer back to terminal"
+    );
+
+    // 5. `pane.focus_next` cycles Terminal -> Viewer -> Terminal even with 1 terminal pane.
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::FocusNextPane, now);
+    assert_eq!(ctrl.ui.focus.current(), &FocusTarget::Viewer);
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::FocusNextPane, now);
+    assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
+
+    // 6. Toolbar single-click Maximize & ZoomIn do NOT double-execute!
+    let frame_in = ctrl.build_ui_frame_input(now);
+    let out = ctrl.ui.render(&frame_in, &ctrl.theme, now, 0.0);
+    ctrl.ui.viewer.sync_render_metrics(&out.viewer_metrics);
+    let max_hit = out
+        .draw_list
+        .hits
+        .iter()
+        .find(|h| h.target == HitTarget::ViewerMaximizeToggle)
+        .expect("maximize button hit")
+        .rect
+        .center();
+    let zin_hit = out
+        .draw_list
+        .hits
+        .iter()
+        .find(|h| h.target == HitTarget::ViewerZoomIn)
+        .expect("zoom in button hit")
+        .rect
+        .center();
+    ctrl.win.last_ui_output = Some(out);
+
+    assert!(!ctrl.ui.viewer.maximized);
+    ctrl.handle_pointer_down(
+        max_hit.0,
+        max_hit.1,
+        PointerButton::Left,
+        Modifiers::default(),
+        0,
+        now,
+    );
+    assert!(
+        ctrl.ui.viewer.maximized,
+        "single click on Maximize button must toggle maximized once (not double-toggle)"
+    );
+    ctrl.handle_pointer_down(
+        max_hit.0,
+        max_hit.1,
+        PointerButton::Left,
+        Modifiers::default(),
+        10,
+        now,
+    );
+    assert!(!ctrl.ui.viewer.maximized);
+
+    let before_zoom = match &ctrl.ui.viewer.active_tab().unwrap().content {
+        ViewerContent::Image(img) => img
+            .viewport
+            .effective_zoom(img.width, img.height, img.last_canvas_rect.unwrap()),
+        _ => panic!("expected image"),
+    };
+    ctrl.handle_pointer_down(
+        zin_hit.0,
+        zin_hit.1,
+        PointerButton::Left,
+        Modifiers::default(),
+        20,
+        now,
+    );
+    let after_zoom = match &ctrl.ui.viewer.active_tab().unwrap().content {
+        ViewerContent::Image(img) => img.viewport.zoom,
+        _ => panic!("expected image"),
+    };
+    let ratio = after_zoom / before_zoom;
+    assert!(
+        (ratio - ui_chrome::ZOOM_STEP_FACTOR).abs() < 0.02,
+        "single click on ZoomIn must apply 1× ZOOM_STEP_FACTOR, got ratio {ratio}"
+    );
+
+    // 7. Trackpad PixelDelta scroll without Ctrl does NOT explode zoom to MAX_ZOOM!
+    ctrl.ui.viewer.zoom_fit();
+    let viewer_center = ctrl
+        .win
+        .last_ui_output
+        .as_ref()
+        .unwrap()
+        .viewer_split
+        .unwrap()
+        .viewer_rect
+        .center();
+    for _ in 0..20 {
+        ctrl.handle_pointer_wheel_with_kind(
+            viewer_center.0,
+            viewer_center.1,
+            0.0,
+            4.0,
+            Modifiers::default(),
+            true,
+        );
+    }
+    match &ctrl.ui.viewer.active_tab().unwrap().content {
+        ViewerContent::Image(img) => {
+            assert!(
+                img.viewport.fit_mode,
+                "plain trackpad scroll in Fit mode must not explode zoom"
+            );
+        }
+        _ => panic!("expected image"),
+    }
+
+    // 8. Ctrl+scroll smoothly zooms proportionally instead of jumping to MAX_ZOOM.
+    ctrl.handle_pointer_wheel_with_kind(
+        viewer_center.0,
+        viewer_center.1,
+        0.0,
+        20.0,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        true,
+    );
+    match &ctrl.ui.viewer.active_tab().unwrap().content {
+        ViewerContent::Image(img) => {
+            assert!(!img.viewport.fit_mode);
+            assert!(img.viewport.zoom < ui_chrome::MAX_ZOOM);
+        }
+        _ => panic!("expected image"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
     }

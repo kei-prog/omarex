@@ -429,6 +429,28 @@ impl OmarexController {
         column: Option<u32>,
         kind: Option<TargetKind>,
     ) -> u64 {
+        self.open_local_path_in_viewer_with_options(
+            resolved_path,
+            display_path,
+            line,
+            column,
+            kind,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_local_path_in_viewer_with_options(
+        &mut self,
+        resolved_path: PathBuf,
+        display_path: String,
+        line: Option<u32>,
+        column: Option<u32>,
+        kind: Option<TargetKind>,
+        focus: bool,
+        reload_if_open: bool,
+    ) -> u64 {
         let path_key = resolved_path.to_string_lossy().into_owned();
         let tab_label = if display_path.is_empty() {
             path_key.clone()
@@ -436,7 +458,7 @@ impl OmarexController {
             display_path
         };
 
-        // If this exact local file is already loaded in a viewer tab, focus & jump immediately.
+        // If this exact local file is already loaded in a viewer tab, select & optionally reload/jump.
         if let Some(existing) = self
             .ui
             .viewer
@@ -453,7 +475,30 @@ impl OmarexController {
         {
             let (tab_id, is_text, is_pdf) = existing;
             self.ui.viewer.select_tab_by_id(tab_id);
-            if let Some(l) = line {
+            if reload_if_open {
+                let media_kind = Self::media_kind_for_target(kind);
+                let resolved_media = media_kind.resolve(&resolved_path);
+                let initial_page = if resolved_media == MediaKind::Pdf {
+                    line.map(|p| p as usize)
+                } else {
+                    if let Some(l) = line {
+                        self.win.pending_tab_jump_lines.insert(tab_id, (l, column));
+                    }
+                    None
+                };
+                if let Some(page) = initial_page {
+                    self.win.media_backend.request_load_local_at(
+                        tab_id,
+                        resolved_path,
+                        media_kind,
+                        Some(page),
+                    );
+                } else {
+                    self.win
+                        .media_backend
+                        .request_load_local(tab_id, resolved_path, media_kind);
+                }
+            } else if let Some(l) = line {
                 if is_text {
                     self.ui
                         .viewer
@@ -469,7 +514,9 @@ impl OmarexController {
                     self.win.pending_tab_jump_lines.insert(tab_id, (l, column));
                 }
             }
-            self.ui.focus_viewer();
+            if focus {
+                self.ui.focus_viewer();
+            }
             self.win.force_immediate_resize = true;
             self.win.needs_redraw = true;
             return tab_id;
@@ -503,7 +550,9 @@ impl OmarexController {
                 .media_backend
                 .request_load_local(tab_id, resolved_path, media_kind);
         }
-        self.ui.focus_viewer();
+        if focus {
+            self.ui.focus_viewer();
+        }
         self.win.force_immediate_resize = true;
         self.win.needs_redraw = true;
         tab_id
@@ -516,6 +565,18 @@ impl OmarexController {
         kind: TargetKind,
         line: Option<u32>,
         column: Option<u32>,
+    ) -> u64 {
+        self.open_remote_path_in_viewer_with_focus(key, remote_path, kind, line, column, true)
+    }
+
+    pub(super) fn open_remote_path_in_viewer_with_focus(
+        &mut self,
+        key: &BlockKey,
+        remote_path: &str,
+        kind: TargetKind,
+        line: Option<u32>,
+        column: Option<u32>,
+        focus: bool,
     ) -> u64 {
         let host_label = self
             .workspace
@@ -574,10 +635,56 @@ impl OmarexController {
             if_none_match,
             max_bytes: None,
         });
-        self.ui.focus_viewer();
+        if focus {
+            self.ui.focus_viewer();
+        }
         self.win.force_immediate_resize = true;
         self.win.needs_redraw = true;
         tab_id
+    }
+
+    pub(super) fn resolve_block_key_for_host(
+        &self,
+        host_id: &str,
+        session_id: Option<&str>,
+        block_id: Option<&str>,
+    ) -> Option<BlockKey> {
+        if let (Some(sid), Some(bid)) = (
+            session_id.filter(|s| !s.is_empty()),
+            block_id.filter(|b| !b.is_empty()),
+        ) {
+            return Some(BlockKey::new(host_id, sid, bid));
+        }
+        if let Some(focused) = self.focused_block_key()
+            && focused.host_id == host_id
+            && session_id.is_none_or(|sid| sid == focused.session_id)
+        {
+            return Some(focused);
+        }
+        let host = self.workspace.host(host_id)?;
+        if let Some(sid) = session_id.filter(|s| !s.is_empty())
+            && let Some(sess) = host.sessions.get(sid)
+            && let Some(bid) = sess
+                .view
+                .as_ref()
+                .and_then(active_window_of_view)
+                .and_then(primary_block_id_of_window)
+                .map(str::to_owned)
+        {
+            return Some(BlockKey::new(host_id, sid, bid));
+        }
+        for (sid, sess) in &host.sessions {
+            if let Some(bid) = sess
+                .view
+                .as_ref()
+                .and_then(active_window_of_view)
+                .and_then(primary_block_id_of_window)
+                .map(str::to_owned)
+            {
+                return Some(BlockKey::new(host_id, sid, bid));
+            }
+        }
+        None
     }
 
     pub(super) fn resolve_remote_viewer_host_id(&self, host_ref: &str) -> String {

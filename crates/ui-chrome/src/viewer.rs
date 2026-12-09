@@ -927,6 +927,33 @@ impl TextViewerState {
         self.scroll_y = (self.scroll_y + delta_y).clamp(0.0, self.max_scroll());
     }
 
+    /// Applies a horizontal scroll delta in logical pixels when line-wrapping is disabled
+    /// (positive scrolls right).
+    pub fn scroll_x_by(&mut self, delta_x: f32) -> bool {
+        if !delta_x.is_finite()
+            || self.word_wrap
+            || (self.has_html_preview() && !self.raw_markdown)
+        {
+            return false;
+        }
+        let max_line_w = self
+            .cached_row_map
+            .iter()
+            .map(|r| r.plain_text.chars().count() as f32 * r.cell_w.max(self.mono_cell_w.max(6.0)))
+            .fold(0.0f32, f32::max);
+        let viewport_w = self
+            .last_body_rect
+            .map_or(0.0, |b| (b.w - 64.0).max(0.0));
+        let max_scroll_x = (max_line_w - viewport_w + 32.0).max(0.0);
+        let next = (self.scroll_x + delta_x).clamp(0.0, max_scroll_x);
+        if (next - self.scroll_x).abs() > 0.01 {
+            self.scroll_x = next;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Scrolls directly to a normalized vertical fraction in `0.0..=1.0`.
     pub fn scroll_to_fraction(&mut self, fraction: f32) {
         let f = if fraction.is_finite() {
@@ -1337,6 +1364,93 @@ impl MediaViewportState {
         self.fit_mode = true;
         self.zoom = 1.0;
         self.pan_offset = (0.0, 0.0);
+    }
+
+    /// Smoothly multiplies zoom by `factor` while keeping the media pixel under `anchor_px`
+    /// stationary on screen.
+    pub fn zoom_by_at(
+        &mut self,
+        factor: f32,
+        anchor_px: (f32, f32),
+        media_w: u32,
+        media_h: u32,
+        canvas: Option<RectF>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old_zoom = match self.mode() {
+            MediaViewportMode::FitToCanvas => {
+                canvas.map_or(1.0, |c| compute_fit_zoom(media_w, media_h, c))
+            }
+            MediaViewportMode::Manual { zoom, .. } => zoom,
+        };
+        let old_pan = if self.fit_mode {
+            (0.0, 0.0)
+        } else {
+            self.pan_offset
+        };
+        let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let ratio = if old_zoom > 1e-6 {
+            new_zoom / old_zoom
+        } else {
+            1.0
+        };
+        self.fit_mode = false;
+        self.zoom = new_zoom;
+        if let Some(c) = canvas {
+            let (cx, cy) = c.center();
+            let rx = anchor_px.0 - cx;
+            let ry = anchor_px.1 - cy;
+            self.pan_offset = (
+                rx - (rx - old_pan.0) * ratio,
+                ry - (ry - old_pan.1) * ratio,
+            );
+            self.clamp_pan(media_w, media_h, c);
+        } else {
+            self.pan_offset = (old_pan.0 * ratio, old_pan.1 * ratio);
+        }
+    }
+
+    /// Toggles between `FitToCanvas` and an inspected zoom level (`100%` for large media,
+    /// `2×` fit zoom for smaller media) anchored at `anchor_px`.
+    pub fn toggle_double_click_zoom_at(
+        &mut self,
+        anchor_px: (f32, f32),
+        media_w: u32,
+        media_h: u32,
+        canvas: Option<RectF>,
+    ) {
+        let fit_zoom = canvas.map_or(1.0, |c| compute_fit_zoom(media_w, media_h, c));
+        let currently_fit = self.fit_mode || (self.zoom - fit_zoom).abs() <= fit_zoom * 0.05;
+        if currently_fit {
+            let target_zoom = if fit_zoom < 0.85 {
+                1.0
+            } else {
+                (fit_zoom * 2.0).clamp(MIN_ZOOM, MAX_ZOOM)
+            };
+            let factor = if fit_zoom > 1e-6 {
+                target_zoom / fit_zoom
+            } else {
+                2.0
+            };
+            self.zoom_by_at(factor, anchor_px, media_w, media_h, canvas);
+        } else {
+            self.zoom_fit();
+        }
+    }
+
+    /// Returns `true` when manual zoom overflows `canvas` along at least one axis (so 2D pan is meaningful).
+    #[must_use]
+    pub fn can_pan(&self, media_w: u32, media_h: u32, canvas: Option<RectF>) -> bool {
+        if self.fit_mode {
+            return false;
+        }
+        let Some(c) = canvas else {
+            return false;
+        };
+        let scale = self.effective_zoom(media_w, media_h, c);
+        media_w as f32 * scale > c.w + 1.0 || media_h as f32 * scale > c.h + 1.0
     }
 
     /// Translates the viewport by `(dx, dy)` logical pixels in Manual mode and clamps to valid pan limits.
@@ -2687,6 +2801,100 @@ impl ViewerState {
                 pdf.viewport.zoom_fit();
                 true
             }
+            _ => false,
+        }
+    }
+
+    /// Smoothly zooms the active Image, Video, or PDF tab around `(px, py)` by `factor`.
+    pub fn zoom_by_at(&mut self, factor: f32, px: f32, py: f32) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        match &mut tab.content {
+            ViewerContent::Image(img) => {
+                img.viewport
+                    .zoom_by_at(factor, (px, py), img.width, img.height, img.last_canvas_rect);
+                true
+            }
+            ViewerContent::Video(vid) => {
+                vid.viewport
+                    .zoom_by_at(factor, (px, py), vid.width, vid.height, vid.last_canvas_rect);
+                true
+            }
+            ViewerContent::Pdf(pdf) => {
+                pdf.viewport.zoom_by_at(
+                    factor,
+                    (px, py),
+                    pdf.page_width,
+                    pdf.page_height,
+                    pdf.last_canvas_rect,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Toggles Fit ⇔ 100%/2× zoom on double-click at `(px, py)` for the active media tab.
+    pub fn toggle_double_click_zoom_at(&mut self, px: f32, py: f32) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        match &mut tab.content {
+            ViewerContent::Image(img) => {
+                img.viewport.toggle_double_click_zoom_at(
+                    (px, py),
+                    img.width,
+                    img.height,
+                    img.last_canvas_rect,
+                );
+                true
+            }
+            ViewerContent::Video(vid) => {
+                vid.viewport.toggle_double_click_zoom_at(
+                    (px, py),
+                    vid.width,
+                    vid.height,
+                    vid.last_canvas_rect,
+                );
+                true
+            }
+            ViewerContent::Pdf(pdf) => {
+                pdf.viewport.toggle_double_click_zoom_at(
+                    (px, py),
+                    pdf.page_width,
+                    pdf.page_height,
+                    pdf.last_canvas_rect,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the active Image, Video, or PDF tab is zoomed larger than its canvas.
+    #[must_use]
+    pub fn can_pan_active(&self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        match &tab.content {
+            ViewerContent::Image(img) => img.viewport.can_pan(img.width, img.height, img.last_canvas_rect),
+            ViewerContent::Video(vid) => vid.viewport.can_pan(vid.width, vid.height, vid.last_canvas_rect),
+            ViewerContent::Pdf(pdf) => pdf
+                .viewport
+                .can_pan(pdf.page_width, pdf.page_height, pdf.last_canvas_rect),
+            _ => false,
+        }
+    }
+
+    /// Horizontally scrolls the active unwrapped Text/Code tab by `delta_x` pixels.
+    pub fn scroll_x_by(&mut self, delta_x: f32) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        match &mut tab.content {
+            ViewerContent::Text(txt) => txt.scroll_x_by(delta_x),
             _ => false,
         }
     }

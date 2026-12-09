@@ -55,7 +55,7 @@ pub fn build_proto_keymap_request_with_overrides(
             description: None,
             category: Some(entry.category.clone()),
             keywords: (!entry.keywords.is_empty()).then(|| entry.keywords.clone()),
-            args: None,
+            args: entry.args.clone(),
             repeats: None,
             source: None,
         })

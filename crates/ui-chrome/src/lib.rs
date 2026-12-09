@@ -965,7 +965,6 @@ impl UiTree {
                 UiAction::Viewer(ViewerAction::SelectTab { tab_id })
             }
             HitTarget::ViewerTabClose { tab_id } => {
-                self.close_viewer_tab(tab_id);
                 UiAction::Viewer(ViewerAction::CloseTab { tab_id })
             }
             HitTarget::ViewerCopyPath => {
@@ -1000,7 +999,6 @@ impl UiTree {
                 })
             }
             HitTarget::ViewerMaximizeToggle => {
-                self.viewer.toggle_maximized();
                 self.focus_viewer();
                 UiAction::Viewer(ViewerAction::ToggleMaximize)
             }
@@ -1010,17 +1008,14 @@ impl UiTree {
             }
             HitTarget::ViewerWrapToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_wrap();
                 UiAction::Viewer(ViewerAction::ToggleWrap)
             }
             HitTarget::ViewerRawToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_raw_markdown();
                 UiAction::Viewer(ViewerAction::ToggleRawMarkdown)
             }
             HitTarget::ViewerDiffToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_diff_mode();
                 UiAction::Viewer(ViewerAction::ToggleDiff)
             }
             HitTarget::ViewerLink { url } => {
@@ -1041,21 +1036,18 @@ impl UiTree {
                 if self.viewer.open && self.viewer.search.open {
                     self.focus.focus_viewer_search();
                 }
-                self.viewer.prev_search_match();
                 UiAction::Viewer(ViewerAction::SearchPrev)
             }
             HitTarget::ViewerSearchNext => {
                 if self.viewer.open && self.viewer.search.open {
                     self.focus.focus_viewer_search();
                 }
-                self.viewer.next_search_match();
                 UiAction::Viewer(ViewerAction::SearchNext)
             }
             HitTarget::ViewerSearchCaseToggle => {
                 if self.viewer.open && self.viewer.search.open {
                     self.focus.focus_viewer_search();
                 }
-                self.viewer.toggle_search_case();
                 UiAction::Viewer(ViewerAction::SearchToggleCase)
             }
             HitTarget::ViewerSearchClose => {
@@ -1067,22 +1059,18 @@ impl UiTree {
             }
             HitTarget::ViewerZoomOut => {
                 self.focus_viewer();
-                self.viewer.zoom_out();
                 UiAction::Viewer(ViewerAction::ZoomOut)
             }
             HitTarget::ViewerZoomReset => {
                 self.focus_viewer();
-                self.viewer.zoom_reset();
                 UiAction::Viewer(ViewerAction::ZoomReset)
             }
             HitTarget::ViewerZoomIn => {
                 self.focus_viewer();
-                self.viewer.zoom_in();
                 UiAction::Viewer(ViewerAction::ZoomIn)
             }
             HitTarget::ViewerZoomFit => {
                 self.focus_viewer();
-                self.viewer.zoom_fit();
                 UiAction::Viewer(ViewerAction::ZoomFit)
             }
             HitTarget::ViewerCanvas => {
@@ -1091,7 +1079,6 @@ impl UiTree {
             }
             HitTarget::ViewerVideoPlayPause => {
                 self.focus_viewer();
-                self.viewer.toggle_video_play_pause();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleVideoPlayPause { tab_id: tab.id })
                 })
@@ -1099,7 +1086,6 @@ impl UiTree {
             HitTarget::ViewerVideoSeekBar => {
                 self.focus_viewer();
                 let fraction = scrub_fraction_from_x(hit_rect, px);
-                self.viewer.seek_active_video_fraction(fraction);
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::SeekVideo {
                         tab_id: tab.id,
@@ -1109,21 +1095,18 @@ impl UiTree {
             }
             HitTarget::ViewerVideoMuteToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_video_mute();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleVideoMute { tab_id: tab.id })
                 })
             }
             HitTarget::ViewerVideoLoopToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_video_loop();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleVideoLoop { tab_id: tab.id })
                 })
             }
             HitTarget::ViewerAudioPlayPause => {
                 self.focus_viewer();
-                self.viewer.toggle_audio_play_pause();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleAudioPlayPause { tab_id: tab.id })
                 })
@@ -1131,7 +1114,6 @@ impl UiTree {
             HitTarget::ViewerAudioSeekBar | HitTarget::ViewerAudioWaveform => {
                 self.focus_viewer();
                 let fraction = scrub_fraction_from_x(hit_rect, px);
-                self.viewer.seek_active_audio_fraction(fraction);
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::SeekAudio {
                         tab_id: tab.id,
@@ -1141,14 +1123,12 @@ impl UiTree {
             }
             HitTarget::ViewerAudioMuteToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_audio_mute();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleAudioMute { tab_id: tab.id })
                 })
             }
             HitTarget::ViewerAudioLoopToggle => {
                 self.focus_viewer();
-                self.viewer.toggle_audio_loop();
                 self.viewer.active_tab().map_or(UiAction::None, |tab| {
                     UiAction::Viewer(ViewerAction::ToggleAudioLoop { tab_id: tab.id })
                 })

@@ -1167,17 +1167,38 @@ impl ApplicationHandler<AppWakeEvent> for OmarexApp {
                     .and_then(|windows| windows.get_mut(&window_id))
                 {
                     let scale = win.context.scale_factor().max(0.5);
-                    let (dx_px, dy_px) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (x * 54.0, y * 54.0),
+                    let (dx_px, dy_px, is_pixel_delta) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x * 54.0, y * 54.0, false),
                         MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => {
-                            (x as f32 / scale, y as f32 / scale)
+                            (x as f32 / scale, y as f32 / scale, true)
                         }
                     };
                     let (px, py) = win.pointer_logical;
                     let mods = winit_mods_to_bridge(self.modifiers);
                     self.controller
                         .with_window_context(&mut win.context, |ctrl| {
-                            ctrl.handle_pointer_wheel(px, py, dx_px, dy_px, mods);
+                            ctrl.handle_pointer_wheel_with_kind(
+                                px,
+                                py,
+                                dx_px,
+                                dy_px,
+                                mods,
+                                is_pixel_delta,
+                            );
+                        });
+                }
+            }
+
+            WindowEvent::PinchGesture { delta, .. } => {
+                if let Some(win) = self
+                    .lifecycle
+                    .windows_mut()
+                    .and_then(|windows| windows.get_mut(&window_id))
+                {
+                    let (px, py) = win.pointer_logical;
+                    self.controller
+                        .with_window_context(&mut win.context, |ctrl| {
+                            ctrl.handle_pinch_gesture(px, py, delta as f32);
                         });
                 }
             }

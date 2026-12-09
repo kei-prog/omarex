@@ -101,6 +101,8 @@ pub struct ActionEntry {
     pub keywords: String,
     pub shortcut_hint: Option<String>,
     pub is_tr3x: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
 }
 
 /// Fuzzy search match returned by [`ActionRegistry::search`].
@@ -360,6 +362,7 @@ impl ActionRegistry {
                 keywords: w.keywords.clone(),
                 shortcut_hint: None,
                 is_tr3x,
+                args: None,
             });
         }
     }
@@ -650,6 +653,24 @@ pub fn builtin_client_actions() -> Vec<ActionEntry> {
             "View",
             "file image link",
         ),
+        (
+            "client.viewer.open",
+            "Open File in Preview",
+            "View",
+            "preview file image pdf markdown html open",
+        ),
+        (
+            "client.viewer.close",
+            "Close Preview Pane",
+            "View",
+            "preview viewer close hide",
+        ),
+        (
+            "client.viewer.focus",
+            "Toggle Focus Between Terminal and Preview",
+            "View",
+            "preview viewer focus switch pane",
+        ),
         ("client.mode.enter", "Enter Key Mode", "Keymap", "mode"),
         ("client.mode.exit", "Exit Key Mode", "Keymap", "mode"),
         (
@@ -669,8 +690,41 @@ pub fn builtin_client_actions() -> Vec<ActionEntry> {
             keywords: (*kw).to_owned(),
             shortcut_hint: None,
             is_tr3x: false,
+            args: builtin_action_args_schema(name),
         })
         .collect()
+}
+
+fn builtin_action_args_schema(name: &str) -> Option<serde_json::Value> {
+    match name {
+        "client.viewer.open" => Some(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Local or remote file path (optionally with :line or :line:col)."
+                },
+                "line": {
+                    "type": "integer",
+                    "description": "Optional 1-based line number (or PDF page)."
+                },
+                "col": {
+                    "type": "integer",
+                    "description": "Optional 1-based column number."
+                },
+                "remote_host": {
+                    "type": "string",
+                    "description": "Optional Rex host ID or label when opening a remote file."
+                },
+                "focus": {
+                    "type": "boolean",
+                    "description": "Move keyboard focus into the preview pane (default: false)."
+                }
+            },
+            "required": ["path"]
+        })),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

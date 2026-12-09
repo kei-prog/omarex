@@ -48,8 +48,11 @@ impl OmarexController {
             return;
         }
 
-        // Overlays handle press events only; releases never leak to underlying PTY.
-        if self.ui.focus.is_overlay_focused() {
+        // True modal/text overlays consume input before global keybindings.
+        // The docked Viewer pane is a first-class split pane (not a modal trap), so global and
+        // pane-navigation keybindings (`Alt+H/L`, `Ctrl+Shift+Y`, `Ctrl+Tab`, etc.) resolve first.
+        let viewer_focused = matches!(self.ui.focus.current(), FocusTarget::Viewer);
+        if self.ui.focus.is_overlay_focused() && !viewer_focused {
             if !input.pressed {
                 return;
             }
@@ -92,10 +95,12 @@ impl OmarexController {
                     }
                     _ => {}
                 },
-                FocusTarget::Viewer => self.handle_viewer_key(input, now),
                 FocusTarget::ViewerSearch => self.handle_viewer_search_key(input, now),
-                FocusTarget::Terminal(_) => {}
+                FocusTarget::Viewer | FocusTarget::Terminal(_) => {}
             }
+            return;
+        }
+        if viewer_focused && !input.pressed {
             return;
         }
 
@@ -173,6 +178,13 @@ impl OmarexController {
                     self.refresh_which_key_overlay();
                 }
             }
+        }
+
+        if viewer_focused {
+            if input.pressed && !input.composing {
+                self.handle_viewer_key(input, now);
+            }
+            return;
         }
 
         // Pass directly through to focused terminal via `PaneStore::encode_key`!
@@ -294,6 +306,39 @@ impl OmarexController {
         self.dispatch_viewer_action(ViewerAction::CopyPathLine { path, line }, now);
     }
 
+    pub(super) fn copy_viewer_selection_or_path_line(&mut self, now: Instant) {
+        let copied_sel = self.ui.viewer.active_tab().and_then(|t| match &t.content {
+            ViewerContent::Text(txt) => txt.selected_text().map(|s| {
+                let rects = txt
+                    .selection_viewport_rects()
+                    .into_iter()
+                    .map(rectf_to_gpu)
+                    .collect::<Vec<_>>();
+                let clip = txt
+                    .last_body_rect
+                    .map(|r| rectf_to_gpu(r).to_clip_rect())
+                    .unwrap_or(ClipRect::UNBOUNDED);
+                (s, rects, clip)
+            }),
+            _ => None,
+        });
+        if let Some((text, rects, clip)) = copied_sel {
+            if self.clipboard_enabled {
+                set_system_clipboard_text(&text);
+            }
+            self.trigger_copy_shine_at_layer(rects, clip, layers::MODAL - 1, now);
+            let line_count = text.lines().count().max(1);
+            self.push_toast_at(
+                ToastSeverity::Info,
+                "Copied selection",
+                format!("{line_count} line(s)"),
+                now,
+            );
+        } else {
+            self.copy_viewer_path_line(now);
+        }
+    }
+
     fn handle_viewer_key(&mut self, input: &KeyInputEvent, now: Instant) {
         let key = input.canonical_key.as_str();
         let active_tab_id = self.ui.viewer.active_tab().map(|t| t.id);
@@ -325,36 +370,7 @@ impl OmarexController {
             return;
         }
         if (input.mods.ctrl || input.mods.super_key) && key == "c" {
-            let copied_sel = self.ui.viewer.active_tab().and_then(|t| match &t.content {
-                ViewerContent::Text(txt) => txt.selected_text().map(|s| {
-                    let rects = txt
-                        .selection_viewport_rects()
-                        .into_iter()
-                        .map(rectf_to_gpu)
-                        .collect::<Vec<_>>();
-                    let clip = txt
-                        .last_body_rect
-                        .map(|r| rectf_to_gpu(r).to_clip_rect())
-                        .unwrap_or(ClipRect::UNBOUNDED);
-                    (s, rects, clip)
-                }),
-                _ => None,
-            });
-            if let Some((text, rects, clip)) = copied_sel {
-                if self.clipboard_enabled {
-                    set_system_clipboard_text(&text);
-                }
-                self.trigger_copy_shine_at_layer(rects, clip, layers::MODAL - 1, now);
-                let line_count = text.lines().count().max(1);
-                self.push_toast_at(
-                    ToastSeverity::Info,
-                    "Copied selection",
-                    format!("{line_count} line(s)"),
-                    now,
-                );
-            } else {
-                self.copy_viewer_path_line(now);
-            }
+            self.copy_viewer_selection_or_path_line(now);
             return;
         }
         if input.mods.ctrl && key == "tab" {
@@ -488,6 +504,11 @@ impl OmarexController {
                         .is_some_and(|t| matches!(t.content, ViewerContent::Pdf(_)))
                 {
                     self.dispatch_viewer_action(ViewerAction::PdfPrevPage { tab_id }, now);
+                } else {
+                    self.ui.viewer.prev_tab();
+                    if self.ui.viewer.search.open {
+                        self.ui.viewer.recompute_search();
+                    }
                 }
             }
             "]" => {
@@ -499,6 +520,11 @@ impl OmarexController {
                         .is_some_and(|t| matches!(t.content, ViewerContent::Pdf(_)))
                 {
                     self.dispatch_viewer_action(ViewerAction::PdfNextPage { tab_id }, now);
+                } else {
+                    self.ui.viewer.next_tab();
+                    if self.ui.viewer.search.open {
+                        self.ui.viewer.recompute_search();
+                    }
                 }
             }
             "left" => {
@@ -989,24 +1015,31 @@ impl OmarexController {
         }
         self.win.needs_redraw = true;
 
-        // Middle-click on a tab closes it immediately (`gui-spec.md §2.2`).
+        // Middle-click on a terminal tab or viewer tab closes it immediately.
         if button == PointerButton::Middle {
-            if let Some(out) = &self.win.last_ui_output
-                && let Some(HitTarget::TabCard {
-                    host_id,
-                    session_id,
-                    window_id,
-                }) = out.draw_list.hit_test(px, py).cloned()
-            {
-                self.dispatch_ui_action(
-                    UiAction::CloseTab {
+            if let Some(out) = &self.win.last_ui_output {
+                match out.draw_list.hit_test(px, py).cloned() {
+                    Some(HitTarget::TabCard {
                         host_id,
                         session_id,
                         window_id,
-                    },
-                    now,
-                );
-                return;
+                    }) => {
+                        self.dispatch_ui_action(
+                            UiAction::CloseTab {
+                                host_id,
+                                session_id,
+                                window_id,
+                            },
+                            now,
+                        );
+                        return;
+                    }
+                    Some(HitTarget::ViewerTab { tab_id }) => {
+                        self.dispatch_viewer_action(ViewerAction::CloseTab { tab_id }, now);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             // Middle-click paste inside terminal (Linux primary selection with clipboard fallback).
             self.handle_primary_paste(now);
@@ -1244,6 +1277,23 @@ impl OmarexController {
         } else {
             UiAction::None
         };
+
+        if button == PointerButton::Left && matches!(hit_target, Some(HitTarget::ViewerCanvas)) {
+            let is_double_click = self
+                .win
+                .last_viewer_canvas_click
+                .is_some_and(|(prev_t, prev_pos)| {
+                    now.duration_since(prev_t) <= Duration::from_millis(400)
+                        && (px - prev_pos.0).hypot(py - prev_pos.1) < 6.0
+                });
+            if is_double_click {
+                self.win.last_viewer_canvas_click = None;
+                self.ui.focus_viewer();
+                self.ui.viewer.toggle_double_click_zoom_at(px, py);
+                return;
+            }
+            self.win.last_viewer_canvas_click = Some((now, (px, py)));
+        }
 
         if button == PointerButton::Left && matches!(hit_target, Some(HitTarget::ViewerTextBody)) {
             let clicks = if let Some((prev_t, prev_pos, prev_count)) = self.win.last_viewer_click
@@ -1658,6 +1708,21 @@ impl OmarexController {
         delta_y_px: f32,
         mods: Modifiers,
     ) {
+        self.handle_pointer_wheel_with_kind(px, py, delta_x_px, delta_y_px, mods, false);
+    }
+
+    /// Handles pointer wheel / touchpad scroll with explicit `is_pixel_delta` distinction so
+    /// trackpads pan smoothly instead of slamming zoom, while mouse wheels and Ctrl+scroll zoom
+    /// smoothly around the pointer position.
+    pub fn handle_pointer_wheel_with_kind(
+        &mut self,
+        px: f32,
+        py: f32,
+        delta_x_px: f32,
+        delta_y_px: f32,
+        mods: Modifiers,
+        is_pixel_delta: bool,
+    ) {
         self.win.pointer_pos = (px, py);
         self.win.needs_redraw = true;
 
@@ -1672,20 +1737,56 @@ impl OmarexController {
             return;
         }
 
-        // 1. Scroll or zoom inside the docked right-hand Viewer Pane if pointer is over it.
+        // 1. Scroll, pan, or smooth-zoom inside the docked right-hand Viewer Pane if pointer is over it.
         if let Some(out) = &self.win.last_ui_output
             && let Some(vs) = out.viewer_split
             && vs.viewer_rect.contains(px, py)
         {
+            let active_tab_id = self.ui.viewer.active_tab().map(|t| t.id);
             match self.ui.viewer.active_tab().map(|t| &t.content) {
                 Some(ViewerContent::Text(_)) => {
-                    self.ui.viewer.scroll_by(-delta_y_px);
+                    if mods.shift && delta_x_px.abs() < 0.01 && delta_y_px.abs() > 0.01 {
+                        self.ui.viewer.scroll_x_by(-delta_y_px);
+                    } else {
+                        if delta_y_px.abs() > 0.01 {
+                            self.ui.viewer.scroll_by(-delta_y_px);
+                        }
+                        if delta_x_px.abs() > 0.01 {
+                            self.ui.viewer.scroll_x_by(-delta_x_px);
+                        }
+                    }
                 }
                 Some(ViewerContent::Image(_) | ViewerContent::Video(_) | ViewerContent::Pdf(_)) => {
-                    if delta_y_px > 0.0 {
-                        self.ui.viewer.zoom_in();
-                    } else if delta_y_px < 0.0 {
-                        self.ui.viewer.zoom_out();
+                    let is_pdf = self
+                        .ui
+                        .viewer
+                        .active_tab()
+                        .is_some_and(|t| matches!(t.content, ViewerContent::Pdf(_)));
+                    let wants_zoom = mods.ctrl || mods.super_key || !is_pixel_delta;
+                    if wants_zoom {
+                        if delta_y_px.abs() > 0.01 {
+                            let sensitivity = if is_pixel_delta { 0.005 } else { 0.0038 };
+                            let factor = (delta_y_px * sensitivity).exp().clamp(0.7, 1.45);
+                            self.ui.viewer.zoom_by_at(factor, px, py);
+                        }
+                    } else if self.ui.viewer.can_pan_active() {
+                        self.ui.viewer.pan_by(delta_x_px, delta_y_px);
+                    } else if is_pdf && let Some(tab_id) = active_tab_id {
+                        self.win.viewer_pdf_scroll_accum += delta_y_px;
+                        const PDF_PAGE_THRESHOLD: f32 = 90.0;
+                        if self.win.viewer_pdf_scroll_accum <= -PDF_PAGE_THRESHOLD {
+                            self.win.viewer_pdf_scroll_accum = 0.0;
+                            self.dispatch_viewer_action(
+                                ViewerAction::PdfNextPage { tab_id },
+                                Instant::now(),
+                            );
+                        } else if self.win.viewer_pdf_scroll_accum >= PDF_PAGE_THRESHOLD {
+                            self.win.viewer_pdf_scroll_accum = 0.0;
+                            self.dispatch_viewer_action(
+                                ViewerAction::PdfPrevPage { tab_id },
+                                Instant::now(),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -1766,6 +1867,23 @@ impl OmarexController {
                 .scroll_wheel_impulse(&key, delta_y_px, cell_h)
                 .is_ok()
             {
+                self.win.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Handles trackpad pinch-to-zoom (`delta > 0` zooms in) over the docked Viewer pane.
+    pub fn handle_pinch_gesture(&mut self, px: f32, py: f32, delta: f32) {
+        if !delta.is_finite() || delta.abs() < 1e-4 {
+            return;
+        }
+        self.win.pointer_pos = (px, py);
+        if let Some(out) = &self.win.last_ui_output
+            && let Some(vs) = out.viewer_split
+            && vs.viewer_rect.contains(px, py)
+        {
+            let factor = (1.0 + delta).clamp(0.5, 2.0);
+            if self.ui.viewer.zoom_by_at(factor, px, py) {
                 self.win.needs_redraw = true;
             }
         }

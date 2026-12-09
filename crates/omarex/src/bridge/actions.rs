@@ -2305,7 +2305,11 @@ impl OmarexController {
                 self.dispatch_ui_action(UiAction::PasteClipboard { block_id }, now);
             }
             ClientCommand::CopySelection => {
-                self.dispatch_ui_action(UiAction::CopySelection { block_id: None }, now);
+                if self.ui.viewer.open && matches!(self.ui.focus.current(), FocusTarget::Viewer) {
+                    self.copy_viewer_selection_or_path_line(now);
+                } else {
+                    self.dispatch_ui_action(UiAction::CopySelection { block_id: None }, now);
+                }
             }
             ClientCommand::TogglePalette => {
                 if matches!(
@@ -2489,7 +2493,18 @@ impl OmarexController {
                 self.dispatch_ui_action(UiAction::NewTerminal, now);
             }
             ClientCommand::CloseCurrent | ClientCommand::ClosePane => {
-                if let Some(key) = self.focused_block_key() {
+                if self.ui.viewer.open
+                    && matches!(
+                        self.ui.focus.current(),
+                        FocusTarget::Viewer | FocusTarget::ViewerSearch
+                    )
+                {
+                    if let Some(tab_id) = self.ui.viewer.active_tab().map(|t| t.id) {
+                        self.dispatch_viewer_action(ViewerAction::CloseTab { tab_id }, now);
+                    } else {
+                        self.dispatch_viewer_action(ViewerAction::ClosePane, now);
+                    }
+                } else if let Some(key) = self.focused_block_key() {
                     self.send_command(HostCommand::CloseBlock {
                         host_id: key.host_id,
                         session_id: key.session_id,
@@ -2848,17 +2863,27 @@ impl OmarexController {
                 line,
                 col,
                 remote_host,
+                session_id,
+                block_id,
+                focus,
             } => {
-                let effective_host = remote_host
+                let raw_host = remote_host
                     .as_deref()
                     .filter(|h| !h.is_empty())
                     .unwrap_or(host_id);
+                let effective_host = self.resolve_remote_viewer_host_id(raw_host);
+                let should_focus = focus.unwrap_or(false);
                 let parsed = parse_path_with_location(&path);
                 let final_line = line.or(parsed.line);
                 let final_col = col.or(parsed.column);
                 let target = classify_path(&parsed.path, final_line, parsed.end_line, final_col);
                 if effective_host == LOCAL_HOST_ID {
-                    let block_pwd = self.focused_block_key().and_then(|k| {
+                    let block_key = self.resolve_block_key_for_host(
+                        LOCAL_HOST_ID,
+                        session_id.as_deref(),
+                        block_id.as_deref(),
+                    );
+                    let block_pwd = block_key.and_then(|k| {
                         self.workspace
                             .block(&k)
                             .and_then(|b| b.pwd.as_deref())
@@ -2873,23 +2898,54 @@ impl OmarexController {
                     if let Some(resolved) =
                         self.resolve_local_file_path(&parsed.path, block_pwd.as_deref())
                     {
-                        self.open_local_path_in_viewer(
+                        self.open_local_path_in_viewer_with_options(
                             resolved,
                             parsed.path,
                             final_line,
                             final_col,
                             Some(target.kind()),
+                            should_focus,
+                            true,
                         );
                     }
-                } else if let Some(key) = self.focused_block_key() {
-                    let remote_key = BlockKey::new(effective_host, key.session_id, key.block_id);
-                    self.open_remote_path_in_viewer(
+                } else if let Some(remote_key) = self.resolve_block_key_for_host(
+                    &effective_host,
+                    session_id.as_deref(),
+                    block_id.as_deref(),
+                ) {
+                    self.open_remote_path_in_viewer_with_focus(
                         &remote_key,
                         &parsed.path,
                         target.kind(),
                         final_line,
                         final_col,
+                        should_focus,
                     );
+                }
+            }
+            ClientCommand::ViewerClose => {
+                if self.ui.viewer.open {
+                    self.dispatch_viewer_action(ViewerAction::ClosePane, now);
+                }
+            }
+            ClientCommand::ViewerFocusToggle => {
+                if self.ui.viewer.open {
+                    if matches!(
+                        self.ui.focus.current(),
+                        FocusTarget::Viewer | FocusTarget::ViewerSearch
+                    ) {
+                        if self.ui.viewer.maximized {
+                            self.ui.viewer.maximized = false;
+                            self.win.force_immediate_resize = true;
+                        }
+                        self.ui.focus.restore_terminal();
+                    } else {
+                        self.ui.focus_viewer();
+                    }
+                } else if !self.ui.viewer.tabs.is_empty() {
+                    self.ui.viewer.open = true;
+                    self.ui.focus_viewer();
+                    self.win.force_immediate_resize = true;
                 }
             }
             ClientCommand::QuickLook => {
@@ -3040,10 +3096,45 @@ impl OmarexController {
     }
 
     fn focus_adjacent_pane(&mut self, dir: PaneDirection, now: Instant) {
+        let viewer_focused = matches!(
+            self.ui.focus.current(),
+            FocusTarget::Viewer | FocusTarget::ViewerSearch
+        );
+        if viewer_focused {
+            if dir == PaneDirection::Left {
+                if self.ui.viewer.maximized {
+                    self.ui.viewer.maximized = false;
+                    self.win.force_immediate_resize = true;
+                }
+                let rightmost_block = self.win.last_ui_output.as_ref().and_then(|out| {
+                    out.tiled_panes
+                        .iter()
+                        .max_by(|a, b| {
+                            a.card_rect
+                                .right()
+                                .total_cmp(&b.card_rect.right())
+                        })
+                        .map(|p| p.id.clone())
+                });
+                if let Some(block_id) = rightmost_block {
+                    self.dispatch_ui_action(UiAction::FocusPane { block_id }, now);
+                } else {
+                    self.ui.focus.restore_terminal();
+                }
+            }
+            return;
+        }
+
         let Some(out) = &self.win.last_ui_output else {
+            if dir == PaneDirection::Right && self.ui.viewer.open {
+                self.ui.focus_viewer();
+            }
             return;
         };
         if out.tiled_panes.len() <= 1 {
+            if dir == PaneDirection::Right && self.ui.viewer.open {
+                self.ui.focus_viewer();
+            }
             return;
         }
         let cur_id = self.ui.focus.last_terminal_block();
@@ -3052,6 +3143,9 @@ impl OmarexController {
             .iter()
             .find(|p| Some(p.id.as_str()) == cur_id)
         else {
+            if dir == PaneDirection::Right && self.ui.viewer.open {
+                self.ui.focus_viewer();
+            }
             return;
         };
         let (cx, cy) = cur.card_rect.center();
@@ -3077,24 +3171,45 @@ impl OmarexController {
         }
         if let Some((_, next_id)) = best {
             self.dispatch_ui_action(UiAction::FocusPane { block_id: next_id }, now);
+        } else if dir == PaneDirection::Right && self.ui.viewer.open {
+            self.ui.focus_viewer();
         }
     }
 
     fn cycle_pane_focus(&mut self, delta: isize, now: Instant) {
-        let next_id = self.win.last_ui_output.as_ref().and_then(|out| {
-            if out.tiled_panes.len() <= 1 {
-                return None;
-            }
-            let cur = self
-                .ui
+        let viewer_open = self.ui.viewer.open;
+        let viewer_focused = matches!(
+            self.ui.focus.current(),
+            FocusTarget::Viewer | FocusTarget::ViewerSearch
+        );
+        let tiled_ids: Vec<String> = self
+            .win
+            .last_ui_output
+            .as_ref()
+            .map(|out| out.tiled_panes.iter().map(|p| p.id.clone()).collect())
+            .unwrap_or_default();
+
+        let total = tiled_ids.len() + usize::from(viewer_open);
+        if total <= 1 {
+            return;
+        }
+        let cur_idx = if viewer_focused && viewer_open {
+            tiled_ids.len()
+        } else {
+            self.ui
                 .focus
                 .last_terminal_block()
-                .and_then(|id| out.tiled_panes.iter().position(|p| p.id == id))
-                .unwrap_or(0);
-            let next = (cur as isize + delta).rem_euclid(out.tiled_panes.len() as isize) as usize;
-            Some(out.tiled_panes[next].id.clone())
-        });
-        if let Some(block_id) = next_id {
+                .and_then(|id| tiled_ids.iter().position(|p| p == id))
+                .unwrap_or(0)
+        };
+        let next_idx = (cur_idx as isize + delta).rem_euclid(total as isize) as usize;
+        if viewer_open && next_idx == tiled_ids.len() {
+            self.ui.focus_viewer();
+        } else if let Some(block_id) = tiled_ids.get(next_idx).cloned() {
+            if self.ui.viewer.maximized {
+                self.ui.viewer.maximized = false;
+                self.win.force_immediate_resize = true;
+            }
             self.dispatch_ui_action(UiAction::FocusPane { block_id }, now);
         }
     }

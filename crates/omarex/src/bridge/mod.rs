@@ -683,6 +683,8 @@ struct WindowPerSurfaceState {
     pending_html_bundles: HashMap<u64, PendingRemoteHtmlBundle>,
     pending_tab_jump_lines: HashMap<u64, (u32, Option<u32>)>,
     last_viewer_click: Option<(Instant, (f32, f32), u8)>,
+    last_viewer_canvas_click: Option<(Instant, (f32, f32))>,
+    viewer_pdf_scroll_accum: f32,
     viewer_upload_gen: u64,
     toast_deadlines: HashMap<u64, Instant>,
     copy_shines: Vec<CopyShineEffect>,
@@ -734,6 +736,8 @@ impl WindowPerSurfaceState {
             pending_html_bundles: HashMap::new(),
             pending_tab_jump_lines: HashMap::new(),
             last_viewer_click: None,
+            last_viewer_canvas_click: None,
+            viewer_pdf_scroll_accum: 0.0,
             viewer_upload_gen: 1,
             toast_deadlines: HashMap::new(),
             copy_shines: Vec::new(),
@@ -4078,9 +4082,14 @@ impl OmarexController {
                         hovered: hovered_scrollbar_block.as_deref() == Some(block_id.as_str()),
                     };
 
-                    let focused = self.ui.focus.last_terminal_block() == Some(block_id.as_str())
-                        || win.focused_block_id.as_deref() == Some(block_id.as_str())
-                        || layer.blocks.len() == 1;
+                    let viewer_owns_focus = matches!(
+                        self.ui.focus.current(),
+                        ui_chrome::FocusTarget::Viewer | ui_chrome::FocusTarget::ViewerSearch
+                    );
+                    let focused = !viewer_owns_focus
+                        && (self.ui.focus.last_terminal_block() == Some(block_id.as_str())
+                            || win.focused_block_id.as_deref() == Some(block_id.as_str())
+                            || layer.blocks.len() == 1);
 
                     let copy_mode_badge = self.copy_mode_badge_for(&key);
                     let listening_ports: Vec<PortBadge> = rt
