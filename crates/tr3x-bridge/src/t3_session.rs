@@ -64,6 +64,7 @@ pub enum ProviderKind {
     OpenCode,
     Kimi,
     Hermes,
+    Zaly,
     Cursor,
     Pi,
     Grok,
@@ -101,6 +102,7 @@ impl ProviderKind {
             Self::OpenCode => "opencode",
             Self::Kimi => "kimi",
             Self::Hermes => "hermes",
+            Self::Zaly => "zaly",
             Self::T3Code => "t3",
             Self::Cursor | Self::Pi | Self::Grok | Self::Fx | Self::Muse => "t3",
             Self::Shell | Self::Other => "terminal",
@@ -117,6 +119,7 @@ impl ProviderKind {
             Self::OpenCode => Some("#f5f5f5"),
             Self::Kimi => Some("#3b82f6"),
             Self::Hermes => Some("#e28203"),
+            Self::Zaly => Some("#2ac3de"),
             Self::T3Code | Self::Pi => Some("#e28203"),
             Self::Cursor | Self::Grok | Self::Fx | Self::Muse => Some("#ffffff"),
             Self::Shell | Self::Other => None,
@@ -145,6 +148,8 @@ fn classify_provider_token(raw: &str) -> Option<ProviderKind> {
         Some(ProviderKind::Kimi)
     } else if lower.contains("hermes") {
         Some(ProviderKind::Hermes)
+    } else if lower.contains("zaly") {
+        Some(ProviderKind::Zaly)
     } else if lower.contains("cursor") {
         Some(ProviderKind::Cursor)
     } else if lower == "pi" || lower.ends_with("/pi") {
@@ -623,5 +628,13 @@ mod tests {
         assert_eq!(kind, ProviderKind::Antigravity);
         assert_eq!(kind.icon_name(), "gemini");
         assert_eq!(kind.brand_hex(), Some("#4e8df5"));
+    }
+
+    #[test]
+    fn zaly_maps_to_zaly_icon_and_cyan_brand_accent() {
+        let kind = ProviderKind::detect(Some("zaly"), Some("bun"));
+        assert_eq!(kind, ProviderKind::Zaly);
+        assert_eq!(kind.icon_name(), "zaly");
+        assert_eq!(kind.brand_hex(), Some("#2ac3de"));
     }
 }

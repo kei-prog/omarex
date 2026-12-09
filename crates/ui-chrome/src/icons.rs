@@ -11,6 +11,7 @@ pub enum IconId {
     OpenCode,
     Kimi,
     Hermes,
+    Zaly,
     T3,
     Terminal,
 
@@ -51,7 +52,7 @@ pub enum IconId {
 }
 
 impl IconId {
-    /// All 40 bundled icons in deterministic order (for GPU atlas preloading).
+    /// All 41 bundled icons in deterministic order (for GPU atlas preloading).
     pub const ALL: &'static [IconId] = &[
         Self::Claude,
         Self::OpenAi,
@@ -60,6 +61,7 @@ impl IconId {
         Self::OpenCode,
         Self::Kimi,
         Self::Hermes,
+        Self::Zaly,
         Self::T3,
         Self::Terminal,
         Self::Document,
@@ -106,6 +108,7 @@ impl IconId {
             Self::OpenCode => "opencode",
             Self::Kimi => "kimi",
             Self::Hermes => "hermes",
+            Self::Zaly => "zaly",
             Self::T3 => "t3",
             Self::Terminal => "terminal",
             Self::Document => "document",
@@ -153,6 +156,7 @@ impl IconId {
             Self::OpenCode => include_bytes!("../../../assets/icons/opencode.svg"),
             Self::Kimi => include_bytes!("../../../assets/icons/kimi.svg"),
             Self::Hermes => include_bytes!("../../../assets/icons/hermes.svg"),
+            Self::Zaly => include_bytes!("../../../assets/icons/zaly.svg"),
             Self::T3 => include_bytes!("../../../assets/icons/t3.svg"),
             Self::Terminal => include_bytes!("../../../assets/icons/terminal.svg"),
             Self::Document => include_bytes!("../../../assets/icons/document.svg"),
@@ -248,6 +252,7 @@ impl IconId {
             "opencode" | "open-code" => Some(Self::OpenCode),
             "kimi" | "kimi-code" | "moonshot" => Some(Self::Kimi),
             "hermes" | "hermes-agent" => Some(Self::Hermes),
+            "zaly" | "zaly-acp" | "zaly-cli" => Some(Self::Zaly),
             "t3" | "t3code" | "t3-code" | "t3_code" | "tr3x" => Some(Self::T3),
             "terminal" | "shell" | "zsh" | "bash" | "fish" | "sh" | "nu" | "nushell" => {
                 Some(Self::Terminal)
@@ -273,6 +278,7 @@ impl IconId {
             Self::OpenCode => Some([0x3A, 0x3A, 0x42]),
             Self::Kimi => Some([0x3B, 0x82, 0xF6]),
             Self::Hermes => Some([0xE2, 0x82, 0x03]),
+            Self::Zaly => Some([0x2A, 0xC3, 0xDE]),
             Self::T3 => Some([0xE2, 0x82, 0x03]),
             _ => None,
         }
@@ -286,7 +292,7 @@ mod tests {
 
     #[test]
     fn all_icons_are_embedded_valid_svgs() {
-        assert_eq!(IconId::ALL.len(), 40);
+        assert_eq!(IconId::ALL.len(), 41);
         let mut names = HashSet::new();
         for &id in IconId::ALL {
             assert!(
@@ -337,6 +343,8 @@ mod tests {
         assert_eq!(IconId::from_provider("opencode"), Some(IconId::OpenCode));
         assert_eq!(IconId::from_provider("kimi"), Some(IconId::Kimi));
         assert_eq!(IconId::from_provider("hermes"), Some(IconId::Hermes));
+        assert_eq!(IconId::from_provider("zaly"), Some(IconId::Zaly));
+        assert_eq!(IconId::from_provider("zaly-acp"), Some(IconId::Zaly));
         assert_eq!(IconId::from_provider("t3code"), Some(IconId::T3));
         assert_eq!(IconId::from_provider("zsh"), Some(IconId::Terminal));
         assert_eq!(
