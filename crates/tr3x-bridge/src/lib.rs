@@ -671,6 +671,12 @@ pub fn builtin_client_actions() -> Vec<ActionEntry> {
             "View",
             "preview viewer focus switch pane",
         ),
+        (
+            "client.viewer.maximize",
+            "Toggle Maximize Preview",
+            "View",
+            "preview viewer maximize zoom fullscreen",
+        ),
         ("client.mode.enter", "Enter Key Mode", "Keymap", "mode"),
         ("client.mode.exit", "Exit Key Mode", "Keymap", "mode"),
         (

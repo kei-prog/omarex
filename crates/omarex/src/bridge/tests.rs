@@ -8736,6 +8736,49 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
         _ => panic!("expected image"),
     }
 
+    // 9. `z` and `pane.zoom` toggle viewer maximize while focused; `Esc` closes the viewer pane.
+    ctrl.ui.focus_viewer();
+    assert!(!ctrl.ui.viewer.maximized);
+    ctrl.handle_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::Unidentified,
+            canonical_key: "z".to_owned(),
+            text: Some("z".to_owned()),
+            unshifted_codepoint: 'z' as u32,
+            mods: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(ctrl.ui.viewer.maximized, "`z` in viewer must maximize");
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::ZoomPane, now);
+    assert!(
+        !ctrl.ui.viewer.maximized,
+        "`pane.zoom` while viewer focused must restore maximize"
+    );
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::ViewerMaximizeToggle, now);
+    assert!(ctrl.ui.viewer.maximized);
+    ctrl.handle_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::Unidentified,
+            canonical_key: "escape".to_owned(),
+            text: None,
+            unshifted_codepoint: 0,
+            mods: Modifiers::default(),
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(
+        !ctrl.ui.viewer.open,
+        "`Esc` in viewer (without open search) must close preview pane"
+    );
+    assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
     if let Some(parent) = ctrl.settings_path.parent() {
         let _ = std::fs::remove_dir_all(parent);

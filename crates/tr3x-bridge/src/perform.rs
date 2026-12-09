@@ -242,6 +242,7 @@ pub enum ClientCommand {
     },
     ViewerClose,
     ViewerFocusToggle,
+    ViewerMaximizeToggle,
     GoToDirectory,
     InsertPath,
     PromptJump {
@@ -486,6 +487,7 @@ pub fn parse_client_command(
         }
         "client.viewer.close" => ClientCommand::ViewerClose,
         "client.viewer.focus" => ClientCommand::ViewerFocusToggle,
+        "client.viewer.maximize" => ClientCommand::ViewerMaximizeToggle,
         "pane.go_to_directory" => ClientCommand::GoToDirectory,
         "pane.insert_path" => ClientCommand::InsertPath,
         "client.prompt.next" => ClientCommand::PromptJump { next: true },
@@ -735,6 +737,10 @@ mod tests {
         assert_eq!(
             parse_client_command("client.viewer.focus", None, None, None).unwrap(),
             ClientCommand::ViewerFocusToggle
+        );
+        assert_eq!(
+            parse_client_command("client.viewer.maximize", None, None, None).unwrap(),
+            ClientCommand::ViewerMaximizeToggle
         );
 
         assert!(

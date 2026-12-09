@@ -387,16 +387,14 @@ impl OmarexController {
 
         match key {
             "escape" => {
-                if input.mods.shift {
-                    self.dispatch_viewer_action(ViewerAction::ClosePane, now);
-                } else if self.ui.viewer.search.open {
+                if !input.mods.shift && self.ui.viewer.search.open {
                     self.ui.viewer.close_search();
-                } else if self.ui.viewer.maximized {
-                    self.ui.viewer.toggle_maximized();
-                    self.win.force_immediate_resize = true;
                 } else {
-                    self.ui.focus.restore_terminal();
+                    self.dispatch_viewer_action(ViewerAction::ClosePane, now);
                 }
+            }
+            "z" => {
+                self.dispatch_viewer_action(ViewerAction::ToggleMaximize, now);
             }
             "f3" => {
                 if self.ui.viewer.search.open {
