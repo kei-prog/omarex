@@ -8736,7 +8736,24 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
         _ => panic!("expected image"),
     }
 
-    // 9. `z` and `pane.zoom` toggle viewer maximize while focused; `Esc` closes the viewer pane.
+    // 9. Terminal-side `pane.zoom` (Alt+Z) temporarily hides open preview so terminal fills 100%,
+    //    and pressing `pane.zoom` again restores the preview without losing its tab.
+    ctrl.ui.focus.restore_terminal();
+    assert!(ctrl.ui.viewer.open);
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::ZoomPane, now);
+    assert!(
+        !ctrl.ui.viewer.open,
+        "terminal-side pane.zoom must hide open preview so terminal fills workspace"
+    );
+    assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
+    ctrl.execute_client_command(LOCAL_HOST_ID, ClientCommand::ZoomPane, now);
+    assert!(
+        ctrl.ui.viewer.open,
+        "second terminal-side pane.zoom must restore temporarily hidden preview"
+    );
+    assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
+
+    // 10. `z` and `pane.zoom` toggle viewer maximize while focused; `Esc` closes the viewer pane.
     ctrl.ui.focus_viewer();
     assert!(!ctrl.ui.viewer.maximized);
     ctrl.handle_key(

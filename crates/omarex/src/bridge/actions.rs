@@ -2686,7 +2686,45 @@ impl OmarexController {
                 {
                     self.dispatch_viewer_action(ViewerAction::ToggleMaximize, now);
                 } else if let Some(key) = self.focused_block_key() {
-                    self.handle_pane_header_button(&key.block_id, PaneHeaderButton::Zoom);
+                    let (tiled_count, terminal_zoomed) = self
+                        .workspace
+                        .active_session
+                        .as_ref()
+                        .and_then(|sk| self.workspace.session(sk))
+                        .and_then(|s| s.view.as_ref())
+                        .and_then(active_window_of_view)
+                        .map(|win| {
+                            let count: usize = win
+                                .layers
+                                .iter()
+                                .filter(|l| l.kind.eq_ignore_ascii_case("tiled"))
+                                .map(|l| l.blocks.len())
+                                .sum();
+                            let zoomed = win.zoomed_block_id.is_some()
+                                || win.tiled_zoomed_block_id.is_some();
+                            (count, zoomed)
+                        })
+                        .unwrap_or((1, false));
+
+                    if self.win.viewer_hidden_by_pane_zoom {
+                        self.win.viewer_hidden_by_pane_zoom = false;
+                        if !self.ui.viewer.tabs.is_empty() {
+                            self.ui.viewer.open = true;
+                            self.win.force_immediate_resize = true;
+                            self.win.needs_redraw = true;
+                        }
+                        if tiled_count > 1 || terminal_zoomed {
+                            self.handle_pane_header_button(&key.block_id, PaneHeaderButton::Zoom);
+                        }
+                    } else if self.ui.viewer.open {
+                        self.dispatch_viewer_action(ViewerAction::ClosePane, now);
+                        self.win.viewer_hidden_by_pane_zoom = true;
+                        if tiled_count > 1 && !terminal_zoomed {
+                            self.handle_pane_header_button(&key.block_id, PaneHeaderButton::Zoom);
+                        }
+                    } else {
+                        self.handle_pane_header_button(&key.block_id, PaneHeaderButton::Zoom);
+                    }
                 }
             }
             ClientCommand::FloatPane => {
@@ -2931,11 +2969,13 @@ impl OmarexController {
                 }
             }
             ClientCommand::ViewerClose => {
+                self.win.viewer_hidden_by_pane_zoom = false;
                 if self.ui.viewer.open {
                     self.dispatch_viewer_action(ViewerAction::ClosePane, now);
                 }
             }
             ClientCommand::ViewerFocusToggle => {
+                self.win.viewer_hidden_by_pane_zoom = false;
                 if self.ui.viewer.open {
                     if matches!(
                         self.ui.focus.current(),
@@ -2956,6 +2996,7 @@ impl OmarexController {
                 }
             }
             ClientCommand::ViewerMaximizeToggle => {
+                self.win.viewer_hidden_by_pane_zoom = false;
                 if self.ui.viewer.open {
                     self.dispatch_viewer_action(ViewerAction::ToggleMaximize, now);
                 } else if !self.ui.viewer.tabs.is_empty() {
@@ -2966,6 +3007,7 @@ impl OmarexController {
                 }
             }
             ClientCommand::QuickLook => {
+                self.win.viewer_hidden_by_pane_zoom = false;
                 if let Some((key, target)) = self
                     .win
                     .terminal_hover

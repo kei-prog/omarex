@@ -451,6 +451,7 @@ impl OmarexController {
         focus: bool,
         reload_if_open: bool,
     ) -> u64 {
+        self.win.viewer_hidden_by_pane_zoom = false;
         let path_key = resolved_path.to_string_lossy().into_owned();
         let tab_label = if display_path.is_empty() {
             path_key.clone()
@@ -578,6 +579,7 @@ impl OmarexController {
         column: Option<u32>,
         focus: bool,
     ) -> u64 {
+        self.win.viewer_hidden_by_pane_zoom = false;
         let host_label = self
             .workspace
             .host(&key.host_id)
