@@ -103,6 +103,26 @@ impl OmarexController {
         if viewer_focused && !input.pressed {
             return;
         }
+        // While Preview owns keyboard focus, `Ctrl+Tab` / `Ctrl+Shift+Tab` always switch Preview's
+        // own file tabs (taking precedence over global `client.tab.next/previous` bindings).
+        if viewer_focused
+            && input.pressed
+            && !input.composing
+            && input.mods.ctrl
+            && !input.mods.alt
+            && !input.mods.super_key
+            && input.canonical_key == "tab"
+        {
+            if input.mods.shift {
+                self.ui.viewer.prev_tab();
+            } else {
+                self.ui.viewer.next_tab();
+            }
+            if self.ui.viewer.search.open {
+                self.ui.viewer.recompute_search();
+            }
+            return;
+        }
 
         if let Some(cm_key) = self.win.copy_mode.as_ref().map(|c| c.block_key.clone())
             && self.focused_block_key().as_ref() == Some(&cm_key)

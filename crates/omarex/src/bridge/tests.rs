@@ -8753,7 +8753,62 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
     );
     assert!(matches!(ctrl.ui.focus.current(), FocusTarget::Terminal(_)));
 
-    // 10. `z` and `pane.zoom` toggle viewer maximize while focused; `Esc` closes the viewer pane.
+    // 10. `Ctrl+Tab` / `Ctrl+Shift+Tab` while viewer is focused switches viewer's own file tabs
+    //     even when global keymap binds `Ctrl+Tab` to `client.tab.next`.
+    let tab_a = ctrl.ui.viewer.active_tab().unwrap().id;
+    let tab_b = ctrl.ui.viewer.open_or_focus_tab(
+        "/tmp/second-preview.txt",
+        None,
+        ViewerContent::Text(ui_chrome::TextViewerState::new("hello", None, false)),
+    );
+    assert_eq!(ctrl.ui.viewer.active_tab().unwrap().id, tab_b);
+    ctrl.ui.focus_viewer();
+    ctrl.handle_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::Unidentified,
+            canonical_key: "tab".to_owned(),
+            text: None,
+            unshifted_codepoint: 0,
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert_eq!(
+        ctrl.ui.viewer.active_tab().unwrap().id,
+        tab_a,
+        "Ctrl+Shift+Tab while viewer focused must switch to previous viewer tab"
+    );
+    ctrl.handle_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::Unidentified,
+            canonical_key: "tab".to_owned(),
+            text: None,
+            unshifted_codepoint: 0,
+            mods: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert_eq!(
+        ctrl.ui.viewer.active_tab().unwrap().id,
+        tab_b,
+        "Ctrl+Tab while viewer focused must switch to next viewer tab"
+    );
+    ctrl.ui.viewer.select_tab_by_id(tab_a);
+
+    // 11. `z` and `pane.zoom` toggle viewer maximize while focused; `Esc` closes the viewer pane.
     ctrl.ui.focus_viewer();
     assert!(!ctrl.ui.viewer.maximized);
     ctrl.handle_key(
