@@ -137,10 +137,11 @@ impl OmarexController {
                     self.workspace.invalidate_host_sent_resizes(&host_id);
                 }
                 if let Some(host) = self.workspace.host_mut(&host_id)
-                    && matches!(
+                    && (matches!(
                         host.status,
                         HostStatus::Disconnected | HostStatus::Connecting
-                    )
+                    ) || (context == "connect"
+                        && matches!(host.status, HostStatus::Reconnecting { .. })))
                 {
                     host.status = HostStatus::Error(message.clone());
                 }

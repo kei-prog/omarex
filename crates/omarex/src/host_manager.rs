@@ -47,6 +47,39 @@ pub const LOCAL_HOST_ID: &str = "local";
 const GHOSTSNP_MAGIC: &[u8; 8] = b"GHOSTSNP";
 const GHOSTSNP_TAG_FINISH: u16 = 6;
 
+/// Bounded exponential backoff policy for transient initial host dial failures
+/// (e.g., Tailscale/TLS timeout or a remote host still waking from sleep at startup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialDialRetryConfig {
+    /// Whether transient initial dial failures automatically retry in the background.
+    pub enabled: bool,
+    /// Delay before the first retry after an initial dial failure.
+    pub initial_backoff: Duration,
+    /// Upper bound on the exponential retry delay.
+    pub max_backoff: Duration,
+}
+
+impl Default for InitialDialRetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(10),
+        }
+    }
+}
+
+impl InitialDialRetryConfig {
+    /// Disables automatic retries on initial dial failures (e.g., for headless fail-fast renders).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+}
+
 /// Startup configuration for [`HostManager`].
 pub struct HostManagerConfig {
     /// Local Rex socket endpoint (defaults to `Some(RexEndpoint::discover_default())`).
@@ -68,6 +101,8 @@ pub struct HostManagerConfig {
     /// Optional UI wakeup hook (e.g., `winit::event_loop::EventLoopProxy`) invoked whenever a
     /// [`RuntimeEvent`] is queued.
     pub wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Retry policy when an initial `ControlClient::connect` fails transiently.
+    pub initial_dial_retry: InitialDialRetryConfig,
 }
 
 impl Default for HostManagerConfig {
@@ -82,6 +117,7 @@ impl Default for HostManagerConfig {
             start_notifier: true,
             material: MaterialStyle::Classic,
             wake_ui: None,
+            initial_dial_retry: InitialDialRetryConfig::default(),
         }
     }
 }
@@ -1317,6 +1353,7 @@ fn begin_host_dial(
     endpoint: RexEndpoint,
     preferred_session_id: Option<String>,
     client_label: Option<String>,
+    initial_dial_retry: InitialDialRetryConfig,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
 ) {
     let epoch = alloc_monotonic_id(next_host_epoch);
@@ -1331,6 +1368,7 @@ fn begin_host_dial(
         endpoint,
         preferred_session_id,
         client_label,
+        initial_dial_retry,
         cancel_rx,
         internal_tx.clone(),
     );
@@ -1364,6 +1402,11 @@ enum InternalMsg {
         preferred_session_id: Option<String>,
         client: Box<ControlClient>,
         notifications: mpsc::UnboundedReceiver<ControlNotification>,
+    },
+    HostDialRetrying {
+        host_id: String,
+        epoch: u64,
+        reason: String,
     },
     HostDialFailed {
         host_id: String,
@@ -1451,6 +1494,7 @@ async fn run_host_manager(
     let client_label = config.client_label.clone();
     let local_endpoint = config.local_endpoint.clone();
     let preferred_local_session_id = config.preferred_local_session_id.clone();
+    let initial_dial_retry = config.initial_dial_retry;
 
     // Auto-dial local default Rex server if configured.
     if let Some(local_ep) = local_endpoint.clone() {
@@ -1463,6 +1507,7 @@ async fn run_host_manager(
             local_ep,
             preferred_local_session_id.clone(),
             client_label.clone(),
+            initial_dial_retry,
             &internal_tx,
         );
     }
@@ -1480,6 +1525,7 @@ async fn run_host_manager(
                     ep,
                     None,
                     client_label.clone(),
+                    initial_dial_retry,
                     &internal_tx,
                 ),
                 Err(err) => emitter.emit(RuntimeEvent::HostError {
@@ -1546,6 +1592,23 @@ async fn run_host_manager(
                                 event_task,
                             },
                         );
+                    }
+                    InternalMsg::HostDialRetrying {
+                        host_id,
+                        epoch,
+                        reason,
+                    } => {
+                        let matches_dial = matches!(
+                            hosts.get(&host_id),
+                            Some(HostSlot::Dialing { epoch: cur, .. }) if *cur == epoch
+                        );
+                        if matches_dial {
+                            emitter.emit(RuntimeEvent::HostDisconnected {
+                                host_id,
+                                will_reconnect: true,
+                                reason,
+                            });
+                        }
                     }
                     InternalMsg::HostDialFailed {
                         host_id,
@@ -1651,6 +1714,7 @@ async fn run_host_manager(
                                 ep,
                                 preferred_local_session_id.clone(),
                                 client_label.clone(),
+                                initial_dial_retry,
                                 &internal_tx,
                             );
                         }
@@ -1729,6 +1793,7 @@ async fn run_host_manager(
                             endpoint,
                             preferred_session_id,
                             client_label.clone(),
+                            initial_dial_retry,
                             &internal_tx,
                         );
                     }
@@ -3097,15 +3162,12 @@ async fn run_host_manager(
                                 continue;
                             }
                             Some(HostSlot::Dialing { .. }) => {
-                                emitter.emit(RuntimeEvent::ServerLifecycleFinished {
-                                    host_id,
-                                    action: "start".to_owned(),
-                                    result: Err(
-                                        "Local Rex server connection already in progress"
-                                            .to_owned(),
-                                    ),
-                                });
-                                continue;
+                                // Cancel an in-flight / retrying initial dial so Settings → Start
+                                // Local Rex Server can launch the server and transition cleanly to
+                                // a fresh dial once the socket comes up.
+                                if let Some(old_dial) = hosts.remove(&host_id) {
+                                    old_dial.teardown();
+                                }
                             }
                             None => {}
                         }
@@ -3255,6 +3317,7 @@ async fn run_host_manager(
                                 ep,
                                 preferred_local_session_id.clone(),
                                 client_label.clone(),
+                                initial_dial_retry,
                                 &internal_tx,
                             );
                         } else {
@@ -3435,63 +3498,131 @@ fn spawn_host_event_task(
     })
 }
 
+/// Returns `true` when an initial control dial failure is transient (e.g., Tailscale/TLS timeout,
+/// TCP refused while a remote host wakes from sleep, or socket not yet listening) and should
+/// retry automatically with exponential backoff rather than permanently failing the host.
+fn is_retryable_initial_dial_error(err: &rex_proto::ProtoError) -> bool {
+    matches!(
+        err,
+        rex_proto::ProtoError::Timeout(_)
+            | rex_proto::ProtoError::Transport(_)
+            | rex_proto::ProtoError::Io(_)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_dial(
     host_id: String,
     epoch: u64,
     endpoint: RexEndpoint,
     preferred_session_id: Option<String>,
     client_label: Option<String>,
+    retry: InitialDialRetryConfig,
     mut cancel_rx: watch::Receiver<bool>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if *cancel_rx.borrow() {
-            return;
-        }
-        let mut cfg = ControlConfig::new(endpoint);
-        cfg.client_info.label = client_label;
+        let mut attempt: u32 = 0;
+        let mut backoff = retry.initial_backoff.max(Duration::from_millis(10));
+        let max_backoff = retry.max_backoff.max(backoff);
 
-        let connect_res = tokio::select! {
-            biased;
-            changed = cancel_rx.changed() => {
-                let _ = changed;
+        loop {
+            if *cancel_rx.borrow() {
                 return;
             }
-            res = ControlClient::connect(cfg) => res,
-        };
+            attempt = attempt.saturating_add(1);
+            let mut cfg = ControlConfig::new(endpoint.clone());
+            cfg.client_info.label = client_label.clone();
 
-        match connect_res {
-            Ok((client, welcome, notifications)) => {
-                if *cancel_rx.borrow() {
-                    client.shutdown();
+            let connect_res = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    let _ = changed;
                     return;
                 }
-                tracing::info!(
-                    host_id = %host_id,
-                    epoch,
-                    client_id = %welcome.client.id,
-                    api_revision = welcome.api_revision,
-                    "connected to Rex host"
-                );
-                if let Err(mpsc::error::SendError(InternalMsg::HostEstablished {
-                    client, ..
-                })) = internal_tx.send(InternalMsg::HostEstablished {
-                    host_id,
-                    epoch,
-                    preferred_session_id,
-                    client: Box::new(client),
-                    notifications,
-                }) {
-                    client.shutdown();
-                }
-            }
-            Err(err) => {
-                if !*cancel_rx.borrow() {
-                    let _ = internal_tx.send(InternalMsg::HostDialFailed {
+                res = ControlClient::connect(cfg) => res,
+            };
+
+            match connect_res {
+                Ok((client, welcome, notifications)) => {
+                    if *cancel_rx.borrow() {
+                        client.shutdown();
+                        return;
+                    }
+                    tracing::info!(
+                        host_id = %host_id,
+                        epoch,
+                        attempt,
+                        client_id = %welcome.client.id,
+                        api_revision = welcome.api_revision,
+                        "connected to Rex host"
+                    );
+                    if let Err(mpsc::error::SendError(InternalMsg::HostEstablished {
+                        client, ..
+                    })) = internal_tx.send(InternalMsg::HostEstablished {
                         host_id,
                         epoch,
-                        message: err.to_string(),
-                    });
+                        preferred_session_id,
+                        client: Box::new(client),
+                        notifications,
+                    }) {
+                        client.shutdown();
+                    }
+                    return;
+                }
+                Err(err) => {
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    let message = err.to_string();
+                    if retry.enabled && is_retryable_initial_dial_error(&err) {
+                        if attempt == 1 {
+                            tracing::warn!(
+                                host_id = %host_id,
+                                epoch,
+                                attempt,
+                                next_retry_ms = backoff.as_millis() as u64,
+                                error = %message,
+                                "initial Rex host dial failed transiently; scheduling automatic retry"
+                            );
+                        } else {
+                            tracing::debug!(
+                                host_id = %host_id,
+                                epoch,
+                                attempt,
+                                next_retry_ms = backoff.as_millis() as u64,
+                                error = %message,
+                                "retrying initial Rex host dial"
+                            );
+                        }
+                        if internal_tx
+                            .send(InternalMsg::HostDialRetrying {
+                                host_id: host_id.clone(),
+                                epoch,
+                                reason: message,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let sleep = tokio::time::sleep(backoff);
+                        tokio::select! {
+                            biased;
+                            changed = cancel_rx.changed() => {
+                                let _ = changed;
+                                return;
+                            }
+                            _ = sleep => {}
+                        }
+                        backoff = backoff.saturating_mul(2).min(max_backoff);
+                    } else {
+                        let _ = internal_tx.send(InternalMsg::HostDialFailed {
+                            host_id,
+                            epoch,
+                            message,
+                        });
+                        return;
+                    }
                 }
             }
         }
@@ -4697,6 +4828,7 @@ mod tests {
             start_notifier: false,
             material: MaterialStyle::Classic,
             wake_ui: None,
+            initial_dial_retry: InitialDialRetryConfig::default(),
         };
 
         let (mgr, mut events) = HostManager::spawn(cfg);
@@ -5253,6 +5385,7 @@ mod tests {
             start_notifier: false,
             material: MaterialStyle::Classic,
             wake_ui: None,
+            initial_dial_retry: InitialDialRetryConfig::default(),
         };
         let (mgr, mut events) = HostManager::spawn(cfg);
 
@@ -5439,6 +5572,572 @@ mod tests {
             "expected reopened data stream on transferred session"
         );
         let _ = ctrl.take_pending_new_windows();
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn initial_dial_retry_error_classifier_distinguishes_transient_and_permanent_errors() {
+        use rex_proto::{DataRejectReason, ProtoError, RpcError};
+
+        assert!(is_retryable_initial_dial_error(&ProtoError::Timeout(
+            "timed out dialing https://macbook-pro-rex.tail78b167.ts.net/api/control after 10s"
+                .into()
+        )));
+        assert!(is_retryable_initial_dial_error(&ProtoError::Transport(
+            "TCP connect macbook-pro-rex:443: connection refused".into()
+        )));
+        assert!(is_retryable_initial_dial_error(&ProtoError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+
+        assert!(!is_retryable_initial_dial_error(&ProtoError::Endpoint(
+            "invalid endpoint".into()
+        )));
+        assert!(!is_retryable_initial_dial_error(&ProtoError::Protocol(
+            "mismatched subprotocol".into()
+        )));
+        assert!(!is_retryable_initial_dial_error(&ProtoError::Serde(
+            "invalid json".into()
+        )));
+        assert!(!is_retryable_initial_dial_error(&ProtoError::Rpc(
+            RpcError {
+                code: "forbidden".into(),
+                message: "denied".into(),
+                status: 403,
+            }
+        )));
+        assert!(!is_retryable_initial_dial_error(&ProtoError::Closed(
+            "server closed control WS during handshake".into()
+        )));
+        assert!(!is_retryable_initial_dial_error(&ProtoError::DataRejected(
+            DataRejectReason::Unknown(0xFF)
+        )));
+    }
+
+    fn resolve_test_rex_binary() -> Option<PathBuf> {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join("rex");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let fallback = PathBuf::from("/usr/bin/rex");
+        fallback.is_file().then_some(fallback)
+    }
+
+    #[tokio::test]
+    async fn initial_dial_retries_transient_failure_until_isolated_rex_server_comes_online() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping initial_dial_retries test: rex binary absent");
+            return;
+        };
+
+        struct IsolatedRexGuard {
+            dir: PathBuf,
+            child: Option<Child>,
+        }
+        impl Drop for IsolatedRexGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = PathBuf::from(format!("/tmp/omx-dial-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = dir.join("remote.sock");
+        let listen_ep = format!("unix://{}", sock_path.display());
+
+        let mut guard = IsolatedRexGuard {
+            dir: dir.clone(),
+            child: None,
+        };
+
+        let host_id = "remote-delayed";
+        let cfg = HostManagerConfig {
+            local_endpoint: None,
+            saved_hosts: vec![SavedHost {
+                id: host_id.to_owned(),
+                label: "MacBook".to_owned(),
+                endpoint: listen_ep.clone(),
+                auto_connect: true,
+            }],
+            client_label: Some("omarex-dial-retry-test".into()),
+            start_theme_watchers: false,
+            start_notifier: false,
+            initial_dial_retry: InitialDialRetryConfig {
+                enabled: true,
+                initial_backoff: Duration::from_millis(30),
+                max_backoff: Duration::from_millis(120),
+            },
+            ..HostManagerConfig::default()
+        };
+
+        let (mgr, mut events) = HostManager::spawn(cfg);
+
+        // 1. Before the server starts, initial dial must emit Reconnecting (not terminal HostError).
+        let mut saw_retrying = false;
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < retry_deadline {
+            let rem = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            match ev {
+                RuntimeEvent::HostDisconnected {
+                    host_id: ev_host,
+                    will_reconnect,
+                    reason,
+                } if ev_host == host_id => {
+                    assert!(
+                        will_reconnect,
+                        "transient initial dial failure must set will_reconnect=true"
+                    );
+                    assert!(!reason.is_empty());
+                    saw_retrying = true;
+                    break;
+                }
+                RuntimeEvent::HostError {
+                    host_id: ev_host,
+                    context,
+                    message,
+                } if ev_host == host_id => {
+                    panic!("unexpected terminal HostError during retryable dial ({context}): {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_retrying,
+            "expected HostDisconnected(will_reconnect=true) before server came online"
+        );
+
+        // 2. Bring the isolated Rex server online without sending any manual reconnect command.
+        let child = Command::new(&rex_bin)
+            .args([
+                "server",
+                "run",
+                "--listen",
+                &listen_ep,
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--restore=false",
+                "--exit-empty",
+                "--no-fs",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+        guard.child = Some(child);
+
+        // 3. HostManager must automatically connect and bootstrap once the socket appears.
+        let mut saw_connected = false;
+        let mut saw_bootstrap = false;
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < connect_deadline {
+            let rem = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            match ev {
+                RuntimeEvent::HostConnected {
+                    host_id: ev_host, ..
+                } if ev_host == host_id => {
+                    saw_connected = true;
+                }
+                RuntimeEvent::BootstrapReady {
+                    host_id: ev_host, ..
+                } if ev_host == host_id => {
+                    saw_bootstrap = true;
+                }
+                RuntimeEvent::HostError {
+                    host_id: ev_host,
+                    context,
+                    message,
+                } if ev_host == host_id => {
+                    panic!("unexpected HostError while auto-recovering ({context}): {message}");
+                }
+                _ => {}
+            }
+            if saw_connected && saw_bootstrap {
+                break;
+            }
+        }
+        assert!(
+            saw_connected,
+            "expected automatic HostConnected after server came online"
+        );
+        assert!(
+            saw_bootstrap,
+            "expected automatic BootstrapReady after server came online"
+        );
+        eprintln!(
+            "verified isolated initial dial retry recovery against {}",
+            rex_bin.display()
+        );
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn initial_dial_retry_cancels_cleanly_on_remove_host() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping initial_dial_retry_cancels test: rex binary absent");
+            return;
+        };
+
+        struct IsolatedRexGuard {
+            dir: PathBuf,
+            child: Option<Child>,
+        }
+        impl Drop for IsolatedRexGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = PathBuf::from(format!("/tmp/omx-dial-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = dir.join("cancel.sock");
+        let listen_ep = format!("unix://{}", sock_path.display());
+
+        let mut guard = IsolatedRexGuard {
+            dir: dir.clone(),
+            child: None,
+        };
+
+        let host_id = "remote-cancel";
+        let cfg = HostManagerConfig {
+            local_endpoint: None,
+            saved_hosts: vec![SavedHost {
+                id: host_id.to_owned(),
+                label: "Cancelled Host".to_owned(),
+                endpoint: listen_ep.clone(),
+                auto_connect: true,
+            }],
+            client_label: Some("omarex-dial-cancel-test".into()),
+            start_theme_watchers: false,
+            start_notifier: false,
+            initial_dial_retry: InitialDialRetryConfig {
+                enabled: true,
+                initial_backoff: Duration::from_millis(30),
+                max_backoff: Duration::from_millis(120),
+            },
+            ..HostManagerConfig::default()
+        };
+
+        let (mgr, mut events) = HostManager::spawn(cfg);
+
+        // Wait until first retry notification arrives.
+        let mut saw_retrying = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            if matches!(
+                ev,
+                RuntimeEvent::HostDisconnected {
+                    host_id: ref h,
+                    will_reconnect: true,
+                    ..
+                } if h == host_id
+            ) {
+                saw_retrying = true;
+                break;
+            }
+        }
+        assert!(saw_retrying);
+
+        // Explicitly disconnect / remove host while dial retry loop is active.
+        mgr.send(HostCommand::RemoveHost {
+            host_id: host_id.to_owned(),
+        })
+        .expect("send RemoveHost");
+
+        // Start the server afterwards — cancelled dial MUST NOT resurrect a zombie connection.
+        let child = Command::new(&rex_bin)
+            .args([
+                "server",
+                "run",
+                "--listen",
+                &listen_ep,
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--restore=false",
+                "--exit-empty",
+                "--no-fs",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+        guard.child = Some(child);
+
+        let quiet_until = tokio::time::Instant::now() + Duration::from_millis(350);
+        while tokio::time::Instant::now() < quiet_until {
+            let rem = quiet_until.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, events.recv()).await {
+                Ok(Some(RuntimeEvent::HostConnected {
+                    host_id: ev_host, ..
+                })) if ev_host == host_id => {
+                    panic!("cancelled host dial unexpectedly connected after RemoveHost");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        eprintln!(
+            "verified RemoveHost cancelled retrying dial cleanly against {}",
+            rex_bin.display()
+        );
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn initial_dial_fails_fast_on_non_retryable_endpoint_error() {
+        let cfg = HostManagerConfig {
+            local_endpoint: None,
+            saved_hosts: Vec::new(),
+            client_label: Some("omarex-dial-perm-err-test".into()),
+            start_theme_watchers: false,
+            start_notifier: false,
+            initial_dial_retry: InitialDialRetryConfig {
+                enabled: true,
+                initial_backoff: Duration::from_millis(30),
+                max_backoff: Duration::from_millis(120),
+            },
+            ..HostManagerConfig::default()
+        };
+
+        let (mgr, mut events) = HostManager::spawn(cfg);
+        mgr.send(HostCommand::AddHost {
+            host_id: "bad-ssh".into(),
+            label: "Bad SSH".into(),
+            endpoint: RexEndpoint::Ssh {
+                user: None,
+                host: "-oProxyCommand=evil".into(),
+                port: None,
+            },
+            preferred_session_id: None,
+        })
+        .expect("send AddHost");
+
+        let mut saw_error = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            match ev {
+                RuntimeEvent::HostError {
+                    host_id,
+                    context,
+                    message,
+                } if host_id == "bad-ssh" => {
+                    assert_eq!(context, "connect");
+                    assert!(message.contains("unsafe SSH host"));
+                    saw_error = true;
+                    break;
+                }
+                RuntimeEvent::HostDisconnected {
+                    host_id,
+                    will_reconnect: true,
+                    ..
+                } if host_id == "bad-ssh" => {
+                    panic!("permanent endpoint error must not enter retry loop");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_error,
+            "expected immediate HostError on non-retryable endpoint error"
+        );
+
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn start_local_server_cancels_retrying_dial_and_connects() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        let Some(rex_bin) = resolve_test_rex_binary() else {
+            eprintln!("skipping start_local_server test: rex binary absent");
+            return;
+        };
+
+        struct IsolatedRexGuard {
+            dir: PathBuf,
+            child: Option<Child>,
+        }
+        impl Drop for IsolatedRexGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let dir = PathBuf::from(format!("/tmp/omx-start-retrying-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sock_path = dir.join("local.sock");
+        let listen_ep = format!("unix://{}", sock_path.display());
+
+        let mut guard = IsolatedRexGuard {
+            dir: dir.clone(),
+            child: None,
+        };
+
+        // Long initial backoff keeps LOCAL_HOST_ID in HostSlot::Dialing while we invoke StartLocalServer.
+        let cfg = HostManagerConfig {
+            local_endpoint: Some(RexEndpoint::Unix(sock_path.clone())),
+            saved_hosts: Vec::new(),
+            client_label: Some("omarex-start-during-dial-test".into()),
+            start_theme_watchers: false,
+            start_notifier: false,
+            initial_dial_retry: InitialDialRetryConfig {
+                enabled: true,
+                initial_backoff: Duration::from_secs(30),
+                max_backoff: Duration::from_secs(30),
+            },
+            ..HostManagerConfig::default()
+        };
+
+        let (mgr, mut events) = HostManager::spawn(cfg);
+
+        // 1. Wait until startup dial fails once and enters retry backoff in HostSlot::Dialing.
+        let mut saw_retrying = false;
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < retry_deadline {
+            let rem = retry_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            if matches!(
+                ev,
+                RuntimeEvent::HostDisconnected {
+                    host_id: ref h,
+                    will_reconnect: true,
+                    ..
+                } if h == LOCAL_HOST_ID
+            ) {
+                saw_retrying = true;
+                break;
+            }
+        }
+        assert!(saw_retrying, "expected local startup dial to enter retry backoff");
+
+        // 2. Bring up the isolated server socket, then trigger StartLocalServer while old dial sleeps.
+        let child = Command::new(&rex_bin)
+            .args([
+                "server",
+                "run",
+                "--listen",
+                &listen_ep,
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--restore=false",
+                "--exit-empty",
+                "--no-fs",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+        guard.child = Some(child);
+
+        let wait_sock = std::time::Instant::now();
+        while !sock_path.exists() {
+            assert!(
+                wait_sock.elapsed() < Duration::from_secs(5),
+                "isolated rex socket did not appear"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        mgr.send(HostCommand::StartLocalServer {
+            host_id: LOCAL_HOST_ID.to_owned(),
+        })
+        .expect("send StartLocalServer");
+
+        // 3. StartLocalServer must succeed (not reject with "already in progress") and connect promptly.
+        let mut saw_started = false;
+        let mut saw_connected = false;
+        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < done_deadline {
+            let rem = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some(ev)) = tokio::time::timeout(rem, events.recv()).await else {
+                break;
+            };
+            match ev {
+                RuntimeEvent::ServerLifecycleFinished {
+                    host_id,
+                    action,
+                    result,
+                } if host_id == LOCAL_HOST_ID && action == "start" => {
+                    assert!(
+                        result.is_ok(),
+                        "StartLocalServer while retrying dial must not fail: {result:?}"
+                    );
+                    saw_started = true;
+                }
+                RuntimeEvent::HostConnected { host_id, .. } if host_id == LOCAL_HOST_ID => {
+                    saw_connected = true;
+                }
+                _ => {}
+            }
+            if saw_started && saw_connected {
+                break;
+            }
+        }
+        assert!(saw_started, "expected StartLocalServer to complete Ok");
+        assert!(
+            saw_connected,
+            "expected immediate HostConnected after StartLocalServer cancelled sleeping dial"
+        );
+        eprintln!(
+            "verified StartLocalServer cancelled retrying dial and connected via {}",
+            rex_bin.display()
+        );
+
         mgr.shutdown();
     }
 }

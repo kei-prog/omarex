@@ -8856,3 +8856,97 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
         let _ = std::fs::remove_dir_all(parent);
     }
 }
+
+#[test]
+fn initial_dial_retry_updates_host_status_to_reconnecting_then_connected_or_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "omarex-bridge-dial-retry-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut settings = UserSettings::default();
+    settings.saved_hosts.push(SavedHost {
+        id: "macbook".into(),
+        label: "MacBook".into(),
+        endpoint: "https://macbook-pro-rex.tail78b167.ts.net".into(),
+        auto_connect: true,
+    });
+    let mut ctrl =
+        OmarexController::new(settings, dir.join("settings.json"), Theme::default()).unwrap();
+    let now = Instant::now();
+
+    assert_eq!(
+        ctrl.workspace.host("macbook").unwrap().status,
+        HostStatus::Connecting
+    );
+
+    // Transient initial dial failure moves host into Reconnecting without spamming error toasts.
+    let timeout_reason =
+        "timeout: timed out dialing https://macbook-pro-rex.tail78b167.ts.net/api/control after 10s";
+    ctrl.process_runtime_event(
+        RuntimeEvent::HostDisconnected {
+            host_id: "macbook".into(),
+            will_reconnect: true,
+            reason: timeout_reason.into(),
+        },
+        now,
+    );
+    assert_eq!(
+        ctrl.workspace.host("macbook").unwrap().status,
+        HostStatus::Reconnecting {
+            reason: timeout_reason.into(),
+        }
+    );
+    assert!(
+        ctrl.ui.toasts.is_empty(),
+        "transient initial dial retry must not spam warning/error toasts"
+    );
+    let ui_input = ctrl.build_ui_frame_input(now);
+    let mac_view = ui_input
+        .hosts
+        .iter()
+        .find(|h| h.host_id == "macbook")
+        .expect("macbook in sidebar");
+    assert_eq!(mac_view.connection, HostConnectionState::Reconnecting);
+
+    // Once retry succeeds, HostConnected moves host to Connected cleanly.
+    ctrl.process_runtime_event(
+        RuntimeEvent::HostConnected {
+            host_id: "macbook".into(),
+            client_id: "client:mac-1".into(),
+            resumed: false,
+            api_revision: 24,
+        },
+        now,
+    );
+    assert!(matches!(
+        ctrl.workspace.host("macbook").unwrap().status,
+        HostStatus::Connected { .. }
+    ));
+
+    // If a subsequent retry hits a permanent connect error while Reconnecting, status becomes Error.
+    ctrl.process_runtime_event(
+        RuntimeEvent::HostDisconnected {
+            host_id: "macbook".into(),
+            will_reconnect: true,
+            reason: "transient".into(),
+        },
+        now,
+    );
+    ctrl.process_runtime_event(
+        RuntimeEvent::HostError {
+            host_id: "macbook".into(),
+            context: "connect".into(),
+            message: "protocol error: incompatible revision".into(),
+        },
+        now,
+    );
+    assert_eq!(
+        ctrl.workspace.host("macbook").unwrap().status,
+        HostStatus::Error("protocol error: incompatible revision".into())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
