@@ -2678,7 +2678,14 @@ impl OmarexController {
                 }
             }
             ClientCommand::ZoomPane => {
-                if let Some(key) = self.focused_block_key() {
+                if self.ui.viewer.open
+                    && matches!(
+                        self.ui.focus.current(),
+                        FocusTarget::Viewer | FocusTarget::ViewerSearch
+                    )
+                {
+                    self.dispatch_viewer_action(ViewerAction::ToggleMaximize, now);
+                } else if let Some(key) = self.focused_block_key() {
                     self.handle_pane_header_button(&key.block_id, PaneHeaderButton::Zoom);
                 }
             }
@@ -2944,6 +2951,16 @@ impl OmarexController {
                     }
                 } else if !self.ui.viewer.tabs.is_empty() {
                     self.ui.viewer.open = true;
+                    self.ui.focus_viewer();
+                    self.win.force_immediate_resize = true;
+                }
+            }
+            ClientCommand::ViewerMaximizeToggle => {
+                if self.ui.viewer.open {
+                    self.dispatch_viewer_action(ViewerAction::ToggleMaximize, now);
+                } else if !self.ui.viewer.tabs.is_empty() {
+                    self.ui.viewer.open = true;
+                    self.ui.viewer.maximized = true;
                     self.ui.focus_viewer();
                     self.win.force_immediate_resize = true;
                 }
