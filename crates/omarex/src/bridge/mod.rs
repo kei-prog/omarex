@@ -47,7 +47,9 @@ use crate::config::{
     LayoutDensity, SavedPaneHeaderMode, SidebarBehavior, SidebarPosition, ThemeSelection,
     UserSettings, WindowMaterial,
 };
-use crate::host_manager::{HostCommand, HostManager, HostManagerConfig, LOCAL_HOST_ID};
+use crate::host_manager::{
+    HostCommand, HostManager, HostManagerConfig, InitialDialRetryConfig, LOCAL_HOST_ID,
+};
 use crate::media_viewer::{MediaEvent, MediaKind, MediaViewerBackend, RgbaFrame};
 use crate::pane_store::{DEFAULT_BACKGROUND_SNAPSHOT_BUDGET, PaneStore, build_terminal_viewport};
 use crate::workspace::{
@@ -1923,6 +1925,11 @@ impl OmarexController {
             start_notifier: !self.read_only,
             material: self.settings.material.to_theme_material(),
             wake_ui,
+            initial_dial_retry: if self.read_only {
+                InitialDialRetryConfig::disabled()
+            } else {
+                InitialDialRetryConfig::default()
+            },
         }
     }
 
