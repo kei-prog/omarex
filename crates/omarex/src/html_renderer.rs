@@ -23,10 +23,20 @@ use serde_json::{Value, json};
 
 use crate::media_viewer::{RgbaFrame, dynamic_image_to_rgba_frame};
 
-/// Logical CSS viewport width used for initial HTML page layout.
-pub const HTML_DEFAULT_VIEWPORT_WIDTH: f32 = 800.0;
+/// Logical CSS viewport width used for initial HTML page layout (desktop width so responsive
+/// reports & grids keep desktop columns instead of collapsing into mobile layouts).
+pub const HTML_DEFAULT_VIEWPORT_WIDTH: f32 = 1280.0;
+/// Maximum logical CSS viewport & capture width after auto-expanding to fit wide content
+/// (e.g. fixed-width boards, comparison tables, or centered wide diagrams).
+pub const HTML_MAX_VIEWPORT_WIDTH: f32 = 3840.0;
 /// Target raster scale for crisp text & screenshot rendering (auto-clamped by VRAM budget).
 const HTML_TARGET_SCALE: f64 = 1.5;
+/// Minimum raster scale floor when clamping extreme-size documents to VRAM / texture limits.
+const HTML_MIN_CAPTURE_SCALE: f64 = 0.25;
+/// Safe GPU 2D texture dimension ceiling per tile (well within Vulkan/Metal/DX12 limits).
+const HTML_MAX_TILE_TEXTURE_PX: f64 = 8192.0;
+/// Maximum number of viewport width expansion & relayout passes.
+const HTML_MAX_WIDTH_EXPANSION_PASSES: usize = 2;
 /// Maximum combined RGBA8 VRAM budget for all tiles of one HTML document (64 MiB — half of
 /// `GpuConfig::image_cache_budget_bytes` so tile 0 is never LRU-evicted by lower tiles).
 const HTML_MAX_DOCUMENT_VRAM_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -223,18 +233,9 @@ pub fn render_html_file_to_tiles(path: &Path) -> Result<HtmlRenderedDocument, St
         .ok_or_else(|| "CDP Target.attachToTarget missing sessionId".to_owned())?
         .to_owned();
 
+    let mut viewport_width = f64::from(HTML_DEFAULT_VIEWPORT_WIDTH);
     ws.cdp_call(&mut next_id, Some(&session_id), "Page.enable", json!({}))?;
-    ws.cdp_call(
-        &mut next_id,
-        Some(&session_id),
-        "Emulation.setDeviceMetricsOverride",
-        json!({
-            "width": HTML_DEFAULT_VIEWPORT_WIDTH as u32,
-            "height": 900,
-            "deviceScaleFactor": 1.0,
-            "mobile": false,
-        }),
-    )?;
+    set_device_viewport(&mut ws, &mut next_id, &session_id, viewport_width as u32)?;
 
     let file_url = path_to_file_url(path);
     let _ = ws.cdp_call(
@@ -257,6 +258,37 @@ pub fn render_html_file_to_tiles(path: &Path) -> Result<HtmlRenderedDocument, St
         }),
     );
 
+    // Measure true horizontal content bounds (including negative-X left overflow from
+    // centered wide layouts and body horizontal padding/margin insets) and expand the
+    // emulated viewport so Chromium relayouts wide documents without left/right clipping.
+    let mut prev_span: Option<f64> = None;
+    let mut prev_vw: Option<f64> = None;
+    let mut final_bounds = measure_dom_content_bounds(&mut ws, &mut next_id, &session_id);
+    for _ in 0..HTML_MAX_WIDTH_EXPANSION_PASSES {
+        let Some(bounds) = final_bounds else {
+            break;
+        };
+        let target_w = compute_expanded_viewport_width(viewport_width, bounds);
+        if target_w <= viewport_width + 1.0 {
+            break;
+        }
+        // Guard against relative full-bleed elements (e.g. `width: calc(100% + 48px)`) that
+        // grow lockstep with the viewport on every resize pass.
+        if let (Some(p_span), Some(p_vw)) = (prev_span, prev_vw) {
+            let vw_delta = viewport_width - p_vw;
+            let span_delta = bounds.content_span() - p_span;
+            if vw_delta > 1.0 && span_delta >= vw_delta - 2.0 {
+                break;
+            }
+        }
+        prev_span = Some(bounds.content_span());
+        prev_vw = Some(viewport_width);
+        viewport_width = target_w;
+        set_device_viewport(&mut ws, &mut next_id, &session_id, viewport_width as u32)?;
+        wait_for_relayout_frames(&mut ws, &mut next_id, &session_id);
+        final_bounds = measure_dom_content_bounds(&mut ws, &mut next_id, &session_id);
+    }
+
     let metrics = ws.cdp_call(
         &mut next_id,
         Some(&session_id),
@@ -269,22 +301,19 @@ pub fn render_html_file_to_tiles(path: &Path) -> Result<HtmlRenderedDocument, St
     let raw_w = content_size
         .and_then(|c| c.get("width"))
         .and_then(Value::as_f64)
-        .unwrap_or(f64::from(HTML_DEFAULT_VIEWPORT_WIDTH));
+        .unwrap_or(viewport_width);
     let raw_h = content_size
         .and_then(|c| c.get("height"))
         .and_then(Value::as_f64)
         .unwrap_or(900.0);
 
-    let page_width = (raw_w as f32).clamp(320.0, HTML_DEFAULT_VIEWPORT_WIDTH);
+    let measured_right = final_bounds.map_or(0.0, |b| b.max_right.max(0.0));
+    let page_width = (raw_w.max(measured_right) as f32).clamp(320.0, HTML_MAX_VIEWPORT_WIDTH);
     let page_height = (raw_h as f32).clamp(160.0, HTML_MAX_CSS_HEIGHT);
 
     // Compute safe raster scale so total RGBA8 bytes across all tiles never exceed
-    // `HTML_MAX_DOCUMENT_VRAM_BYTES` (prevents LRU eviction of top tiles on tall pages).
-    let base_rgba_bytes = f64::from(page_width) * f64::from(page_height) * 4.0;
-    let max_scale = (HTML_MAX_DOCUMENT_VRAM_BYTES / base_rgba_bytes.max(1.0)).sqrt();
-    let capture_scale = HTML_TARGET_SCALE
-        .min(max_scale)
-        .clamp(0.5, HTML_TARGET_SCALE);
+    // `HTML_MAX_DOCUMENT_VRAM_BYTES` and no tile exceeds GPU 2D texture limits.
+    let capture_scale = compute_html_capture_scale(page_width, page_height);
 
     let mut tiles = Vec::new();
     let mut y = 0.0f32;
@@ -334,6 +363,207 @@ pub fn render_html_file_to_tiles(path: &Path) -> Result<HtmlRenderedDocument, St
         page_width,
         page_height,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DomContentBounds {
+    doc_scroll_width: f64,
+    min_left: f64,
+    max_right: f64,
+    max_span: f64,
+    body_inset_x: f64,
+    overflows_body_inset: bool,
+}
+
+impl DomContentBounds {
+    fn content_span(self) -> f64 {
+        let extent = (self.max_right - self.min_left).max(0.0);
+        extent.max(self.max_span).max(0.0)
+    }
+}
+
+fn set_device_viewport(
+    ws: &mut LoopbackWs,
+    next_id: &mut u64,
+    session_id: &str,
+    width: u32,
+) -> Result<(), String> {
+    ws.cdp_call(
+        next_id,
+        Some(session_id),
+        "Emulation.setDeviceMetricsOverride",
+        json!({
+            "width": width,
+            "height": 900,
+            "deviceScaleFactor": 1.0,
+            "mobile": false,
+        }),
+    )?;
+    Ok(())
+}
+
+fn wait_for_relayout_frames(ws: &mut LoopbackWs, next_id: &mut u64, session_id: &str) {
+    let _ = ws.cdp_call(
+        next_id,
+        Some(session_id),
+        "Runtime.evaluate",
+        json!({
+            "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+}
+
+fn measure_dom_content_bounds(
+    ws: &mut LoopbackWs,
+    next_id: &mut u64,
+    session_id: &str,
+) -> Option<DomContentBounds> {
+    const JS: &str = r#"(() => {
+  const docEl = document.documentElement;
+  const body = document.body;
+  const vw = window.innerWidth || 0;
+  const docScrollWidth = Math.max(
+    docEl ? docEl.scrollWidth : 0,
+    body ? body.scrollWidth : 0,
+    docEl ? docEl.clientWidth : 0
+  );
+  let bodyInsetX = 0;
+  let bodyContentLeft = 0;
+  let bodyContentRight = vw;
+  if (body) {
+    const bs = getComputedStyle(body);
+    const padL = parseFloat(bs.paddingLeft) || 0;
+    const padR = parseFloat(bs.paddingRight) || 0;
+    const marL = parseFloat(bs.marginLeft) || 0;
+    const marR = parseFloat(bs.marginRight) || 0;
+    bodyInsetX = Math.max(0, padL + padR + marL + marR);
+    bodyContentLeft = marL + padL;
+    bodyContentRight = vw - marR - padR;
+  }
+
+  let minLeft = 0;
+  let maxRight = 0;
+  let maxSpan = 0;
+  let overflowsBodyInset = false;
+
+  const walk = (el, clipL, clipR) => {
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return;
+    if (style.position === 'fixed') return;
+
+    const r = el.getBoundingClientRect();
+    const hasBox = r.width > 0.5 && r.height > 0.5;
+    const isSrTrap = r.width <= 2 && r.height <= 2 && (r.right < -10 || r.left > vw + 10);
+
+    let effL = r.left;
+    let effR = r.right;
+    if (clipL !== null) effL = Math.max(effL, clipL);
+    if (clipR !== null) effR = Math.min(effR, clipR);
+
+    if (hasBox && !isSrTrap && effR > effL + 0.5) {
+      if (effL < minLeft) minLeft = effL;
+      if (effR > maxRight) maxRight = effR;
+      const span = effR - effL;
+      if (span > maxSpan) maxSpan = span;
+      const mL = parseFloat(style.marginLeft) || 0;
+      const mR = parseFloat(style.marginRight) || 0;
+      const isNegativeMarginBleed = mL < -0.5 || mR < -0.5;
+      if (
+        bodyInsetX > 0 &&
+        !isNegativeMarginBleed &&
+        (effL < bodyContentLeft - 1 || effR > bodyContentRight + 1)
+      ) {
+        overflowsBodyInset = true;
+      }
+    }
+
+    let nextClipL = clipL;
+    let nextClipR = clipR;
+    const ox = style.overflowX;
+    if (ox === 'hidden' || ox === 'clip' || ox === 'scroll' || ox === 'auto') {
+      nextClipL = clipL === null ? r.left : Math.max(clipL, r.left);
+      nextClipR = clipR === null ? r.right : Math.min(clipR, r.right);
+    }
+
+    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+      walk(child, nextClipL, nextClipR);
+    }
+  };
+
+  if (body) {
+    for (let child = body.firstElementChild; child; child = child.nextElementSibling) {
+      walk(child, null, null);
+    }
+  }
+
+  return {
+    docScrollWidth,
+    minLeft,
+    maxRight,
+    maxSpan,
+    bodyInsetX,
+    overflowsBodyInset,
+  };
+})()"#;
+
+    let res = ws
+        .cdp_call(
+            next_id,
+            Some(session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": JS,
+                "returnByValue": true,
+            }),
+        )
+        .ok()?;
+    let val = res.get("result")?.get("value")?;
+    Some(DomContentBounds {
+        doc_scroll_width: val.get("docScrollWidth")?.as_f64()?,
+        min_left: val.get("minLeft")?.as_f64()?,
+        max_right: val.get("maxRight")?.as_f64()?,
+        max_span: val.get("maxSpan")?.as_f64()?,
+        body_inset_x: val.get("bodyInsetX")?.as_f64()?,
+        overflows_body_inset: val.get("overflowsBodyInset")?.as_bool()?,
+    })
+}
+
+fn compute_expanded_viewport_width(current_viewport_w: f64, bounds: DomContentBounds) -> f64 {
+    let min_w = f64::from(HTML_DEFAULT_VIEWPORT_WIDTH);
+    let max_w = f64::from(HTML_MAX_VIEWPORT_WIDTH);
+    let mut needed = current_viewport_w.max(bounds.doc_scroll_width);
+
+    let has_left_overflow = bounds.min_left < -0.5;
+    let has_right_overflow = bounds.max_right > current_viewport_w + 0.5;
+    let span = bounds.content_span();
+    let inset = bounds.body_inset_x.max(0.0);
+
+    if has_left_overflow || has_right_overflow {
+        needed = needed.max(span + inset);
+        if !has_left_overflow {
+            needed = needed.max(bounds.max_right + inset * 0.5);
+        }
+    } else if bounds.overflows_body_inset {
+        needed = needed.max(span + inset);
+    }
+
+    if !needed.is_finite() {
+        return current_viewport_w.clamp(min_w, max_w);
+    }
+    needed.ceil().clamp(min_w, max_w)
+}
+
+fn compute_html_capture_scale(page_width: f32, page_height: f32) -> f64 {
+    let base_rgba_bytes = f64::from(page_width) * f64::from(page_height) * 4.0;
+    let vram_scale = (HTML_MAX_DOCUMENT_VRAM_BYTES / base_rgba_bytes.max(1.0)).sqrt();
+    let max_tile_dim = f64::from(page_width).max(f64::from(HTML_TILE_CSS_HEIGHT.min(page_height)));
+    let tex_scale = HTML_MAX_TILE_TEXTURE_PX / max_tile_dim.max(1.0);
+    HTML_TARGET_SCALE
+        .min(vram_scale)
+        .min(tex_scale)
+        .clamp(HTML_MIN_CAPTURE_SCALE, HTML_TARGET_SCALE)
 }
 
 fn wait_for_devtools_ws_url(
@@ -898,6 +1128,224 @@ mod tests {
         assert!(rendered.page_height >= 2600.0);
         assert!(rendered.tiles[0].frame.width > 0);
         assert!(rendered.tiles[0].frame.height > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_expanded_viewport_width_handles_centered_left_overflow_and_insets() {
+        // Reproduces a 1600px centered board inside a 1280px viewport (left=-160..right=1440)
+        // with 24px left/right body padding (inset=48).
+        let w = compute_expanded_viewport_width(
+            1280.0,
+            DomContentBounds {
+                doc_scroll_width: 1440.0,
+                min_left: -160.0,
+                max_right: 1440.0,
+                max_span: 1600.0,
+                body_inset_x: 48.0,
+                overflows_body_inset: true,
+            },
+        );
+        assert_eq!(w, 1648.0);
+
+        // Reproduces a 1280px centered board inside a 1280px viewport that consumes body padding.
+        let w_inset = compute_expanded_viewport_width(
+            1280.0,
+            DomContentBounds {
+                doc_scroll_width: 1280.0,
+                min_left: 0.0,
+                max_right: 1280.0,
+                max_span: 1280.0,
+                body_inset_x: 48.0,
+                overflows_body_inset: true,
+            },
+        );
+        assert_eq!(w_inset, 1328.0);
+
+        // Normal responsive page fitting inside body inset stays at default width.
+        let w_normal = compute_expanded_viewport_width(
+            1280.0,
+            DomContentBounds {
+                doc_scroll_width: 1280.0,
+                min_left: 0.0,
+                max_right: 1200.0,
+                max_span: 1120.0,
+                body_inset_x: 48.0,
+                overflows_body_inset: false,
+            },
+        );
+        assert_eq!(w_normal, 1280.0);
+
+        // Extreme broken CSS width is safely capped at HTML_MAX_VIEWPORT_WIDTH.
+        let w_cap = compute_expanded_viewport_width(
+            1280.0,
+            DomContentBounds {
+                doc_scroll_width: 20_000.0,
+                min_left: -4000.0,
+                max_right: 16_000.0,
+                max_span: 20_000.0,
+                body_inset_x: 0.0,
+                overflows_body_inset: false,
+            },
+        );
+        assert_eq!(w_cap, f64::from(HTML_MAX_VIEWPORT_WIDTH));
+    }
+
+    #[test]
+    fn compute_html_capture_scale_respects_vram_and_texture_limits() {
+        // Typical 1328x2048 document gets crisp full 1.5x scale.
+        assert_eq!(compute_html_capture_scale(1328.0, 2048.0), 1.5);
+        // Extreme 3840x24576 document scales down to stay within 64 MiB VRAM budget.
+        let scale = compute_html_capture_scale(3840.0, 24_576.0);
+        assert!((HTML_MIN_CAPTURE_SCALE..0.5).contains(&scale));
+        let rgba_bytes = 3840.0 * 24_576.0 * scale * scale * 4.0;
+        assert!(rgba_bytes <= HTML_MAX_DOCUMENT_VRAM_BYTES * 1.01);
+        assert!(3840.0 * scale <= HTML_MAX_TILE_TEXTURE_PX);
+    }
+
+    #[test]
+    fn render_html_file_to_tiles_expands_centered_wide_board_without_clipping() {
+        if find_chromium_binary().is_none() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("omarex-html-wide-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let html_path = dir.join("wide-centered.html");
+        // 1600px centered flex board with red left stripe (0..40) and blue right stripe (1560..1600)
+        // inside a 24px-padded gray body: would clip on both sides under a fixed 800px/1280px viewport.
+        fs::write(
+            &html_path,
+            r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #dfe3e8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .board {
+    width: 1600px;
+    height: 300px;
+    flex-shrink: 0;
+    background: #ffffff;
+    display: flex;
+    justify-content: space-between;
+  }
+  .left-marker { width: 40px; height: 300px; background: #ff0000; }
+  .right-marker { width: 40px; height: 300px; background: #0000ff; }
+</style></head>
+<body>
+  <div class="board">
+    <div class="left-marker"></div>
+    <div class="right-marker"></div>
+  </div>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let rendered = render_html_file_to_tiles(&html_path).expect("render wide-centered.html");
+        assert!(
+            rendered.page_width >= 1648.0,
+            "expected page_width >= 1648 (1600 + 48 padding), got {}",
+            rendered.page_width
+        );
+
+        // Verify both the left red marker and right blue marker are actually present in the
+        // rendered RGBA frame with preserved horizontal body padding (not clipped into negative X
+        // or cut off on the right).
+        let frame = &rendered.tiles[0].frame;
+        let scale_x = f64::from(frame.width) / f64::from(rendered.tiles[0].logical_w);
+        let scale_y = f64::from(frame.height) / f64::from(rendered.tiles[0].logical_h);
+        // Sample inside `.board` (y = 24..324 CSS px -> center at CSS y = 174).
+        let sample_y = ((174.0 * scale_y) as usize).min((frame.height as usize).saturating_sub(1));
+        let row_offset = sample_y * (frame.width as usize) * 4;
+        let mut first_red_x: Option<usize> = None;
+        let mut last_blue_x: Option<usize> = None;
+        for x in 0..(frame.width as usize) {
+            let idx = row_offset + x * 4;
+            let (r, g, b) = (frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]);
+            if r > 220 && g < 30 && b < 30 {
+                first_red_x.get_or_insert(x);
+            }
+            if b > 220 && r < 30 && g < 30 {
+                last_blue_x = Some(x);
+            }
+        }
+        let red_x = first_red_x.expect("left red marker was clipped out of rendered frame");
+        let blue_x = last_blue_x.expect("right blue marker was clipped out of rendered frame");
+        let left_margin_css = (red_x as f64) / scale_x;
+        let right_margin_css = ((frame.width as usize - 1 - blue_x) as f64) / scale_x;
+        assert!(
+            left_margin_css >= 16.0 && right_margin_css >= 16.0,
+            "expected preserved ~24px body padding on both sides, got left={left_margin_css:.1}px right={right_margin_css:.1}px"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_html_file_to_tiles_uses_desktop_viewport_for_responsive_media_queries() {
+        if find_chromium_binary().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "omarex-html-responsive-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let html_path = dir.join("responsive.html");
+        fs::write(
+            &html_path,
+            r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; height: 200px; }
+  .left { background: #ff0000; }
+  .right { background: #0000ff; }
+  @media (max-width: 820px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+</style></head>
+<body>
+  <div class="grid">
+    <div class="left"></div>
+    <div class="right"></div>
+  </div>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let rendered = render_html_file_to_tiles(&html_path).expect("render responsive.html");
+        assert!(
+            rendered.page_width >= 1280.0,
+            "expected desktop viewport width >= 1280, got {}",
+            rendered.page_width
+        );
+
+        // Under desktop 2-column layout, y = 100 CSS px has red on the left half and blue on the right half.
+        let frame = &rendered.tiles[0].frame;
+        let scale_y = f64::from(frame.height) / f64::from(rendered.tiles[0].logical_h);
+        let y = ((100.0 * scale_y) as usize).min((frame.height as usize).saturating_sub(1));
+        let left_idx = (y * (frame.width as usize) + (frame.width as usize) / 4) * 4;
+        let right_idx = (y * (frame.width as usize) + (frame.width as usize) * 3 / 4) * 4;
+        assert!(
+            frame.rgba[left_idx] > 220 && frame.rgba[left_idx + 2] < 30,
+            "expected red in left column at desktop width"
+        );
+        assert!(
+            frame.rgba[right_idx + 2] > 220 && frame.rgba[right_idx] < 30,
+            "expected blue in right column (not collapsed by @media max-width: 820px)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
