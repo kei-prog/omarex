@@ -121,12 +121,12 @@ fn seed_single_pane_workspace(ctrl: &mut OmarexController) {
 }
 
 #[test]
-fn registers_all_40_embedded_icons_and_translates_ui_to_vulkan_frame() {
+fn registers_all_embedded_icons_and_translates_ui_to_vulkan_frame() {
     let _gpu_guard = crate::lock_headless_gpu_test();
     let mut renderer =
         GpuRenderer::new_headless(GpuConfig::default()).expect("headless Vulkan renderer");
     let count = renderer.with_atlas(register_all_ui_icons);
-    assert_eq!(count, 40);
+    assert_eq!(count, 41);
 
     let mut ctrl = make_test_controller();
     seed_single_pane_workspace(&mut ctrl);
