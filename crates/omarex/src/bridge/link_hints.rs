@@ -1602,8 +1602,7 @@ fn extract_bg_code_candidates(
         while end + 1 < block_runs.len() {
             let prev = &block_runs[end];
             let next = &block_runs[end + 1];
-            let rows_close =
-                next.first_row > prev.last_row && next.first_row <= prev.last_row.saturating_add(2);
+            let rows_ordered = next.first_row > prev.last_row;
             let intervening_excluded =
                 ((prev.last_row + 1)..next.first_row).any(|r| excluded_rows.contains(&r));
             let intervening_other_line = next.line_idx != prev.line_idx + 1;
@@ -1612,7 +1611,22 @@ fn extract_bg_code_candidates(
             let aligned = next.bg_start_col.abs_diff(prev.bg_start_col) <= 2
                 || (u32::from(next.bg_span_width) >= wide_threshold
                     && u32::from(prev.bg_span_width) >= wide_threshold);
-            if rows_close && !intervening_excluded && !intervening_other_line && same_bg && aligned
+            let gap_is_same_bg = rows_ordered
+                && ((prev.last_row + 1)..next.first_row).all(|r| {
+                    bg_by_row.get(&r).is_some_and(|row_spans| {
+                        row_spans.iter().any(|s| {
+                            s.bg == prev.bg
+                                && (s.span.start_col.abs_diff(prev.bg_start_col) <= 2
+                                    || u32::from(s.span.end_col.saturating_sub(s.span.start_col))
+                                        >= wide_threshold)
+                        })
+                    })
+                });
+            if gap_is_same_bg
+                && !intervening_excluded
+                && !intervening_other_line
+                && same_bg
+                && aligned
             {
                 end += 1;
             } else {
@@ -2023,8 +2037,7 @@ fn has_incomplete_shell_construct(lines: &[&str]) -> bool {
         // Only inspect reserved words in command position (start of a line or after `;`, `|`,
         // `&`, `(`, `{`, `then`, `do`, `else`, `elif`) so arguments like `echo done` are never
         // mistaken for loop terminators.
-        for clause in unquoted.split(|c: char| matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}'))
-        {
+        for clause in unquoted.split([';', '|', '&', '(', ')', '{', '}']) {
             for word in clause.split_whitespace() {
                 match word {
                     "if" => if_depth += 1,
@@ -2803,6 +2816,34 @@ mod tests {
         let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
         let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["values = [\n        1,\n        2,\n]"]);
+
+        // 1b. Styled code block spanning two consecutive blank rows stays one unified block.
+        let term2 = Terminal::new(80, 10, TerminalConfig::default()).unwrap();
+        let payload2 = format!(
+            concat!(
+                "{base}\x1b[2J\x1b[H",
+                "Dict literal:\r\n",
+                "{block_bg}  settings = {{                           {base}\r\n",
+                "{block_bg}                                        {base}\r\n",
+                "{block_bg}                                        {base}\r\n",
+                "{block_bg}    'a': 1,                             {base}\r\n",
+                "{block_bg}  }}                                     {base}\r\n",
+            ),
+            base = base,
+            block_bg = block_bg,
+        );
+        term2.write(payload2.as_bytes());
+        let mut rs2 = RenderState::new().unwrap();
+        rs2.start_update(&term2, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl2 = rs2.viewport_hyperlink_cells().unwrap();
+        let bg2 = rs2.viewport_bg_snapshot().unwrap();
+        let snap2 = vt_engine::viewport_link_snapshot(&term2, &hl2).unwrap();
+        let found2 = extract_code_hint_candidates(&snap2.soft_wrapped_lines, &bg2);
+        let texts2: Vec<&str> = found2.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts2, vec!["settings = {\n\n\n  'a': 1,\n}"]);
 
         // 2. Plain indented incomplete `if ... then` without `fi` is suppressed, while a
         //    self-contained one-line compound command is still extracted.

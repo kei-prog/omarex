@@ -1947,7 +1947,8 @@ impl PaneStore {
         pane: &mut PaneRuntime,
         term: &Terminal,
     ) -> Result<(), PaneStoreError> {
-        if !pane.has_rendered_once || pane.dirty {
+        let held = term.is_render_held();
+        if !pane.has_rendered_once || (pane.dirty && !held) {
             let snap = pane
                 .render_state
                 .start_update(term, Overscan::default())?
