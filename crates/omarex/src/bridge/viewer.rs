@@ -1288,11 +1288,17 @@ pub(super) fn spawn_quick_preview_command(
         cmd.arg("--col").arg(col.to_string());
     }
     cmd.arg("--").arg(target);
-    cmd.env_remove("ELECTRON_RUN_AS_NODE")
+    let mut child = cmd
+        .env_remove("ELECTRON_RUN_AS_NODE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("omarex-quick-preview-reap".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
