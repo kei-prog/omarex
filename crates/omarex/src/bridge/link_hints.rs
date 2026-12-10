@@ -382,7 +382,7 @@ impl OmarexController {
 
         let code_items = match bg_snapshot {
             Some(ref bg) if matches!(scope, LinkHintScope::Code | LinkHintScope::All) => {
-                extract_code_hint_candidates(&snapshot.lines, bg)
+                extract_code_hint_candidates(&snapshot.soft_wrapped_lines, bg)
             }
             _ => Vec::new(),
         };
@@ -824,14 +824,17 @@ fn is_horizontal_rule_text(trimmed: &str) -> bool {
 }
 
 fn is_status_bar_text(trimmed: &str) -> bool {
-    let sep_count = trimmed
+    let middle_dot_seps = trimmed
         .chars()
-        .filter(|&ch| matches!(ch, '·' | '│' | '•'))
+        .filter(|&ch| matches!(ch, '·' | '•'))
         .count();
-    sep_count >= 2
-        || trimmed.contains("ctx ")
-        || trimmed.contains("running-tools")
-        || trimmed.contains("tokens")
+    let padded_pipe_seps = trimmed.matches(" │ ").count();
+    let total_seps = middle_dot_seps + padded_pipe_seps;
+    if total_seps >= 2 {
+        return true;
+    }
+    let starts_with_spinner = trimmed.starts_with(['⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']);
+    starts_with_spinner && total_seps >= 1
 }
 
 fn full_width_bg_for_row(
@@ -871,14 +874,20 @@ fn detect_chrome_rows(
             continue;
         }
 
-        // Status bar row (either full-width styled status bar anywhere in the pane, or any
-        // styled/status-formatted line pinned to the bottom viewport row).
-        let has_full_width_bg = full_width_bg_for_row(bg_by_row, first_row, bg_snapshot.cols)
-            .is_some()
-            || full_width_bg_for_row(bg_by_row, last_row, bg_snapshot.cols).is_some();
+        // Status bar row:
+        // - Any full-width styled row with a recognizable multi-segment status layout.
+        // - The bottom viewport row if it has status layout, or is an isolated single-row
+        //   full-width footer strip (not continuing a multi-row full-width code block from above).
+        let row_full_bg = full_width_bg_for_row(bg_by_row, first_row, bg_snapshot.cols)
+            .or_else(|| full_width_bg_for_row(bg_by_row, last_row, bg_snapshot.cols));
         let is_bottom_row = bg_snapshot.rows > 1 && last_row + 1 == u32::from(bg_snapshot.rows);
-        if (has_full_width_bg && is_status_bar_text(trimmed))
-            || (is_bottom_row && (has_full_width_bg || is_status_bar_text(trimmed)))
+        let continues_bg_from_above = row_full_bg.is_some()
+            && first_row > 0
+            && full_width_bg_for_row(bg_by_row, first_row - 1, bg_snapshot.cols) == row_full_bg;
+        if (row_full_bg.is_some() && is_status_bar_text(trimmed))
+            || (is_bottom_row
+                && (is_status_bar_text(trimmed)
+                    || (row_full_bg.is_some() && !continues_bg_from_above)))
         {
             for r in first_row..=last_row {
                 excluded.insert(r);
@@ -2012,7 +2021,7 @@ mod tests {
         let bg_snap = rs.viewport_bg_snapshot().unwrap();
         let link_snap = vt_engine::viewport_link_snapshot(&term, &hl_cells).unwrap();
 
-        let found = extract_code_hint_candidates(&link_snap.lines, &bg_snap);
+        let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
         let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -2083,6 +2092,72 @@ mod tests {
                 "brew update && brew upgrade anomalyco/tap/opencode-v2",
                 "anomalyco/tap/opencode-v2",
             ]
+        );
+    }
+
+    #[test]
+    fn preserves_hard_line_breaks_after_long_paths_while_unwrapping_vt_soft_wraps() {
+        let term = Terminal::new(80, 10, TerminalConfig::default()).unwrap();
+        // Hard newline after a long path must NOT concatenate `echo done` onto the first line.
+        // A >80-col command with no newline (true VT soft wrap) MUST stay one line.
+        term.write(
+            concat!(
+                "  cp /some/long/source/path /some/long/destination/path\r\n",
+                "  echo done\r\n",
+                "\r\n",
+                "  opencode auth login google-ai-plan --method google --extra-very-long-argument-to-soft-wrap-row\r\n",
+            )
+            .as_bytes(),
+        );
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl_cells = rs.viewport_hyperlink_cells().unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        let link_snap = vt_engine::viewport_link_snapshot(&term, &hl_cells).unwrap();
+
+        let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
+        let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "cp /some/long/source/path /some/long/destination/path\necho done",
+                "opencode auth login google-ai-plan --method google --extra-very-long-argument-to-soft-wrap-row",
+            ]
+        );
+    }
+
+    #[test]
+    fn full_width_styled_code_containing_tokens_or_ctx_is_not_classified_as_status_bar() {
+        let term = Terminal::new(80, 8, TerminalConfig::default()).unwrap();
+        let base = "\x1b[48;2;26;27;38m";
+        let block_bg = "\x1b[48;2;31;35;53m";
+        let pad = |s: &str| format!("{s}\x1b[K");
+        let payload = format!(
+            "{base}\x1b[2J\x1b[H             Example Python:\r\n             {block_bg}{}{base}\r\n             {block_bg}{}{base}\r\n             {block_bg}{}{base}\r\n",
+            pad("  tokens = 100"),
+            pad("  ctx = build_context(tokens)"),
+            pad("  print(tokens, ctx)"),
+        );
+        term.write(payload.as_bytes());
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl_cells = rs.viewport_hyperlink_cells().unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        let link_snap = vt_engine::viewport_link_snapshot(&term, &hl_cells).unwrap();
+
+        let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
+        let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["tokens = 100\nctx = build_context(tokens)\nprint(tokens, ctx)"]
         );
     }
 
