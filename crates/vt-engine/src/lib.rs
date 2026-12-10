@@ -2560,6 +2560,9 @@ pub struct ViewportBgSnapshot {
     pub rows: u16,
     pub dominant_bg: Option<Rgb>,
     pub spans: Vec<ViewportBgSpan>,
+    /// Cell spans containing non-whitespace glyphs that are concealed (`SGR 8` / `INVISIBLE`) or
+    /// rendered with foreground nearly indistinguishable from their effective background.
+    pub concealed_spans: Vec<RowCellSpan>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -3224,6 +3227,7 @@ impl RenderState {
                 rows,
                 dominant_bg: None,
                 spans: Vec::new(),
+                concealed_spans: Vec::new(),
             });
         }
 
@@ -3231,6 +3235,7 @@ impl RenderState {
         let mut counts: std::collections::HashMap<Option<Rgb>, usize> =
             std::collections::HashMap::new();
         let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
+        let mut concealed_spans: Vec<RowCellSpan> = Vec::new();
 
         self.for_each_row(|dirty_row| {
             if dirty_row.viewport_y < 0 || dirty_row.viewport_y >= rows_i32 {
@@ -3238,11 +3243,60 @@ impl RenderState {
             }
             let row = dirty_row.viewport_y as u32;
             let mut active: Option<(u16, u16, Option<Rgb>)> = None;
+            let mut active_concealed: Option<(u16, u16)> = None;
 
             for (col_idx, cell) in dirty_row.cells.iter().enumerate() {
                 let Ok(col) = u16::try_from(col_idx) else {
                     break;
                 };
+
+                // Track concealed / near-zero-contrast non-whitespace cells (paste-jacking defense).
+                let has_non_ws_glyph = match cell.content {
+                    CellContent::Codepoint(ch) => !ch.is_whitespace(),
+                    CellContent::Grapheme { .. } => dirty_row
+                        .cell_grapheme(cell)
+                        .is_some_and(|g| !g.trim().is_empty()),
+                    CellContent::Empty | CellContent::BgOnly => false,
+                };
+                let eff_bg = cell.bg.unwrap_or(default_bg);
+                let max_channel_diff = cell
+                    .fg
+                    .r
+                    .abs_diff(eff_bg.r)
+                    .max(cell.fg.g.abs_diff(eff_bg.g))
+                    .max(cell.fg.b.abs_diff(eff_bg.b));
+                let low_contrast_threshold = if cell.flags.contains(CellFlags::FAINT) {
+                    36
+                } else {
+                    24
+                };
+                let is_concealed = has_non_ws_glyph
+                    && (cell.flags.contains(CellFlags::INVISIBLE)
+                        || max_channel_diff < low_contrast_threshold);
+                let cell_end = col.saturating_add(if cell.wide == CellWide::Wide { 2 } else { 1 });
+                if is_concealed {
+                    match active_concealed {
+                        Some((s, e)) if col <= e => {
+                            active_concealed = Some((s, e.max(cell_end)));
+                        }
+                        Some((s, e)) => {
+                            concealed_spans.push(RowCellSpan {
+                                row,
+                                start_col: s,
+                                end_col: e,
+                            });
+                            active_concealed = Some((col, cell_end));
+                        }
+                        None => active_concealed = Some((col, cell_end)),
+                    }
+                } else if let Some((s, e)) = active_concealed.take() {
+                    concealed_spans.push(RowCellSpan {
+                        row,
+                        start_col: s,
+                        end_col: e,
+                    });
+                }
+
                 if cell.flags.contains(CellFlags::SELECTED)
                     || cell.flags.contains(CellFlags::INVERSE)
                 {
@@ -3292,6 +3346,13 @@ impl RenderState {
                     bg: prev_bg,
                 });
             }
+            if let Some((s, e)) = active_concealed.take() {
+                concealed_spans.push(RowCellSpan {
+                    row,
+                    start_col: s,
+                    end_col: e,
+                });
+            }
         })?;
 
         let dominant_bg = counts
@@ -3310,6 +3371,7 @@ impl RenderState {
             rows,
             dominant_bg,
             spans,
+            concealed_spans,
         })
     }
 
