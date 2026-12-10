@@ -1941,8 +1941,26 @@ impl PaneStore {
         Ok(vt_engine::viewport_text_lines(term)?)
     }
 
+    /// Ensures `pane.render_state` reflects the latest terminal viewport without silently
+    /// dropping dirty updates before the next `render_pane` pass.
+    fn sync_render_state_for_inspection(
+        pane: &mut PaneRuntime,
+        term: &Terminal,
+    ) -> Result<(), PaneStoreError> {
+        if !pane.has_rendered_once || pane.dirty {
+            let snap = pane
+                .render_state
+                .start_update(term, Overscan::default())?
+                .finish()?;
+            pane.last_update_snapshot = snap;
+            pane.pane_cache.clear();
+            pane.dirty = true;
+        }
+        Ok(())
+    }
+
     /// Captures all visible stitched logical lines (with cell spans) and OSC 8 hyperlink spans
-    /// for `key` in a single pass without disturbing the pane's incremental render cache.
+    /// for `key` in a single pass while keeping subsequent frame renders consistent.
     pub fn viewport_link_snapshot(
         &mut self,
         key: &BlockKey,
@@ -1952,18 +1970,13 @@ impl PaneStore {
             .terminal()
             .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))?
             .clone();
-        let hyperlink_cells = if pane.has_rendered_once && !pane.dirty {
-            pane.render_state.viewport_hyperlink_cells()?
-        } else {
-            let mut scratch = RenderState::new()?;
-            scratch.start_update(&term, Overscan::default())?.finish()?;
-            scratch.viewport_hyperlink_cells()?
-        };
+        Self::sync_render_state_for_inspection(pane, &term)?;
+        let hyperlink_cells = pane.render_state.viewport_hyperlink_cells()?;
         Ok(vt_engine::viewport_link_snapshot(&term, &hyperlink_cells)?)
     }
 
     /// Captures visible stitched logical lines, OSC 8 hyperlink spans, and styled background spans
-    /// for `key` in a single render-state pass without disturbing the incremental render cache.
+    /// for `key` in a single render-state pass while keeping subsequent frame renders consistent.
     pub fn viewport_link_and_bg_snapshot(
         &mut self,
         key: &BlockKey,
@@ -1979,17 +1992,9 @@ impl PaneStore {
             .terminal()
             .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))?
             .clone();
-        let (hyperlink_cells, bg_snapshot) = if pane.has_rendered_once && !pane.dirty {
-            let links = pane.render_state.viewport_hyperlink_cells()?;
-            let bg = pane.render_state.viewport_bg_snapshot()?;
-            (links, bg)
-        } else {
-            let mut scratch = RenderState::new()?;
-            scratch.start_update(&term, Overscan::default())?.finish()?;
-            let links = scratch.viewport_hyperlink_cells()?;
-            let bg = scratch.viewport_bg_snapshot()?;
-            (links, bg)
-        };
+        Self::sync_render_state_for_inspection(pane, &term)?;
+        let hyperlink_cells = pane.render_state.viewport_hyperlink_cells()?;
+        let bg_snapshot = pane.render_state.viewport_bg_snapshot()?;
         let link_snapshot = vt_engine::viewport_link_snapshot(&term, &hyperlink_cells)?;
         Ok((link_snapshot, bg_snapshot))
     }

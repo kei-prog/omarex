@@ -4613,10 +4613,10 @@ fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-fn set_system_clipboard_text(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_owned());
-    }
+fn set_system_clipboard_text(text: &str) -> bool {
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.set_text(text.to_owned()))
+        .is_ok()
 }
 
 /// Scrubs URL embedded credentials (`scheme://user:pass@host`), sensitive query parameters

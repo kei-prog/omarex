@@ -3228,7 +3228,8 @@ impl RenderState {
         }
 
         let rows_i32 = i32::from(rows);
-        let mut counts: Vec<(Option<Rgb>, usize)> = Vec::new();
+        let mut counts: std::collections::HashMap<Option<Rgb>, usize> =
+            std::collections::HashMap::new();
         let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
 
         self.for_each_row(|dirty_row| {
@@ -3259,11 +3260,7 @@ impl RenderState {
                 }
 
                 let bg_norm = cell.bg.filter(|&c| c != default_bg);
-                if let Some((_, count)) = counts.iter_mut().find(|(c, _)| *c == bg_norm) {
-                    *count += 1;
-                } else if counts.len() < 64 {
-                    counts.push((bg_norm, 1));
-                }
+                *counts.entry(bg_norm).or_insert(0) += 1;
 
                 match active {
                     Some((start_col, end_col, prev_bg)) if prev_bg == bg_norm && col == end_col => {
@@ -4820,12 +4817,12 @@ mod tests {
                 end_col: 23,
             }
         );
-        // Inverse-flagged cells on row 1 must not appear as styled spans.
+        // Inverse-flagged cells on row 1 ([9, 15)) must not overlap any styled span.
         assert!(
             !bg_snap
                 .spans
                 .iter()
-                .any(|s| s.span.row == 1 && s.span.start_col == 9 && s.span.end_col == 15),
+                .any(|s| s.span.row == 1 && s.span.start_col < 15 && s.span.end_col > 9),
             "inverse cells must be excluded from bg spans"
         );
     }
