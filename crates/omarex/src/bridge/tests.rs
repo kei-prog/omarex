@@ -8583,7 +8583,10 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
     assert_eq!(ctrl.ui.focus.current(), &FocusTarget::Viewer);
     let frame_while_viewer_focused = ctrl.build_ui_frame_input(now);
     assert!(
-        frame_while_viewer_focused.pane_metas.iter().all(|m| !m.focused),
+        frame_while_viewer_focused
+            .pane_metas
+            .iter()
+            .all(|m| !m.focused),
         "terminal panes must not appear focused while viewer owns keyboard focus"
     );
 
@@ -8662,9 +8665,10 @@ fn viewer_cli_open_advertised_schema_non_stealing_focus_and_pane_navigation() {
     assert!(!ctrl.ui.viewer.maximized);
 
     let before_zoom = match &ctrl.ui.viewer.active_tab().unwrap().content {
-        ViewerContent::Image(img) => img
-            .viewport
-            .effective_zoom(img.width, img.height, img.last_canvas_rect.unwrap()),
+        ViewerContent::Image(img) => {
+            img.viewport
+                .effective_zoom(img.width, img.height, img.last_canvas_rect.unwrap())
+        }
         _ => panic!("expected image"),
     };
     ctrl.handle_pointer_down(
@@ -8883,8 +8887,7 @@ fn initial_dial_retry_updates_host_status_to_reconnecting_then_connected_or_erro
     );
 
     // Transient initial dial failure moves host into Reconnecting without spamming error toasts.
-    let timeout_reason =
-        "timeout: timed out dialing https://macbook-pro-rex.tail78b167.ts.net/api/control after 10s";
+    let timeout_reason = "timeout: timed out dialing https://macbook-pro-rex.tail78b167.ts.net/api/control after 10s";
     ctrl.process_runtime_event(
         RuntimeEvent::HostDisconnected {
             host_id: "macbook".into(),
@@ -8949,4 +8952,141 @@ fn initial_dial_retry_updates_host_status_to_reconnecting_then_connected_or_erro
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_hints_label_code_and_commands_without_polluting_open_link_hints() {
+    let mut ctrl = make_test_controller();
+    ctrl.clipboard_enabled = false;
+    seed_single_pane_workspace(&mut ctrl);
+    let now = Instant::now();
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:t3", "block:1");
+    ctrl.pane_store
+        .create_local_test_pane(&key, 80, 16)
+        .unwrap();
+
+    let base = "\x1b[48;2;26;27;38m";
+    let inline_bg = "\x1b[48;2;65;72;104m";
+    let footer_bg = "\x1b[48;2;22;22;30m";
+    let payload = format!(
+        concat!(
+            "{base}\x1b[2J\x1b[H",
+            "Docs: https://ai.dev/connect\r\n",
+            "\r\n",
+            "Run {inline_bg}google-ai-plan{base} next:\r\n",
+            "  opencode auth login google-ai-plan\r\n",
+            "\r\n",
+            "{footer_bg}zaly/agy · running-tools · ~/ · ctx 110K (11%)                                  {base}",
+        ),
+        base = base,
+        inline_bg = inline_bg,
+        footer_bg = footer_bg,
+    );
+    ctrl.pane_store
+        .feed_local_test_bytes(&key, payload.as_bytes())
+        .unwrap();
+
+    // 1. Open link hints (`Alt+F` -> LinkHintScope::Links): ONLY the URL, never code snippets.
+    ctrl.start_link_hints(false, tr3x_bridge::LinkHintScope::Links, now);
+    let link_state = ctrl.win.link_hints.as_ref().expect("link hints active");
+    assert!(!link_state.copy_only);
+    assert_eq!(link_state.hints.len(), 1);
+    assert!(matches!(
+        &link_state.hints[0].target,
+        super::link_hints::HintTarget::Link(HoveredTerminalTarget::Url(u)) if u == "https://ai.dev/connect"
+    ));
+
+    // 2. Copy hints (`Alt+Shift+F` -> LinkHintScope::All): URL + inline code + indented command.
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::All, now);
+    let copy_state = ctrl.win.link_hints.as_ref().expect("copy hints active");
+    assert!(copy_state.copy_only);
+    let labels_and_targets: Vec<(&str, String)> = copy_state
+        .hints
+        .iter()
+        .map(|h| {
+            let text = match &h.target {
+                super::link_hints::HintTarget::Link(HoveredTerminalTarget::Url(u)) => u.clone(),
+                super::link_hints::HintTarget::CopyText(t) => t.clone(),
+                other => format!("{other:?}"),
+            };
+            (h.label.as_str(), text)
+        })
+        .collect();
+    assert_eq!(
+        labels_and_targets,
+        vec![
+            ("a", "https://ai.dev/connect".to_owned()),
+            ("s", "google-ai-plan".to_owned()),
+            ("d", "opencode auth login google-ai-plan".to_owned()),
+        ]
+    );
+
+    // 3a. With clipboard disabled and no writer injected, copy hints warn instead of claiming success.
+    ctrl.handle_link_hint_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::KeyD,
+            canonical_key: "d".to_owned(),
+            text: Some("d".to_owned()),
+            unshifted_codepoint: b'd' as u32,
+            mods: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(ctrl.win.link_hints.is_none());
+    let disabled_toast = ctrl.ui.toasts.last().expect("disabled toast pushed");
+    assert_eq!(disabled_toast.title, "Clipboard disabled");
+    assert!(ctrl.test_last_copied_text.is_none());
+
+    // 3b. With a succeeding clipboard writer injected, typing 'd' writes exact text and notifies.
+    ctrl.test_clipboard_result = Some(true);
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::All, now);
+    ctrl.handle_link_hint_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::KeyD,
+            canonical_key: "d".to_owned(),
+            text: Some("d".to_owned()),
+            unshifted_codepoint: b'd' as u32,
+            mods: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(ctrl.win.link_hints.is_none());
+    assert_eq!(
+        ctrl.test_last_copied_text.as_deref(),
+        Some("opencode auth login google-ai-plan")
+    );
+    let toast = ctrl.ui.toasts.last().expect("copy toast pushed");
+    assert_eq!(toast.title, "Copied to clipboard");
+    assert_eq!(toast.body, "opencode auth login google-ai-plan");
+
+    // 3c. With a failing clipboard writer injected, copy hints push a warning toast.
+    ctrl.test_clipboard_result = Some(false);
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::All, now);
+    ctrl.handle_link_hint_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::KeyD,
+            canonical_key: "d".to_owned(),
+            text: Some("d".to_owned()),
+            unshifted_codepoint: b'd' as u32,
+            mods: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    let fail_toast = ctrl.ui.toasts.last().expect("fail toast pushed");
+    assert_eq!(fail_toast.title, "Copy failed");
+    ctrl.test_clipboard_result = None;
+
+    // 4. Code-only scope (`target = "code"`) excludes the URL and keeps only code targets.
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::Code, now);
+    let code_state = ctrl.win.link_hints.as_ref().expect("code hints active");
+    assert_eq!(code_state.hints.len(), 2);
 }

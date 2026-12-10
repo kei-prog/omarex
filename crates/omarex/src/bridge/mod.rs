@@ -1064,6 +1064,10 @@ pub struct OmarexController {
     pub read_only: bool,
     /// Suppresses system clipboard side effects in automated unit tests if desired.
     pub clipboard_enabled: bool,
+    #[cfg(test)]
+    pub(super) test_clipboard_result: Option<bool>,
+    #[cfg(test)]
+    pub(super) test_last_copied_text: Option<String>,
 
     started_at: Instant,
     /// Per-window surface/UI/gesture/viewer/copy-mode state (swapped in O(1) via `with_window_context`).
@@ -1178,6 +1182,10 @@ impl OmarexController {
             media_waker: None,
             read_only: false,
             clipboard_enabled: true,
+            #[cfg(test)]
+            test_clipboard_result: None,
+            #[cfg(test)]
+            test_last_copied_text: None,
             started_at: Instant::now(),
             win: WindowPerSurfaceState::new(
                 (1440.0, 900.0, 1.0),
@@ -4613,10 +4621,56 @@ fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-fn set_system_clipboard_text(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_owned());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardWriteOutcome {
+    Written,
+    Disabled,
+    Failed,
+}
+
+impl OmarexController {
+    pub(super) fn write_clipboard_text(&mut self, text: &str) -> ClipboardWriteOutcome {
+        #[cfg(test)]
+        if let Some(result) = self.test_clipboard_result {
+            if result {
+                self.test_last_copied_text = Some(text.to_owned());
+                return ClipboardWriteOutcome::Written;
+            }
+            return ClipboardWriteOutcome::Failed;
+        }
+        if !self.clipboard_enabled {
+            return ClipboardWriteOutcome::Disabled;
+        }
+        if set_system_clipboard_text(text) {
+            ClipboardWriteOutcome::Written
+        } else {
+            ClipboardWriteOutcome::Failed
+        }
     }
+}
+
+fn set_system_clipboard_text(text: &str) -> bool {
+    // Keep the clipboard handle alive on the UI thread across writes so X11 selection ownership
+    // persists without a clipboard manager, and recreate once if the display connection went stale.
+    thread_local! {
+        static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CLIPBOARD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = guard.as_mut()
+            && cb.set_text(text.to_owned()).is_ok()
+        {
+            return true;
+        }
+        *guard = arboard::Clipboard::new().ok();
+        guard
+            .as_mut()
+            .is_some_and(|cb| cb.set_text(text.to_owned()).is_ok())
+    })
 }
 
 /// Scrubs URL embedded credentials (`scheme://user:pass@host`), sensitive query parameters

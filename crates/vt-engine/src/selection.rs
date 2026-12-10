@@ -1648,7 +1648,7 @@ fn is_tui_gutter_char(ch: char) -> bool {
 }
 
 #[inline]
-fn char_display_width(ch: char) -> u8 {
+pub(crate) fn char_display_width(ch: char) -> u8 {
     let cp = ch as u32;
     if ch == '\0'
         || ch == '\u{200D}'
@@ -2118,7 +2118,11 @@ pub struct Osc8HyperlinkSpan {
 /// and OSC 8 hyperlink spans, captured under a single terminal lock.
 #[derive(Debug, Clone)]
 pub struct ViewportLinkSnapshot {
+    /// Logical lines stitched across both VT soft-wraps and TUI path/URL gutter continuations.
     pub lines: Vec<UnwrappedLine>,
+    /// Logical lines stitched strictly across VT soft-wraps (`vt_wraps_next`), preserving every
+    /// hard line break for code/command hint extraction.
+    pub soft_wrapped_lines: Vec<UnwrappedLine>,
     pub osc8_spans: Vec<Osc8HyperlinkSpan>,
 }
 
@@ -2149,6 +2153,7 @@ pub fn viewport_link_snapshot(
     if rc_c != ffi::GHOSTTY_SUCCESS || rc_r != ffi::GHOSTTY_SUCCESS || cols == 0 || rows == 0 {
         return Ok(ViewportLinkSnapshot {
             lines: Vec::new(),
+            soft_wrapped_lines: Vec::new(),
             osc8_spans: Vec::new(),
         });
     }
@@ -2207,7 +2212,26 @@ pub fn viewport_link_snapshot(
         i = end + 1;
     }
 
-    Ok(ViewportLinkSnapshot { lines, osc8_spans })
+    let mut soft_wrapped_lines = Vec::new();
+    let mut j = 0usize;
+    while j < raw_rows.len() {
+        let mut end = j;
+        while end + 1 < raw_rows.len() && raw_rows[end].vt_wraps_next {
+            end += 1;
+        }
+        if let Some((text, char_cells, _)) = stitch_row_group(&raw_rows[j..=end], None)
+            && let Some(unwrapped) = UnwrappedLine::try_new(text, 0, char_cells)
+        {
+            soft_wrapped_lines.push(unwrapped);
+        }
+        j = end + 1;
+    }
+
+    Ok(ViewportLinkSnapshot {
+        lines,
+        soft_wrapped_lines,
+        osc8_spans,
+    })
 }
 
 /// Returns the topmost Kitty image placement covering viewport cell `(col, row)`, if any.

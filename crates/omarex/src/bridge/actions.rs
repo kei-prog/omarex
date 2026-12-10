@@ -2352,8 +2352,8 @@ impl OmarexController {
             ClientCommand::EnterCopyMode => {
                 self.enter_copy_mode();
             }
-            ClientCommand::LinkHints { copy } => {
-                self.start_link_hints(copy, now);
+            ClientCommand::LinkHints { copy, scope } => {
+                self.start_link_hints(copy, scope, now);
             }
             ClientCommand::InsertPath => {
                 self.open_file_picker(FilePickerPurpose::InsertPath);
@@ -3168,11 +3168,7 @@ impl OmarexController {
                 let rightmost_block = self.win.last_ui_output.as_ref().and_then(|out| {
                     out.tiled_panes
                         .iter()
-                        .max_by(|a, b| {
-                            a.card_rect
-                                .right()
-                                .total_cmp(&b.card_rect.right())
-                        })
+                        .max_by(|a, b| a.card_rect.right().total_cmp(&b.card_rect.right()))
                         .map(|p| p.id.clone())
                 });
                 if let Some(block_id) = rightmost_block {
@@ -3990,7 +3986,12 @@ mod keymap_merge_tests {
         }
     }
 
-    fn binding(key: &str, action: &str, args: Option<serde_json::Value>, source: &str) -> KeyBinding {
+    fn binding(
+        key: &str,
+        action: &str,
+        args: Option<serde_json::Value>,
+        source: &str,
+    ) -> KeyBinding {
         KeyBinding {
             keys: vec![key.to_owned()],
             action: action.to_owned(),
