@@ -2544,6 +2544,24 @@ pub struct ActiveUnderline {
 }
 
 /// Zero-allocation POD representation of one rendered terminal cell.
+/// A contiguous horizontal span of cells sharing a non-dominant background color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportBgSpan {
+    pub span: RowCellSpan,
+    /// `None` means the terminal default background (non-dominant when a TUI paints an explicit
+    /// base background over the rest of the viewport).
+    pub bg: Option<Rgb>,
+}
+
+/// Visible viewport background summary used to locate styled code blocks and inline code spans.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ViewportBgSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub dominant_bg: Option<Rgb>,
+    pub spans: Vec<ViewportBgSpan>,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct CellData {
     pub content: CellContent,
@@ -3189,6 +3207,113 @@ impl RenderState {
             meta.dirty = DirtyState::Clean;
         }
         Ok(())
+    }
+
+    /// Collects non-dominant background color spans across the visible viewport in a single pass.
+    ///
+    /// Cells with `SELECTED` or `INVERSE` flags are ignored so active text selections and inverted
+    /// cursors are never misclassified as styled spans.
+    pub fn viewport_bg_snapshot(&mut self) -> Result<ViewportBgSnapshot, VtError> {
+        let (default_bg, rows, cols) = {
+            let meta = self.ready_meta()?;
+            (meta.colors.background, meta.rows, meta.cols)
+        };
+        if rows == 0 || cols == 0 {
+            return Ok(ViewportBgSnapshot {
+                cols,
+                rows,
+                dominant_bg: None,
+                spans: Vec::new(),
+            });
+        }
+
+        let rows_i32 = i32::from(rows);
+        let mut counts: Vec<(Option<Rgb>, usize)> = Vec::new();
+        let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
+
+        self.for_each_row(|dirty_row| {
+            if dirty_row.viewport_y < 0 || dirty_row.viewport_y >= rows_i32 {
+                return;
+            }
+            let row = dirty_row.viewport_y as u32;
+            let mut active: Option<(u16, u16, Option<Rgb>)> = None;
+
+            for (col_idx, cell) in dirty_row.cells.iter().enumerate() {
+                let Ok(col) = u16::try_from(col_idx) else {
+                    break;
+                };
+                if cell.flags.contains(CellFlags::SELECTED)
+                    || cell.flags.contains(CellFlags::INVERSE)
+                {
+                    if let Some((start_col, end_col, bg)) = active.take() {
+                        raw_runs.push(ViewportBgSpan {
+                            span: RowCellSpan {
+                                row,
+                                start_col,
+                                end_col,
+                            },
+                            bg,
+                        });
+                    }
+                    continue;
+                }
+
+                let bg_norm = cell.bg.filter(|&c| c != default_bg);
+                if let Some((_, count)) = counts.iter_mut().find(|(c, _)| *c == bg_norm) {
+                    *count += 1;
+                } else if counts.len() < 64 {
+                    counts.push((bg_norm, 1));
+                }
+
+                match active {
+                    Some((start_col, end_col, prev_bg)) if prev_bg == bg_norm && col == end_col => {
+                        active = Some((start_col, col.saturating_add(1), prev_bg));
+                    }
+                    _ => {
+                        if let Some((start_col, end_col, prev_bg)) = active.take() {
+                            raw_runs.push(ViewportBgSpan {
+                                span: RowCellSpan {
+                                    row,
+                                    start_col,
+                                    end_col,
+                                },
+                                bg: prev_bg,
+                            });
+                        }
+                        active = Some((col, col.saturating_add(1), bg_norm));
+                    }
+                }
+            }
+
+            if let Some((start_col, end_col, prev_bg)) = active.take() {
+                raw_runs.push(ViewportBgSpan {
+                    span: RowCellSpan {
+                        row,
+                        start_col,
+                        end_col,
+                    },
+                    bg: prev_bg,
+                });
+            }
+        })?;
+
+        let dominant_bg = counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|(bg, _)| bg)
+            .unwrap_or(None);
+
+        let spans = raw_runs
+            .into_iter()
+            .filter(|run| run.bg != dominant_bg)
+            .collect();
+
+        Ok(ViewportBgSnapshot {
+            cols,
+            rows,
+            dominant_bg,
+            spans,
+        })
     }
 
     /// Returns `(viewport_row, col, cell_width)` for every visible cell carrying an OSC 8
@@ -4644,6 +4769,64 @@ mod tests {
         assert_eq!(
             encode_color_scheme_report(ColorScheme::Dark).unwrap(),
             b"\x1b[?997;1n"
+        );
+    }
+
+    #[test]
+    fn viewport_bg_snapshot_identifies_dominant_and_non_dominant_code_spans() {
+        let term = Terminal::new(60, 8, TerminalConfig::default()).unwrap();
+        // Simulate a TUI with explicit dark base bg (26,27,38) and inline code bg (65,72,104).
+        term.write(
+            concat!(
+                "\x1b[48;2;26;27;38m\x1b[2J\x1b[H",
+                "Run \x1b[48;2;65;72;104mopencode auth login\x1b[48;2;26;27;38m now\r\n",
+                "Inverted \x1b[7mcursor\x1b[27m ignored",
+            )
+            .as_bytes(),
+        );
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        assert_eq!(bg_snap.cols, 60);
+        assert_eq!(bg_snap.rows, 8);
+        assert_eq!(
+            bg_snap.dominant_bg,
+            Some(Rgb {
+                r: 26,
+                g: 27,
+                b: 38
+            })
+        );
+        let code_span = bg_snap
+            .spans
+            .iter()
+            .find(|s| {
+                s.bg == Some(Rgb {
+                    r: 65,
+                    g: 72,
+                    b: 104,
+                })
+            })
+            .expect("inline code background span must be detected");
+        assert_eq!(
+            code_span.span,
+            RowCellSpan {
+                row: 0,
+                start_col: 4,
+                end_col: 23,
+            }
+        );
+        // Inverse-flagged cells on row 1 must not appear as styled spans.
+        assert!(
+            !bg_snap
+                .spans
+                .iter()
+                .any(|s| s.span.row == 1 && s.span.start_col == 9 && s.span.end_col == 15),
+            "inverse cells must be excluded from bg spans"
         );
     }
 

@@ -1962,6 +1962,38 @@ impl PaneStore {
         Ok(vt_engine::viewport_link_snapshot(&term, &hyperlink_cells)?)
     }
 
+    /// Captures visible stitched logical lines, OSC 8 hyperlink spans, and styled background spans
+    /// for `key` in a single render-state pass without disturbing the incremental render cache.
+    pub fn viewport_link_and_bg_snapshot(
+        &mut self,
+        key: &BlockKey,
+    ) -> Result<
+        (
+            vt_engine::ViewportLinkSnapshot,
+            vt_engine::ViewportBgSnapshot,
+        ),
+        PaneStoreError,
+    > {
+        let pane = self.ready_pane_mut(key)?;
+        let term = pane
+            .terminal()
+            .ok_or_else(|| PaneStoreError::PaneNotReady(key.clone()))?
+            .clone();
+        let (hyperlink_cells, bg_snapshot) = if pane.has_rendered_once && !pane.dirty {
+            let links = pane.render_state.viewport_hyperlink_cells()?;
+            let bg = pane.render_state.viewport_bg_snapshot()?;
+            (links, bg)
+        } else {
+            let mut scratch = RenderState::new()?;
+            scratch.start_update(&term, Overscan::default())?.finish()?;
+            let links = scratch.viewport_hyperlink_cells()?;
+            let bg = scratch.viewport_bg_snapshot()?;
+            (links, bg)
+        };
+        let link_snapshot = vt_engine::viewport_link_snapshot(&term, &hyperlink_cells)?;
+        Ok((link_snapshot, bg_snapshot))
+    }
+
     /// Returns the topmost Kitty image placement covering viewport cell `(col, row)`, if any.
     pub fn kitty_placement_at(
         &self,

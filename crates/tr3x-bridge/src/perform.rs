@@ -155,6 +155,17 @@ pub enum PaneDirection {
     Down,
 }
 
+/// Which terminal items `pane.hints` should label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkHintScope {
+    /// Only URLs, thread links, and file paths (default for opening links).
+    Links,
+    /// Only code blocks, inline code spans, and standalone shell commands (always copies).
+    Code,
+    /// Both links and code/command snippets (default for copy hints).
+    All,
+}
+
 /// Normalized native client command executed by `omarex`'s workspace/UI layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientCommand {
@@ -226,9 +237,10 @@ pub enum ClientCommand {
     MinimizeAllFloating,
     BalancePanes,
     EnterCopyMode,
-    /// Label every visible URL / file path in the focused pane; `copy` copies instead of opening.
+    /// Label visible links and/or code snippets in the focused pane; `copy` copies instead of opening.
     LinkHints {
         copy: bool,
+        scope: LinkHintScope,
     },
     QuickLook,
     ViewerOpen {
@@ -441,9 +453,20 @@ pub fn parse_client_command(
         "pane.minimize_all_floating" => ClientCommand::MinimizeAllFloating,
         "pane.balance" => ClientCommand::BalancePanes,
         "pane.copy_mode.enter" => ClientCommand::EnterCopyMode,
-        "pane.hints" => ClientCommand::LinkHints {
-            copy: get_str("action").as_deref() == Some("copy"),
-        },
+        "pane.hints" => {
+            let mut copy = get_str("action").as_deref() == Some("copy");
+            let scope = match get_str("target").or_else(|| get_str("scope")).as_deref() {
+                Some("code") => {
+                    copy = true;
+                    LinkHintScope::Code
+                }
+                Some("links") => LinkHintScope::Links,
+                Some("all") => LinkHintScope::All,
+                _ if copy => LinkHintScope::All,
+                _ => LinkHintScope::Links,
+            };
+            ClientCommand::LinkHints { copy, scope }
+        }
         "client.quick_look" => ClientCommand::QuickLook,
         "client.viewer.open" => {
             let path = get_str("path")
@@ -466,8 +489,7 @@ pub fn parse_client_command(
             let remote_host = get_str("remote_host").or_else(|| get_str("host"));
             let session_id =
                 get_str("session_id").or_else(|| fallback_session_id.map(ToOwned::to_owned));
-            let block_id =
-                get_str("block_id").or_else(|| fallback_block_id.map(ToOwned::to_owned));
+            let block_id = get_str("block_id").or_else(|| fallback_block_id.map(ToOwned::to_owned));
             let focus = args.and_then(|v| v.get("focus")).and_then(|v| {
                 v.as_bool().or_else(|| match v.as_str() {
                     Some("true" | "1" | "yes") => Some(true),
@@ -752,6 +774,56 @@ mod tests {
             )
             .is_err(),
             "client.viewer.open without path must error"
+        );
+    }
+
+    #[test]
+    fn parse_pane_hints_defaults_and_scopes() {
+        assert_eq!(
+            parse_client_command("pane.hints", None, None, None).unwrap(),
+            ClientCommand::LinkHints {
+                copy: false,
+                scope: LinkHintScope::Links,
+            }
+        );
+        assert_eq!(
+            parse_client_command(
+                "pane.hints",
+                Some(&serde_json::json!({ "action": "copy" })),
+                None,
+                None
+            )
+            .unwrap(),
+            ClientCommand::LinkHints {
+                copy: true,
+                scope: LinkHintScope::All,
+            }
+        );
+        assert_eq!(
+            parse_client_command(
+                "pane.hints",
+                Some(&serde_json::json!({ "target": "code" })),
+                None,
+                None
+            )
+            .unwrap(),
+            ClientCommand::LinkHints {
+                copy: true,
+                scope: LinkHintScope::Code,
+            }
+        );
+        assert_eq!(
+            parse_client_command(
+                "pane.hints",
+                Some(&serde_json::json!({ "action": "copy", "target": "links" })),
+                None,
+                None
+            )
+            .unwrap(),
+            ClientCommand::LinkHints {
+                copy: true,
+                scope: LinkHintScope::Links,
+            }
         );
     }
 }
