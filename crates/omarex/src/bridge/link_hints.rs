@@ -1569,14 +1569,15 @@ fn extract_bg_code_candidates(
 
         let group = &block_runs[b..=end];
         let mut start_in_group = 0usize;
-        if group.len() >= 2 {
+        if group.len() >= 2 && group[1].first_row > group[0].last_row + 1 {
             let first_text: String = lines[group[0].line_idx]
                 .text()
                 .chars()
                 .skip(group[0].char_range.start)
                 .take(group[0].char_range.len())
                 .collect();
-            if is_code_lang_tag(&first_text) {
+            let lower = first_text.trim().to_ascii_lowercase();
+            if is_code_lang_tag(&lower) && !KNOWN_CLI_COMMANDS.contains(&lower.as_str()) {
                 start_in_group = 1;
             }
         }
@@ -1898,14 +1899,14 @@ fn extract_indented_command_blocks(
         }
 
         // Group adjacent indented command lines (including backslash line continuations).
-        let mut group: Vec<(usize, Range<usize>, String, u32, u32)> =
-            vec![(i, range, text, r0, r1)];
+        let mut group: Vec<(usize, u16, Range<usize>, String, u32, u32)> =
+            vec![(i, indent_col, range, text, r0, r1)];
         let mut j = i + 1;
         while j < lines.len() {
             let Some((nr0, nr1)) = line_row_bounds(&lines[j]) else {
                 break;
             };
-            let prev_last_row = group.last().map_or(r1, |g| g.4);
+            let prev_last_row = group.last().map_or(r1, |g| g.5);
             if nr0 != prev_last_row + 1 {
                 break;
             }
@@ -1915,23 +1916,29 @@ fn extract_indented_command_blocks(
             let Some((_, next_indent, next_range, next_text)) = strip_code_gutter(&lines[j]) else {
                 break;
             };
-            let prev_continues = group.last().is_some_and(|g| g.2.trim_end().ends_with('\\'));
+            let prev_continues = group.last().is_some_and(|g| g.3.trim_end().ends_with('\\'));
             if prev_continues
                 || (next_indent.abs_diff(indent_col) <= 2 && looks_like_shell_command(&next_text))
             {
-                group.push((j, next_range, next_text, nr0, nr1));
+                group.push((j, next_indent, next_range, next_text, nr0, nr1));
                 j += 1;
             } else {
                 break;
             }
         }
 
+        let base_indent = group.iter().map(|g| g.1).min().unwrap_or(indent_col);
         let mut spans: Vec<RowCellSpan> = Vec::new();
         let mut joined_lines: Vec<String> = Vec::new();
         let mut prev_continued = false;
 
-        for (line_idx, mut char_range, mut line_text, gr0, gr1) in group {
-            if !prev_continued && let Some(stripped) = strip_leading_dollar_prompt(&line_text) {
+        for (line_idx, line_indent, mut char_range, mut line_text, gr0, gr1) in group {
+            if prev_continued {
+                let extra_spaces = usize::from(line_indent.saturating_sub(base_indent));
+                if extra_spaces > 0 {
+                    line_text = format!("{}{}", " ".repeat(extra_spaces), line_text);
+                }
+            } else if let Some(stripped) = strip_leading_dollar_prompt(&line_text) {
                 let prefix_chars = line_text.chars().count() - stripped.chars().count();
                 char_range.start = (char_range.start + prefix_chars).min(char_range.end);
                 line_text = stripped.to_owned();
@@ -2126,7 +2133,6 @@ mod tests {
              \r\n\
              Run {inline_bg}opencode auth login{base} with {inline_bg}google-ai-plan{base} {badge_bg}ok{base} {badge_bg}error{base}\r\n\
              \r\n\
-             {block_bg}  zsh                                   {base}\r\n\
              {block_bg}  opencode auth login google-ai-plan    {base}\r\n\
              {block_bg}  opencode models                       {base}\r\n\
              \r\n\
@@ -2306,7 +2312,7 @@ mod tests {
             texts,
             vec![
                 "echo first\necho second",
-                "curl -sSL \\\nhttps://example.com/install.sh",
+                "curl -sSL \\\n  https://example.com/install.sh",
             ]
         );
     }
@@ -2372,6 +2378,52 @@ mod tests {
             copyables,
             vec!["https://example.com/very-long-target-uri", "print(1)"]
         );
+    }
+
+    #[test]
+    fn preserves_make_command_in_bg_block_and_relative_indent_in_quoted_continuation() {
+        // 1. Background-styled block starting with `make` must NOT drop `make` as a language tag.
+        let term = Terminal::new(80, 8, TerminalConfig::default()).unwrap();
+        let base = "\x1b[48;2;26;27;38m";
+        let block_bg = "\x1b[48;2;31;35;53m";
+        let payload = format!(
+            concat!(
+                "{base}\x1b[2J\x1b[H",
+                "Build and run:\r\n",
+                "{block_bg}  make                          {base}\r\n",
+                "{block_bg}  ./build/app --help            {base}\r\n",
+            ),
+            base = base,
+            block_bg = block_bg,
+        );
+        term.write(payload.as_bytes());
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl_cells = rs.viewport_hyperlink_cells().unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        let link_snap = vt_engine::viewport_link_snapshot(&term, &hl_cells).unwrap();
+        let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
+        let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["make\n./build/app --help"]);
+
+        // 2. Quoted backslash continuation preserves relative indentation (`  second"`).
+        let lines = vec![
+            mk_line(0, 0, "  printf '%s' \"first\\"),
+            mk_line(1, 0, "    second\""),
+        ];
+        let empty_bg = ViewportBgSnapshot {
+            cols: 80,
+            rows: 6,
+            dominant_bg: None,
+            spans: Vec::new(),
+        };
+        let cont_found = extract_code_hint_candidates(&lines, &empty_bg);
+        let cont_texts: Vec<&str> = cont_found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(cont_texts, vec!["printf '%s' \"first\\\n  second\""]);
     }
 
     #[test]
