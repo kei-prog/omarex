@@ -1133,8 +1133,10 @@ impl OmarexController {
                         version,
                         ..
                     }) => {
-                        self.downloaded_file_cache
-                            .insert((host_id, remote_path.clone()), (local_path.clone(), version));
+                        self.downloaded_file_cache.insert(
+                            (host_id.clone(), remote_path.clone()),
+                            (local_path.clone(), version),
+                        );
                         if let Some(qp) = pending_qp {
                             let spawn_err = if self.has_quick_preview_command() {
                                 viewer::spawn_quick_preview_command(
@@ -1158,6 +1160,7 @@ impl OmarexController {
                                 self.open_downloaded_file_in_viewer_on_window(
                                     contexts,
                                     pref_idx,
+                                    &host_id,
                                     local_path,
                                     remote_path,
                                     qp,
@@ -1166,6 +1169,7 @@ impl OmarexController {
                                 self.open_downloaded_file_in_viewer_on_window(
                                     contexts,
                                     pref_idx,
+                                    &host_id,
                                     local_path,
                                     remote_path,
                                     qp,
@@ -1184,7 +1188,7 @@ impl OmarexController {
                     Ok(DownloadResult::NotModified { remote_path, .. }) => {
                         if let Some((cached_path, _)) = self
                             .downloaded_file_cache
-                            .get(&(host_id, remote_path.clone()))
+                            .get(&(host_id.clone(), remote_path.clone()))
                             .cloned()
                             && cached_path.exists()
                         {
@@ -1211,6 +1215,7 @@ impl OmarexController {
                                     self.open_downloaded_file_in_viewer_on_window(
                                         contexts,
                                         pref_idx,
+                                        &host_id,
                                         cached_path,
                                         remote_path,
                                         qp,
@@ -1219,6 +1224,7 @@ impl OmarexController {
                                     self.open_downloaded_file_in_viewer_on_window(
                                         contexts,
                                         pref_idx,
+                                        &host_id,
                                         cached_path,
                                         remote_path,
                                         qp,
@@ -1871,45 +1877,61 @@ impl OmarexController {
         }
     }
 
+    fn ingest_downloaded_quick_preview_fallback(
+        &mut self,
+        host_id: &str,
+        local_path: PathBuf,
+        remote_path: String,
+        qp: PendingQuickPreviewDownload,
+    ) {
+        self.win.viewer_hidden_by_pane_zoom = false;
+        let host_label = self
+            .workspace
+            .host(&qp.key.host_id)
+            .map(|h| h.label.clone())
+            .unwrap_or_else(|| qp.key.host_id.clone());
+        let (tab_id, load_gen) = self.ui.viewer.open_loading_tab_with_gen(
+            remote_path.clone(),
+            Some(host_label),
+            format!("Loading {remote_path}…"),
+        );
+        if let Some(line) = qp.line {
+            self.win.pending_tab_jump_lines.insert(tab_id, (line, qp.col));
+        }
+        self.win.pending_html_bundles.remove(&tab_id);
+        let pending = PendingRemoteViewerDownload {
+            tab_id,
+            load_gen,
+            remote_path: remote_path.clone(),
+            kind: Self::media_kind_for_target(Some(qp.kind)),
+            source_block: Some(qp.key),
+            html_asset_rel_path: None,
+        };
+        self.ingest_or_stage_remote_html(host_id, &pending, remote_path, local_path);
+        self.ui.focus_viewer();
+        self.win.force_immediate_resize = true;
+        self.win.needs_redraw = true;
+    }
+
     fn open_downloaded_file_in_viewer_on_window(
         &mut self,
         contexts: &mut [&mut WindowContext],
         pref_idx: Option<usize>,
+        host_id: &str,
         local_path: PathBuf,
-        display_path: String,
+        remote_path: String,
         qp: PendingQuickPreviewDownload,
     ) {
         if let Some(idx) = pref_idx.filter(|&i| i < contexts.len()) {
             self.with_window_context(contexts[idx], |ctrl| {
-                ctrl.open_local_path_in_viewer(
-                    local_path,
-                    display_path,
-                    qp.line,
-                    qp.col,
-                    Some(qp.kind),
-                );
-                ctrl.win.needs_redraw = true;
+                ctrl.ingest_downloaded_quick_preview_fallback(host_id, local_path, remote_path, qp);
             });
         } else if !contexts.is_empty() {
             self.with_window_context(contexts[0], |ctrl| {
-                ctrl.open_local_path_in_viewer(
-                    local_path,
-                    display_path,
-                    qp.line,
-                    qp.col,
-                    Some(qp.kind),
-                );
-                ctrl.win.needs_redraw = true;
+                ctrl.ingest_downloaded_quick_preview_fallback(host_id, local_path, remote_path, qp);
             });
         } else {
-            self.open_local_path_in_viewer(
-                local_path,
-                display_path,
-                qp.line,
-                qp.col,
-                Some(qp.kind),
-            );
-            self.win.needs_redraw = true;
+            self.ingest_downloaded_quick_preview_fallback(host_id, local_path, remote_path, qp);
         }
     }
 

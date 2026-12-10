@@ -410,7 +410,7 @@ impl OmarexController {
         }
     }
 
-    fn media_kind_for_target(kind: Option<TargetKind>) -> MediaKind {
+    pub(super) fn media_kind_for_target(kind: Option<TargetKind>) -> MediaKind {
         match kind {
             Some(TargetKind::Image) => MediaKind::Image,
             Some(TargetKind::Video) => MediaKind::Video,
@@ -749,7 +749,12 @@ impl OmarexController {
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
         self.pending_quick_preview_downloads.insert(
             transfer_id.clone(),
-            PendingQuickPreviewDownload { kind, line, col },
+            PendingQuickPreviewDownload {
+                key: key.clone(),
+                kind,
+                line,
+                col,
+            },
         );
         self.push_toast(
             ToastSeverity::Info,

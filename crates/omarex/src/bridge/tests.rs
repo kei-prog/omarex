@@ -9234,5 +9234,63 @@ fn quick_preview_command_preserves_empty_args_and_falls_back_to_viewer_on_remote
         "expected Quick preview failed warning toast on NotModified"
     );
 
+    // 4. Remote HTML fallback preserves relative asset staging via ingest_or_stage_remote_html.
+    let downloaded_html = dir.join("remote_report.html");
+    std::fs::write(
+        &downloaded_html,
+        "<!doctype html><html><body><img src=\"assets/chart.png\"></body></html>",
+    )
+    .expect("write remote html");
+    let html_resolved = ui_chrome::classify_path("/remote/dir/report.html", None, None, None);
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::RemoteFile {
+            remote_path: "/remote/dir/report.html".to_owned(),
+            target: html_resolved,
+            line: None,
+            column: None,
+            is_osc8: false,
+        },
+        false,
+        now,
+    );
+    let html_tid = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile html");
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: "session:1".to_owned(),
+            block_id: "block:1".to_owned(),
+            transfer_id: html_tid,
+            result: Ok(rex_proto::DownloadResult::Downloaded {
+                remote_path: "/remote/dir/report.html".to_owned(),
+                name: "report.html".to_owned(),
+                local_path: downloaded_html,
+                bytes_downloaded: 73,
+                modified_at: String::new(),
+                version: Some("h1".to_owned()),
+            }),
+        },
+        now,
+    );
+    let asset_paths: Vec<String> = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            HostCommand::DownloadFile { remote_path, .. } => Some(remote_path),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        asset_paths.iter().any(|p| p == "/remote/dir/assets/chart.png"),
+        "expected remote HTML fallback to stage relative asset download, got: {asset_paths:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
