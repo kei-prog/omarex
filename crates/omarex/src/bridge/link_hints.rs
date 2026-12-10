@@ -2,7 +2,7 @@
 //! code block / inline code / standalone shell command in the focused pane, then open or copy
 //! the item whose label is typed.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1921,11 +1921,12 @@ pub(super) fn looks_like_shell_command(raw: &str) -> bool {
     strong_known_cmd || has_explicit_signal
 }
 
-/// Extracts all shell heredoc delimiters in order from unquoted `<<EOF`, `<<-EOF`, `<<'PY'`,
-/// `<<"END"`, or `<<\EOF` operators while ignoring quoted strings and here-strings (`<<<`).
-fn extract_heredoc_delimiters(line: &str) -> Vec<String> {
+/// Returns `true` if `line` contains an unquoted shell heredoc operator (`<<` or `<<-`,
+/// excluding `<<<` here-strings). Plain unframed indented command extraction suppresses commands
+/// opening a heredoc because body/terminator boundaries are ambiguous without a fence/box/bg;
+/// fenced, boxed, and background-styled code blocks still extract complete heredocs verbatim.
+fn contains_unquoted_heredoc(line: &str) -> bool {
     let bytes = line.as_bytes();
-    let mut delims = Vec::new();
     let mut pos = 0usize;
     let mut quote: Option<u8> = None;
 
@@ -1952,43 +1953,15 @@ fn extract_heredoc_delimiters(line: &str) -> Vec<String> {
             continue;
         }
         if b == b'<' && pos + 1 < bytes.len() && bytes[pos + 1] == b'<' {
-            // Skip `<<<` here-string operators.
             if pos + 2 < bytes.len() && bytes[pos + 2] == b'<' {
                 pos += 3;
                 continue;
             }
-            let mut rest = &line[pos + 2..];
-            if let Some(after_dash) = rest.strip_prefix('-') {
-                rest = after_dash;
-            }
-            rest = rest.trim_start();
-            let token = rest
-                .split(|c: char| {
-                    c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '>' | '<')
-                })
-                .next()
-                .unwrap_or("");
-            let delim = token
-                .trim_matches(|c| matches!(c, '\'' | '"'))
-                .trim_start_matches('\\');
-            if !delim.is_empty()
-                && delim
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            {
-                delims.push(delim.to_owned());
-                // Advance past this `<<...token` slice so quoted delimiters don't toggle `quote`.
-                let consumed = (line.len() - rest.len()).saturating_add(token.len());
-                pos = consumed.max(pos + 2);
-                continue;
-            }
-            pos += 2;
-            continue;
+            return true;
         }
         pos += 1;
     }
-
-    delims
+    false
 }
 
 struct IndentedCmdLine {
@@ -1998,7 +1971,6 @@ struct IndentedCmdLine {
     text: String,
     first_row: u32,
     last_row: u32,
-    in_heredoc: bool,
 }
 
 fn extract_indented_command_blocks(
@@ -2026,10 +1998,8 @@ fn extract_indented_command_blocks(
             continue;
         }
 
-        // Group adjacent indented command lines (including backslash continuations and FIFO
-        // multi-heredoc bodies/terminators).
-        let mut pending_heredocs: VecDeque<String> =
-            extract_heredoc_delimiters(&text).into_iter().collect();
+        // Group adjacent indented command lines (including backslash line continuations).
+        let mut has_heredoc = contains_unquoted_heredoc(&text);
         let mut group: Vec<IndentedCmdLine> = vec![IndentedCmdLine {
             line_idx: i,
             indent_col,
@@ -2037,7 +2007,6 @@ fn extract_indented_command_blocks(
             text,
             first_row: r0,
             last_row: r1,
-            in_heredoc: false,
         }];
         let mut j = i + 1;
         while j < lines.len() {
@@ -2045,50 +2014,24 @@ fn extract_indented_command_blocks(
                 break;
             };
             let prev_last_row = group.last().map_or(r1, |g| g.last_row);
-            if (nr0..=nr1).any(|r| excluded_rows.contains(&r) || claimed_rows.contains(&r)) {
+            if nr0 != prev_last_row + 1 {
                 break;
             }
-            let prev_continues = group
-                .last()
-                .is_some_and(|g| !g.in_heredoc && g.text.trim_end().ends_with('\\'));
-
-            // Heredoc bodies begin on the line after the full (possibly `\`-continued) command.
-            if !prev_continues && let Some(delim) = pending_heredocs.front().cloned() {
-                let total_chars = lines[j].char_cells().len();
-                let Some((raw_body, body_range)) = trim_char_range(lines[j].text(), 0..total_chars)
-                else {
-                    break;
-                };
-                let body_indent = lines[j]
-                    .char_cells()
-                    .get(body_range.start)
-                    .map_or(0, |c| c.col);
-                let is_terminator = raw_body.trim() == delim;
-                group.push(IndentedCmdLine {
-                    line_idx: j,
-                    indent_col: body_indent,
-                    char_range: body_range,
-                    text: raw_body,
-                    first_row: nr0,
-                    last_row: nr1,
-                    in_heredoc: true,
-                });
-                j += 1;
-                if is_terminator {
-                    pending_heredocs.pop_front();
-                }
-                continue;
-            }
-            if nr0 != prev_last_row + 1 {
+            if (nr0..=nr1).any(|r| excluded_rows.contains(&r) || claimed_rows.contains(&r)) {
                 break;
             }
             let Some((_, next_indent, next_range, next_text)) = strip_code_gutter(&lines[j]) else {
                 break;
             };
+            let prev_continues = group
+                .last()
+                .is_some_and(|g| g.text.trim_end().ends_with('\\'));
             if prev_continues
                 || (next_indent.abs_diff(indent_col) <= 2 && looks_like_shell_command(&next_text))
             {
-                pending_heredocs.extend(extract_heredoc_delimiters(&next_text));
+                if contains_unquoted_heredoc(&next_text) {
+                    has_heredoc = true;
+                }
                 group.push(IndentedCmdLine {
                     line_idx: j,
                     indent_col: next_indent,
@@ -2096,7 +2039,6 @@ fn extract_indented_command_blocks(
                     text: next_text,
                     first_row: nr0,
                     last_row: nr1,
-                    in_heredoc: false,
                 });
                 j += 1;
             } else {
@@ -2104,9 +2046,8 @@ fn extract_indented_command_blocks(
             }
         }
 
-        // Suppress incomplete heredoc snippets when any delimiter terminator is missing so pasting
-        // cannot leave the shell waiting for input or swallow subsequent pasted commands.
-        if !pending_heredocs.is_empty() {
+        // Fail closed for unframed indented heredocs so partial commands never enter the clipboard.
+        if has_heredoc {
             for item in &group {
                 for r in item.first_row..=item.last_row {
                     claimed_rows.insert(r);
@@ -2124,19 +2065,9 @@ fn extract_indented_command_blocks(
         let mut spans: Vec<RowCellSpan> = Vec::new();
         let mut joined_lines: Vec<String> = Vec::new();
         let mut prev_continued = false;
-        let mut prev_row: Option<u32> = None;
 
         for mut item in group {
-            if let Some(pr) = prev_row
-                && item.first_row > pr + 1
-            {
-                for _ in 0..(item.first_row - pr - 1) {
-                    joined_lines.push(String::new());
-                }
-            }
-            prev_row = Some(item.last_row);
-
-            if item.in_heredoc || prev_continued {
+            if prev_continued {
                 let extra_spaces = usize::from(item.indent_col.saturating_sub(base_indent));
                 if extra_spaces > 0 {
                     item.text = format!("{}{}", " ".repeat(extra_spaces), item.text);
@@ -2147,7 +2078,7 @@ fn extract_indented_command_blocks(
                     (item.char_range.start + prefix_chars).min(item.char_range.end);
                 item.text = stripped.to_owned();
             }
-            prev_continued = !item.in_heredoc && item.text.trim_end().ends_with('\\');
+            prev_continued = item.text.trim_end().ends_with('\\');
             spans.extend(lines[item.line_idx].cell_spans_for_char_range(item.char_range));
             joined_lines.push(item.text);
             for r in item.first_row..=item.last_row {
@@ -2684,26 +2615,23 @@ mod tests {
     }
 
     #[test]
-    fn groups_complete_heredocs_suppresses_unterminated_ones_and_allows_here_strings() {
+    fn suppresses_unframed_heredocs_while_allowing_fenced_heredocs_and_here_strings() {
         let lines = vec![
-            // Complete single heredoc -> extracted in full with terminator.
-            mk_line(0, 0, "  python3 - <<'PY'"),
-            mk_line(1, 0, "  if True:"),
-            mk_line(2, 0, "    print(1)"),
-            mk_line(3, 0, "  PY"),
-            // Complete multi-heredoc (`<<A <<B`) -> tracks both terminators in FIFO order.
-            mk_line(5, 0, "  python3 - <<A <<B"),
-            mk_line(6, 0, "  first body"),
-            mk_line(7, 0, "  A"),
-            mk_line(8, 0, "  second body"),
-            mk_line(9, 0, "  B"),
-            // Here-string (`<<<`) -> normal single-line command.
-            mk_line(11, 0, "  grep foo <<< \"foo bar\""),
-            // Unterminated second heredoc (`<<B` missing) -> suppressed cleanly.
-            mk_line(13, 0, "  python3 - <<A <<B"),
-            mk_line(14, 0, "  only first"),
-            mk_line(15, 0, "  A"),
-            mk_line(16, 0, "  missing second terminator"),
+            // Fenced heredoc has explicit boundaries -> extracted verbatim in full.
+            mk_line(0, 0, "```sh"),
+            mk_line(1, 0, "python3 - <<'PY'"),
+            mk_line(2, 0, "print(1)"),
+            mk_line(3, 0, "PY"),
+            mk_line(4, 0, "```"),
+            // Unframed indented heredoc (single or multi or arbitrary delimiter) -> suppressed.
+            mk_line(6, 0, "  python3 - <<'PY'"),
+            mk_line(7, 0, "  print(1)"),
+            mk_line(8, 0, "  PY"),
+            mk_line(10, 0, "  python3 - <<A <<B"),
+            mk_line(11, 0, "  body"),
+            // Here-string (`<<<`) and quoted `<<` -> normal single-line commands.
+            mk_line(13, 0, "  grep foo <<< \"foo bar\""),
+            mk_line(15, 0, "  echo \"a << b\""),
         ];
         let bg = ViewportBgSnapshot {
             cols: 80,
@@ -2717,9 +2645,9 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                "python3 - <<'PY'\nif True:\n  print(1)\nPY",
-                "python3 - <<A <<B\nfirst body\nA\nsecond body\nB",
+                "python3 - <<'PY'\nprint(1)\nPY",
                 "grep foo <<< \"foo bar\"",
+                "echo \"a << b\"",
             ]
         );
     }
