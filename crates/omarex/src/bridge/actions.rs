@@ -1283,7 +1283,9 @@ impl OmarexController {
             }
             ViewerAction::OpenLink { url, base_path } => {
                 if url.starts_with("http://") || url.starts_with("https://") {
-                    if let Err(err) = open::that_detached(&url) {
+                    if !self.open_in_quick_preview(&url, None, None, now)
+                        && let Err(err) = open::that_detached(&url)
+                    {
                         self.push_toast_at(
                             ToastSeverity::Warning,
                             "Open link failed",
@@ -1309,15 +1311,17 @@ impl OmarexController {
                             .join(candidate)
                     };
                     if resolved.exists() {
-                        let kind = ui_chrome::classify_extension(&resolved.to_string_lossy());
                         let display = resolved.display().to_string();
-                        self.open_local_path_in_viewer(
-                            resolved,
-                            display,
-                            frag_line,
-                            None,
-                            Some(kind),
-                        );
+                        if !self.open_in_quick_preview(&display, frag_line, None, now) {
+                            let kind = ui_chrome::classify_extension(&display);
+                            self.open_local_path_in_viewer(
+                                resolved,
+                                display,
+                                frag_line,
+                                None,
+                                Some(kind),
+                            );
+                        }
                     } else {
                         self.push_toast_at(
                             ToastSeverity::Warning,

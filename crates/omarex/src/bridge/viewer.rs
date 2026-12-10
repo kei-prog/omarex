@@ -702,6 +702,69 @@ impl OmarexController {
         }
     }
 
+    pub(super) fn has_quick_preview_command(&self) -> bool {
+        self.settings
+            .quick_preview_command
+            .first()
+            .is_some_and(|program| !program.trim().is_empty())
+    }
+
+    pub(super) fn open_in_quick_preview(
+        &mut self,
+        target: &str,
+        line: Option<u32>,
+        col: Option<u32>,
+        now: Instant,
+    ) -> bool {
+        if !self.has_quick_preview_command() {
+            return false;
+        }
+        match spawn_quick_preview_command(&self.settings.quick_preview_command, target, line, col) {
+            Ok(()) => true,
+            Err(err) => {
+                self.push_toast_at(
+                    ToastSeverity::Warning,
+                    "Quick preview failed",
+                    format!("{target} ({err})"),
+                    now,
+                );
+                false
+            }
+        }
+    }
+
+    pub(super) fn download_remote_file_for_quick_preview(
+        &mut self,
+        key: &BlockKey,
+        remote_path: &str,
+        line: Option<u32>,
+        col: Option<u32>,
+    ) {
+        let if_none_match = self
+            .downloaded_file_cache
+            .get(&(key.host_id.clone(), remote_path.to_owned()))
+            .and_then(|(path, ver)| path.exists().then(|| ver.clone()).flatten());
+        let transfer_id = format!("dl-{}", self.next_transfer_id);
+        self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+        self.pending_quick_preview_downloads
+            .insert(transfer_id.clone(), PendingQuickPreviewDownload { line, col });
+        self.push_toast(
+            ToastSeverity::Info,
+            "Downloading remote file",
+            remote_path.to_owned(),
+        );
+        self.send_command(HostCommand::DownloadFile {
+            host_id: key.host_id.clone(),
+            session_id: key.session_id.clone(),
+            block_id: key.block_id.clone(),
+            transfer_id,
+            remote_path: remote_path.to_owned(),
+            cache_dir: remote_download_cache_dir(),
+            if_none_match,
+            max_bytes: None,
+        });
+    }
+
     pub(super) fn download_remote_file_for_external(&mut self, key: &BlockKey, remote_path: &str) {
         let if_none_match = self
             .downloaded_file_cache
@@ -864,6 +927,12 @@ impl OmarexController {
     ) {
         match target {
             HoveredTerminalTarget::Url(uri) => {
+                if !open_external
+                    && is_web_preview_url(uri)
+                    && self.open_in_quick_preview(uri, None, None, now)
+                {
+                    return;
+                }
                 if let Err(err) = open::that_detached(uri) {
                     self.push_toast_at(
                         ToastSeverity::Warning,
@@ -894,6 +963,10 @@ impl OmarexController {
                         );
                     }
                 } else {
+                    let target_str = resolved_path.to_string_lossy().into_owned();
+                    if self.open_in_quick_preview(&target_str, *line, *column, now) {
+                        return;
+                    }
                     self.open_local_path_in_viewer(
                         resolved_path.clone(),
                         display_path.clone(),
@@ -912,6 +985,8 @@ impl OmarexController {
             } => {
                 if open_external {
                     self.download_remote_file_for_external(key, remote_path);
+                } else if self.has_quick_preview_command() {
+                    self.download_remote_file_for_quick_preview(key, remote_path, *line, *column);
                 } else {
                     self.open_remote_path_in_viewer(
                         key,
@@ -942,10 +1017,13 @@ impl OmarexController {
                             );
                         }
                     } else {
-                        let display = path.to_string_lossy().into_owned();
+                        let target_str = path.to_string_lossy().into_owned();
+                        if self.open_in_quick_preview(&target_str, None, None, now) {
+                            return;
+                        }
                         self.open_local_path_in_viewer(
                             path.clone(),
-                            display,
+                            target_str,
                             None,
                             None,
                             Some(TargetKind::Image),
@@ -1156,6 +1234,52 @@ fn has_registered_scheme_handler(scheme: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn has_registered_scheme_handler(_scheme: &str) -> bool {
     true
+}
+
+pub(super) fn is_web_preview_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn resolve_quick_preview_program(program: &str) -> PathBuf {
+    if let Some(rest) = program.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(program)
+}
+
+pub(super) fn spawn_quick_preview_command(
+    command: &[String],
+    target: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> std::io::Result<()> {
+    let program = command
+        .first()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty quick_preview_command"))?;
+    let mut cmd = std::process::Command::new(resolve_quick_preview_program(program));
+    cmd.args(&command[1..]);
+    if let Some(line) = line {
+        cmd.arg("--line").arg(line.to_string());
+    }
+    if let Some(col) = col {
+        cmd.arg("--col").arg(col.to_string());
+    }
+    cmd.arg("--").arg(target);
+    cmd.env_remove("ELECTRON_RUN_AS_NODE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn open_uri_detached(uri: &str) -> std::io::Result<()> {

@@ -951,6 +951,12 @@ struct PendingRemoteHtmlBundle {
     remaining_assets: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingQuickPreviewDownload {
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 struct PendingPlainLinkClick {
     key: BlockKey,
@@ -1078,6 +1084,8 @@ pub struct OmarexController {
     pub(super) block_states: HashMap<BlockKey, BlockControllerState>,
     block_transfers: HashMap<BlockKey, BlockTransferPhase>,
     downloaded_file_cache: HashMap<(String, String), (PathBuf, Option<String>)>,
+    /// Pending remote file downloads destined for `settings.quick_preview_command`.
+    pub(super) pending_quick_preview_downloads: HashMap<String, PendingQuickPreviewDownload>,
     /// Tombstones for remote viewer downloads whose tab or OS window closed before completion.
     pub(super) cancelled_viewer_downloads: HashSet<String>,
     /// GPU texture keys released by closed secondary windows, drained on next surviving frame.
@@ -1193,6 +1201,7 @@ impl OmarexController {
             block_states: HashMap::new(),
             block_transfers: HashMap::new(),
             downloaded_file_cache: HashMap::new(),
+            pending_quick_preview_downloads: HashMap::new(),
             cancelled_viewer_downloads: HashSet::new(),
             orphaned_viewer_texture_removals: Vec::new(),
             next_toast_id: 1,

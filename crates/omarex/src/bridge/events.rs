@@ -1125,6 +1125,7 @@ impl OmarexController {
                     self.apply_viewer_download_result(host_id, pending, result);
                     return;
                 }
+                let pending_qp = self.pending_quick_preview_downloads.remove(&transfer_id);
                 match result {
                     Ok(DownloadResult::Downloaded {
                         remote_path,
@@ -1134,7 +1135,20 @@ impl OmarexController {
                     }) => {
                         self.downloaded_file_cache
                             .insert((host_id, remote_path), (local_path.clone(), version));
-                        if let Err(err) = open::that_detached(&local_path) {
+                        let open_res = if let Some(qp) = pending_qp
+                            && self.has_quick_preview_command()
+                        {
+                            viewer::spawn_quick_preview_command(
+                                &self.settings.quick_preview_command,
+                                &local_path.to_string_lossy(),
+                                qp.line,
+                                qp.col,
+                            )
+                            .or_else(|_| open::that_detached(&local_path))
+                        } else {
+                            open::that_detached(&local_path)
+                        };
+                        if let Err(err) = open_res {
                             self.push_toast_on_window(
                                 contexts,
                                 pref_idx,
@@ -1151,7 +1165,20 @@ impl OmarexController {
                             .cloned()
                             && cached_path.exists()
                         {
-                            if let Err(err) = open::that_detached(&cached_path) {
+                            let open_res = if let Some(qp) = pending_qp
+                                && self.has_quick_preview_command()
+                            {
+                                viewer::spawn_quick_preview_command(
+                                    &self.settings.quick_preview_command,
+                                    &cached_path.to_string_lossy(),
+                                    qp.line,
+                                    qp.col,
+                                )
+                                .or_else(|_| open::that_detached(&cached_path))
+                            } else {
+                                open::that_detached(&cached_path)
+                            };
+                            if let Err(err) = open_res {
                                 self.push_toast_on_window(
                                     contexts,
                                     pref_idx,

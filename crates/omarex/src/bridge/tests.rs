@@ -8950,3 +8950,157 @@ fn initial_dial_retry_updates_host_status_to_reconnecting_then_connected_or_erro
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn quick_preview_command_routes_urls_local_files_and_remote_downloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "omarex-quick-preview-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    let log_file = dir.join("invocations.log");
+    let helper = dir.join("capture-preview.sh");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{}'\n",
+            log_file.display()
+        ),
+    )
+    .expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod helper");
+
+    let local_doc = dir.join("notes.md");
+    std::fs::write(&local_doc, "# Hello\n").expect("write local doc");
+    let downloaded_doc = dir.join("remote_copy.rs");
+    std::fs::write(&downloaded_doc, "fn main() {}\n").expect("write remote copy");
+
+    let settings = UserSettings {
+        quick_preview_command: vec![helper.to_string_lossy().into_owned()],
+        ..UserSettings::default()
+    };
+    // Verify JSON round-trip preserves quick_preview_command.
+    let encoded = serde_json::to_string(&settings).expect("serialize settings");
+    let decoded: UserSettings = serde_json::from_str(&encoded).expect("deserialize settings");
+    assert_eq!(decoded.quick_preview_command, settings.quick_preview_command);
+
+    let mut ctrl =
+        OmarexController::new(settings, dir.join("settings.json"), Theme::default())
+            .expect("controller");
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:1", "block:1");
+    let now = Instant::now();
+
+    // 1. Web URL routes to quick_preview_command.
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::Url("https://example.com/pr/42".to_owned()),
+        false,
+        now,
+    );
+    assert!(!ctrl.ui.viewer.open);
+
+    // 2. Local file prioritizes quick_preview_command over built-in viewer, passing --line/--col.
+    let resolved = ui_chrome::classify_path(&local_doc.to_string_lossy(), Some(12), Some(3), None);
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::LocalFile {
+            resolved_path: local_doc.clone(),
+            display_path: local_doc.to_string_lossy().into_owned(),
+            target: resolved,
+            line: Some(12),
+            column: Some(3),
+            is_osc8: false,
+        },
+        false,
+        now,
+    );
+    assert!(!ctrl.ui.viewer.open);
+
+    // 3. Remote file triggers DownloadFile and opens in quick_preview_command upon DownloadFinished.
+    let remote_resolved = ui_chrome::classify_path("/remote/src/main.rs", Some(7), None, None);
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::RemoteFile {
+            remote_path: "/remote/src/main.rs".to_owned(),
+            target: remote_resolved,
+            line: Some(7),
+            column: None,
+            is_osc8: false,
+        },
+        false,
+        now,
+    );
+    let transfer_id = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("expected DownloadFile for remote quick preview");
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: "session:1".to_owned(),
+            block_id: "block:1".to_owned(),
+            transfer_id,
+            result: Ok(rex_proto::DownloadResult::Downloaded {
+                remote_path: "/remote/src/main.rs".to_owned(),
+                name: "main.rs".to_owned(),
+                local_path: downloaded_doc.clone(),
+                bytes_downloaded: 12,
+                modified_at: String::new(),
+                version: Some("v1".to_owned()),
+            }),
+        },
+        now,
+    );
+
+    // Wait briefly for detached helper shells to flush.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut lines = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(content) = std::fs::read_to_string(&log_file) {
+            lines = content.lines().map(str::to_owned).collect();
+            if lines.len() >= 3 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 3 quick preview invocations, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "-- https://example.com/pr/42"),
+        "missing URL invocation: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l == &format!("--line 12 --col 3 -- {}", local_doc.display())
+        }),
+        "missing local file invocation: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == &format!("--line 7 -- {}", downloaded_doc.display())),
+        "missing remote file invocation: {lines:?}"
+    );
+
+    assert!(viewer::is_web_preview_url("https://example.com/pr/42"));
+    assert!(viewer::is_web_preview_url("HTTP://localhost:3000"));
+    assert!(!viewer::is_web_preview_url("vscode://file/tmp/a.rs"));
+    assert!(!viewer::is_web_preview_url("mailto:test@example.com"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

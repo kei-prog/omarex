@@ -197,6 +197,8 @@ struct UserSettingsWire {
     remap_ctrl_cmd_to_ctrl_alt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     initial_key_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quick_preview_command: Vec<String>,
     saved_hosts: Vec<SavedHost>,
     collapsed_sessions: BTreeSet<String>,
     muted_sessions: BTreeSet<String>,
@@ -252,6 +254,9 @@ pub struct UserSettings {
     /// Key mode from `init.lua` to enter once at startup (e.g. a navigation mode), so the
     /// window starts with that mode's keys instead of typing into the terminal.
     pub initial_key_mode: Option<String>,
+    /// Optional command argv (`[program, arg...]`) used to open terminal links and files
+    /// in an external floating quick-preview window instead of the built-in viewer / OS default.
+    pub quick_preview_command: Vec<String>,
     /// Manually saved remote hosts (`https://*.ts.net`, `ssh://...`, `host:port`).
     pub saved_hosts: Vec<SavedHost>,
     /// Session IDs collapsed in the sidebar (`"<host_id>/<session_id>"`).
@@ -289,6 +294,11 @@ impl From<UserSettingsWire> for UserSettings {
             warm_session_cache_limit: wire.warm_session_cache_limit,
             remap_ctrl_cmd_to_ctrl_alt: wire.remap_ctrl_cmd_to_ctrl_alt,
             initial_key_mode: wire.initial_key_mode.filter(|m| !m.trim().is_empty()),
+            quick_preview_command: wire
+                .quick_preview_command
+                .into_iter()
+                .filter(|arg| !arg.trim().is_empty())
+                .collect(),
             saved_hosts: wire.saved_hosts,
             collapsed_sessions: wire.collapsed_sessions,
             muted_sessions: wire.muted_sessions,
@@ -323,6 +333,7 @@ impl From<UserSettings> for UserSettingsWire {
             warm_session_cache_limit: s.warm_session_cache_limit,
             remap_ctrl_cmd_to_ctrl_alt: s.remap_ctrl_cmd_to_ctrl_alt,
             initial_key_mode: s.initial_key_mode,
+            quick_preview_command: s.quick_preview_command,
             saved_hosts: s.saved_hosts,
             collapsed_sessions: s.collapsed_sessions,
             muted_sessions: s.muted_sessions,
@@ -354,6 +365,7 @@ impl Default for UserSettings {
             warm_session_cache_limit: 4,
             remap_ctrl_cmd_to_ctrl_alt: true,
             initial_key_mode: None,
+            quick_preview_command: Vec::new(),
             saved_hosts: Vec::new(),
             collapsed_sessions: BTreeSet::new(),
             muted_sessions: BTreeSet::new(),
