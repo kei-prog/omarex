@@ -737,6 +737,7 @@ impl OmarexController {
         &mut self,
         key: &BlockKey,
         remote_path: &str,
+        kind: TargetKind,
         line: Option<u32>,
         col: Option<u32>,
     ) {
@@ -746,8 +747,10 @@ impl OmarexController {
             .and_then(|(path, ver)| path.exists().then(|| ver.clone()).flatten());
         let transfer_id = format!("dl-{}", self.next_transfer_id);
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
-        self.pending_quick_preview_downloads
-            .insert(transfer_id.clone(), PendingQuickPreviewDownload { line, col });
+        self.pending_quick_preview_downloads.insert(
+            transfer_id.clone(),
+            PendingQuickPreviewDownload { kind, line, col },
+        );
         self.push_toast(
             ToastSeverity::Info,
             "Downloading remote file",
@@ -986,7 +989,13 @@ impl OmarexController {
                 if open_external {
                     self.download_remote_file_for_external(key, remote_path);
                 } else if self.has_quick_preview_command() {
-                    self.download_remote_file_for_quick_preview(key, remote_path, *line, *column);
+                    self.download_remote_file_for_quick_preview(
+                        key,
+                        remote_path,
+                        resolved_target.kind(),
+                        *line,
+                        *column,
+                    );
                 } else {
                     self.open_remote_path_in_viewer(
                         key,

@@ -294,11 +294,15 @@ impl From<UserSettingsWire> for UserSettings {
             warm_session_cache_limit: wire.warm_session_cache_limit,
             remap_ctrl_cmd_to_ctrl_alt: wire.remap_ctrl_cmd_to_ctrl_alt,
             initial_key_mode: wire.initial_key_mode.filter(|m| !m.trim().is_empty()),
-            quick_preview_command: wire
+            quick_preview_command: if wire
                 .quick_preview_command
-                .into_iter()
-                .filter(|arg| !arg.trim().is_empty())
-                .collect(),
+                .first()
+                .is_some_and(|program| !program.trim().is_empty())
+            {
+                wire.quick_preview_command
+            } else {
+                Vec::new()
+            },
             saved_hosts: wire.saved_hosts,
             collapsed_sessions: wire.collapsed_sessions,
             muted_sessions: wire.muted_sessions,

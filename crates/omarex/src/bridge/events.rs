@@ -1134,21 +1134,44 @@ impl OmarexController {
                         ..
                     }) => {
                         self.downloaded_file_cache
-                            .insert((host_id, remote_path), (local_path.clone(), version));
-                        let open_res = if let Some(qp) = pending_qp
-                            && self.has_quick_preview_command()
-                        {
-                            viewer::spawn_quick_preview_command(
-                                &self.settings.quick_preview_command,
-                                &local_path.to_string_lossy(),
-                                qp.line,
-                                qp.col,
-                            )
-                            .or_else(|_| open::that_detached(&local_path))
-                        } else {
-                            open::that_detached(&local_path)
-                        };
-                        if let Err(err) = open_res {
+                            .insert((host_id, remote_path.clone()), (local_path.clone(), version));
+                        if let Some(qp) = pending_qp {
+                            let spawn_err = if self.has_quick_preview_command() {
+                                viewer::spawn_quick_preview_command(
+                                    &self.settings.quick_preview_command,
+                                    &local_path.to_string_lossy(),
+                                    qp.line,
+                                    qp.col,
+                                )
+                                .err()
+                            } else {
+                                None
+                            };
+                            if let Some(err) = spawn_err {
+                                self.push_toast_on_window(
+                                    contexts,
+                                    pref_idx,
+                                    ToastSeverity::Warning,
+                                    "Quick preview failed",
+                                    format!("{} ({err})", local_path.display()),
+                                );
+                                self.open_downloaded_file_in_viewer_on_window(
+                                    contexts,
+                                    pref_idx,
+                                    local_path,
+                                    remote_path,
+                                    qp,
+                                );
+                            } else if !self.has_quick_preview_command() {
+                                self.open_downloaded_file_in_viewer_on_window(
+                                    contexts,
+                                    pref_idx,
+                                    local_path,
+                                    remote_path,
+                                    qp,
+                                );
+                            }
+                        } else if let Err(err) = open::that_detached(&local_path) {
                             self.push_toast_on_window(
                                 contexts,
                                 pref_idx,
@@ -1165,20 +1188,43 @@ impl OmarexController {
                             .cloned()
                             && cached_path.exists()
                         {
-                            let open_res = if let Some(qp) = pending_qp
-                                && self.has_quick_preview_command()
-                            {
-                                viewer::spawn_quick_preview_command(
-                                    &self.settings.quick_preview_command,
-                                    &cached_path.to_string_lossy(),
-                                    qp.line,
-                                    qp.col,
-                                )
-                                .or_else(|_| open::that_detached(&cached_path))
-                            } else {
-                                open::that_detached(&cached_path)
-                            };
-                            if let Err(err) = open_res {
+                            if let Some(qp) = pending_qp {
+                                let spawn_err = if self.has_quick_preview_command() {
+                                    viewer::spawn_quick_preview_command(
+                                        &self.settings.quick_preview_command,
+                                        &cached_path.to_string_lossy(),
+                                        qp.line,
+                                        qp.col,
+                                    )
+                                    .err()
+                                } else {
+                                    None
+                                };
+                                if let Some(err) = spawn_err {
+                                    self.push_toast_on_window(
+                                        contexts,
+                                        pref_idx,
+                                        ToastSeverity::Warning,
+                                        "Quick preview failed",
+                                        format!("{} ({err})", cached_path.display()),
+                                    );
+                                    self.open_downloaded_file_in_viewer_on_window(
+                                        contexts,
+                                        pref_idx,
+                                        cached_path,
+                                        remote_path,
+                                        qp,
+                                    );
+                                } else if !self.has_quick_preview_command() {
+                                    self.open_downloaded_file_in_viewer_on_window(
+                                        contexts,
+                                        pref_idx,
+                                        cached_path,
+                                        remote_path,
+                                        qp,
+                                    );
+                                }
+                            } else if let Err(err) = open::that_detached(&cached_path) {
                                 self.push_toast_on_window(
                                     contexts,
                                     pref_idx,
@@ -1822,6 +1868,48 @@ impl OmarexController {
             for ctx in contexts {
                 ctx.state.needs_redraw = true;
             }
+        }
+    }
+
+    fn open_downloaded_file_in_viewer_on_window(
+        &mut self,
+        contexts: &mut [&mut WindowContext],
+        pref_idx: Option<usize>,
+        local_path: PathBuf,
+        display_path: String,
+        qp: PendingQuickPreviewDownload,
+    ) {
+        if let Some(idx) = pref_idx.filter(|&i| i < contexts.len()) {
+            self.with_window_context(contexts[idx], |ctrl| {
+                ctrl.open_local_path_in_viewer(
+                    local_path,
+                    display_path,
+                    qp.line,
+                    qp.col,
+                    Some(qp.kind),
+                );
+                ctrl.win.needs_redraw = true;
+            });
+        } else if !contexts.is_empty() {
+            self.with_window_context(contexts[0], |ctrl| {
+                ctrl.open_local_path_in_viewer(
+                    local_path,
+                    display_path,
+                    qp.line,
+                    qp.col,
+                    Some(qp.kind),
+                );
+                ctrl.win.needs_redraw = true;
+            });
+        } else {
+            self.open_local_path_in_viewer(
+                local_path,
+                display_path,
+                qp.line,
+                qp.col,
+                Some(qp.kind),
+            );
+            self.win.needs_redraw = true;
         }
     }
 

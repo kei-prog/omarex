@@ -953,6 +953,7 @@ struct PendingRemoteHtmlBundle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PendingQuickPreviewDownload {
+    pub kind: TargetKind,
     pub line: Option<u32>,
     pub col: Option<u32>,
 }

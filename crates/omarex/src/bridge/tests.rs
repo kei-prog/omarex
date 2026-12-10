@@ -9104,3 +9104,135 @@ fn quick_preview_command_routes_urls_local_files_and_remote_downloads() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn quick_preview_command_preserves_empty_args_and_falls_back_to_viewer_on_remote_failure() {
+    let dir = std::env::temp_dir().join(format!(
+        "omarex-quick-preview-fallback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    // 1. Empty/whitespace arguments after a valid program must be preserved; empty program clears.
+    let with_empty_arg = UserSettings {
+        quick_preview_command: vec![
+            "helper".to_owned(),
+            "--title".to_owned(),
+            String::new(),
+        ],
+        ..UserSettings::default()
+    };
+    let roundtrip: UserSettings =
+        serde_json::from_str(&serde_json::to_string(&with_empty_arg).unwrap()).unwrap();
+    assert_eq!(
+        roundtrip.quick_preview_command,
+        vec!["helper".to_owned(), "--title".to_owned(), String::new()]
+    );
+    let empty_prog: UserSettings =
+        serde_json::from_str(r#"{"quick_preview_command":["   ","--flag"]}"#).unwrap();
+    assert!(empty_prog.quick_preview_command.is_empty());
+
+    // 2. Remote download failure to spawn quick preview warns and falls back to built-in viewer.
+    let downloaded_doc = dir.join("remote_fallback.rs");
+    std::fs::write(&downloaded_doc, "fn one() {}\nfn two() {}\nfn three() {}\n")
+        .expect("write doc");
+
+    let settings = UserSettings {
+        quick_preview_command: vec!["/nonexistent/omarex-quick-preview-missing".to_owned()],
+        ..UserSettings::default()
+    };
+    let mut ctrl = OmarexController::new(settings, dir.join("settings.json"), Theme::default())
+        .expect("controller");
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:1", "block:1");
+    let now = Instant::now();
+
+    let remote_resolved = ui_chrome::classify_path("/remote/fallback.rs", Some(2), None, None);
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::RemoteFile {
+            remote_path: "/remote/fallback.rs".to_owned(),
+            target: remote_resolved.clone(),
+            line: Some(2),
+            column: None,
+            is_osc8: false,
+        },
+        false,
+        now,
+    );
+    let tid1 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile");
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: "session:1".to_owned(),
+            block_id: "block:1".to_owned(),
+            transfer_id: tid1,
+            result: Ok(rex_proto::DownloadResult::Downloaded {
+                remote_path: "/remote/fallback.rs".to_owned(),
+                name: "fallback.rs".to_owned(),
+                local_path: downloaded_doc.clone(),
+                bytes_downloaded: 39,
+                modified_at: String::new(),
+                version: Some("v1".to_owned()),
+            }),
+        },
+        now,
+    );
+    assert!(ctrl.ui.viewer.open, "expected built-in viewer fallback on Downloaded");
+    assert!(
+        ctrl.ui.toasts.iter().any(|t| t.title == "Quick preview failed"),
+        "expected Quick preview failed warning toast"
+    );
+
+    // 3. Cached NotModified branch also warns and falls back to built-in viewer.
+    ctrl.ui.viewer.open = false;
+    ctrl.ui.toasts.clear();
+    ctrl.open_terminal_target(
+        &key,
+        &HoveredTerminalTarget::RemoteFile {
+            remote_path: "/remote/fallback.rs".to_owned(),
+            target: remote_resolved,
+            line: Some(3),
+            column: None,
+            is_osc8: false,
+        },
+        false,
+        now,
+    );
+    let tid2 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile cached");
+    ctrl.process_runtime_event(
+        RuntimeEvent::DownloadFinished {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: "session:1".to_owned(),
+            block_id: "block:1".to_owned(),
+            transfer_id: tid2,
+            result: Ok(rex_proto::DownloadResult::NotModified {
+                remote_path: "/remote/fallback.rs".to_owned(),
+                version: Some("v1".to_owned()),
+            }),
+        },
+        now,
+    );
+    assert!(ctrl.ui.viewer.open, "expected built-in viewer fallback on NotModified");
+    assert!(
+        ctrl.ui.toasts.iter().any(|t| t.title == "Quick preview failed"),
+        "expected Quick preview failed warning toast on NotModified"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
