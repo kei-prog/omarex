@@ -1481,7 +1481,7 @@ struct BgRun {
     char_range: Range<usize>,
     first_row: u32,
     last_row: u32,
-    start_col: u16,
+    bg_start_col: u16,
     bg_span_width: u16,
     covers_full_line_text: bool,
 }
@@ -1558,7 +1558,7 @@ fn extract_bg_code_candidates(
             };
             let first_cell = cells[trimmed_range.start];
             let last_cell = cells[trimmed_range.end - 1];
-            let bg_span_width = bg_by_row
+            let (bg_start_col, bg_span_width) = bg_by_row
                 .get(&first_cell.row)
                 .and_then(|row_spans| {
                     row_spans.iter().find(|s| {
@@ -1567,7 +1567,12 @@ fn extract_bg_code_candidates(
                             && first_cell.col < s.span.end_col
                     })
                 })
-                .map_or(0, |s| s.span.end_col.saturating_sub(s.span.start_col));
+                .map_or((first_cell.col, 0), |s| {
+                    (
+                        s.span.start_col,
+                        s.span.end_col.saturating_sub(s.span.start_col),
+                    )
+                });
 
             let covers_full_line_text = char_range.start <= nw_start && char_range.end >= nw_end;
 
@@ -1577,7 +1582,7 @@ fn extract_bg_code_candidates(
                 char_range: trimmed_range,
                 first_row: first_cell.row,
                 last_row: last_cell.row,
-                start_col: first_cell.col,
+                bg_start_col,
                 bg_span_width,
                 covers_full_line_text,
             };
@@ -1604,7 +1609,7 @@ fn extract_bg_code_candidates(
             let intervening_other_line = next.line_idx != prev.line_idx + 1;
             let same_bg = next.bg == prev.bg;
             let wide_threshold = (u32::from(bg_snapshot.cols) * 3) / 4;
-            let aligned = next.start_col.abs_diff(prev.start_col) <= 4
+            let aligned = next.bg_start_col.abs_diff(prev.bg_start_col) <= 2
                 || (u32::from(next.bg_span_width) >= wide_threshold
                     && u32::from(prev.bg_span_width) >= wide_threshold);
             if rows_close && !intervening_excluded && !intervening_other_line && same_bg && aligned
@@ -1964,6 +1969,119 @@ fn contains_unquoted_heredoc(line: &str) -> bool {
     false
 }
 
+/// Returns `true` if a plain unframed command block has unbalanced quotes, brackets, shell
+/// compound keywords (`if`/`fi`, `case`/`esac`, `for`/`while`/`until`/`do`/`done`), or ends with a
+/// dangling continuation operator (`\`, `&&`, `||`, `|`).
+fn has_incomplete_shell_construct(lines: &[&str]) -> bool {
+    let mut quote: Option<char> = None;
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut if_depth: i32 = 0;
+    let mut case_depth: i32 = 0;
+    let mut loop_depth: i32 = 0;
+    let mut do_depth: i32 = 0;
+    let mut saw_then = false;
+    let mut saw_fi = false;
+
+    for &raw_line in lines {
+        let line = strip_leading_dollar_prompt(raw_line.trim()).unwrap_or(raw_line.trim());
+        let mut unquoted = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == '\\' && q == '"' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '\\' {
+                let _ = chars.next();
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                unquoted.push(' ');
+                continue;
+            }
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth -= 1,
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth -= 1,
+                _ => {}
+            }
+            unquoted.push(ch);
+        }
+
+        // Only inspect reserved words in command position (start of a line or after `;`, `|`,
+        // `&`, `(`, `{`, `then`, `do`, `else`, `elif`) so arguments like `echo done` are never
+        // mistaken for loop terminators.
+        for clause in unquoted.split(|c: char| matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}'))
+        {
+            for word in clause.split_whitespace() {
+                match word {
+                    "if" => if_depth += 1,
+                    "then" => {
+                        saw_then = true;
+                        continue;
+                    }
+                    "elif" | "else" => continue,
+                    "fi" => {
+                        saw_fi = true;
+                        if_depth -= 1;
+                    }
+                    "case" => case_depth += 1,
+                    "esac" => case_depth -= 1,
+                    "for" | "while" | "until" | "select" => loop_depth += 1,
+                    "do" => {
+                        do_depth += 1;
+                        continue;
+                    }
+                    "done" => {
+                        do_depth -= 1;
+                        if loop_depth > 0 {
+                            loop_depth -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+
+    if quote.is_some()
+        || paren_depth != 0
+        || brace_depth != 0
+        || bracket_depth != 0
+        || if_depth != 0
+        || case_depth != 0
+        || loop_depth != 0
+        || do_depth != 0
+        || (saw_then && !saw_fi)
+    {
+        return true;
+    }
+
+    if let Some(last) = lines.last().map(|l| l.trim_end())
+        && (last.ends_with('\\')
+            || last.ends_with("&&")
+            || last.ends_with("||")
+            || last.ends_with('|'))
+    {
+        return true;
+    }
+
+    false
+}
+
 struct IndentedCmdLine {
     line_idx: usize,
     indent_col: u16,
@@ -2046,8 +2164,10 @@ fn extract_indented_command_blocks(
             }
         }
 
-        // Fail closed for unframed indented heredocs so partial commands never enter the clipboard.
-        if has_heredoc {
+        let group_texts: Vec<&str> = group.iter().map(|g| g.text.as_str()).collect();
+        // Fail closed for unframed heredocs or incomplete compound/quoted/continued shell commands
+        // so partial snippets cannot leave the shell waiting for input when pasted.
+        if has_heredoc || has_incomplete_shell_construct(&group_texts) {
             for item in &group {
                 for r in item.first_row..=item.last_row {
                     claimed_rows.insert(r);
@@ -2650,6 +2770,58 @@ mod tests {
                 "echo \"a << b\"",
             ]
         );
+    }
+
+    #[test]
+    fn groups_styled_bg_blocks_with_hanging_indentation_and_suppresses_incomplete_compounds() {
+        // 1. Narrow styled code block with >4 cols hanging indentation stays one unified block.
+        let term = Terminal::new(80, 10, TerminalConfig::default()).unwrap();
+        let base = "\x1b[48;2;26;27;38m";
+        let block_bg = "\x1b[48;2;31;35;53m";
+        let payload = format!(
+            concat!(
+                "{base}\x1b[2J\x1b[H",
+                "List literal:\r\n",
+                "{block_bg}  values = [                            {base}\r\n",
+                "{block_bg}          1,                            {base}\r\n",
+                "{block_bg}          2,                            {base}\r\n",
+                "{block_bg}  ]                                     {base}\r\n",
+            ),
+            base = base,
+            block_bg = block_bg,
+        );
+        term.write(payload.as_bytes());
+
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl_cells = rs.viewport_hyperlink_cells().unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        let link_snap = vt_engine::viewport_link_snapshot(&term, &hl_cells).unwrap();
+        let found = extract_code_hint_candidates(&link_snap.soft_wrapped_lines, &bg_snap);
+        let texts: Vec<&str> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["values = [\n        1,\n        2,\n]"]);
+
+        // 2. Plain indented incomplete `if ... then` without `fi` is suppressed, while a
+        //    self-contained one-line compound command is still extracted.
+        let lines = vec![
+            mk_line(0, 0, "  if test -f file; then"),
+            mk_line(1, 0, "    echo yes"),
+            mk_line(2, 0, "  fi"),
+            mk_line(4, 0, "  if test -f file; then echo yes; fi"),
+        ];
+        let empty_bg = ViewportBgSnapshot {
+            cols: 80,
+            rows: 8,
+            dominant_bg: None,
+            spans: Vec::new(),
+            concealed_spans: Vec::new(),
+        };
+        let comp_found = extract_code_hint_candidates(&lines, &empty_bg);
+        let comp_texts: Vec<&str> = comp_found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(comp_texts, vec!["if test -f file; then echo yes; fi"]);
     }
 
     #[test]
