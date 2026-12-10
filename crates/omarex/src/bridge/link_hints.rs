@@ -793,20 +793,20 @@ pub(super) fn extract_code_hint_candidates(
     extract_fenced_code_blocks(lines, &chrome.hard_chrome, &mut claimed_rows, &mut out);
 
     // 2. Box-drawing code blocks (╭──╮ / ┌──┐ ... ╰──╯ / └──┘).
-    extract_boxed_code_blocks(lines, &excluded_rows, &mut claimed_rows, &mut out);
+    extract_boxed_code_blocks(lines, excluded_rows, &mut claimed_rows, &mut out);
 
     // 3. Styled background code blocks and inline code spans (e.g. agy / OpenCode / Glow).
     extract_bg_code_candidates(
         lines,
         bg_snapshot,
         &bg_by_row,
-        &excluded_rows,
+        excluded_rows,
         &mut claimed_rows,
         &mut out,
     );
 
     // 4. Plain indented standalone shell command blocks (for CLIs without code background fills).
-    extract_indented_command_blocks(lines, &excluded_rows, &mut claimed_rows, &mut out);
+    extract_indented_command_blocks(lines, excluded_rows, &mut claimed_rows, &mut out);
 
     out.sort_by_key(|c| {
         c.spans
