@@ -3234,6 +3234,8 @@ impl RenderState {
         let rows_i32 = i32::from(rows);
         let mut counts: std::collections::HashMap<Option<Rgb>, usize> =
             std::collections::HashMap::new();
+        let mut edge_counts: std::collections::HashMap<Option<Rgb>, usize> =
+            std::collections::HashMap::new();
         let mut raw_runs: Vec<ViewportBgSpan> = Vec::new();
         let mut concealed_spans: Vec<RowCellSpan> = Vec::new();
 
@@ -3243,12 +3245,94 @@ impl RenderState {
             }
             let row = dirty_row.viewport_y as u32;
             let mut active: Option<(u16, u16, Option<Rgb>)> = None;
-            let mut active_concealed: Option<(u16, u16)> = None;
+            let mut active_concealed_real: Option<(u16, u16)> = None;
+            let mut active_concealed_est: Option<(u16, u16)> = None;
+            let mut est_col: u16 = 0;
+
+            let push_concealed = |slot: &mut Option<(u16, u16)>,
+                                  start: u16,
+                                  end: u16,
+                                  out: &mut Vec<RowCellSpan>| {
+                match *slot {
+                    Some((s, e)) if start <= e => {
+                        *slot = Some((s.min(start), e.max(end)));
+                    }
+                    Some((s, e)) => {
+                        out.push(RowCellSpan {
+                            row,
+                            start_col: s,
+                            end_col: e,
+                        });
+                        *slot = Some((start, end));
+                    }
+                    None => *slot = Some((start, end)),
+                }
+            };
 
             for (col_idx, cell) in dirty_row.cells.iter().enumerate() {
                 let Ok(col) = u16::try_from(col_idx) else {
                     break;
                 };
+
+                // Track estimated display-column cursor matching `selection::read_raw_viewport_row`
+                // so concealed-cell spans align with `UnwrappedLine` spans even after wide emojis
+                // or multi-codepoint graphemes where terminal width differs from `char_display_width`.
+                let est_range: Option<(u16, u16)> =
+                    if matches!(cell.wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                        None
+                    } else {
+                        match cell.content {
+                            CellContent::Empty | CellContent::BgOnly => {
+                                let s = est_col;
+                                est_col = est_col.saturating_add(1);
+                                Some((s, est_col))
+                            }
+                            CellContent::Codepoint(ch) => {
+                                let w = selection::char_display_width(ch);
+                                if w == 0 {
+                                    let prev = est_col.saturating_sub(1);
+                                    Some((prev, prev.saturating_add(1)))
+                                } else {
+                                    let s = est_col;
+                                    est_col = est_col.saturating_add(u16::from(w));
+                                    Some((s, est_col))
+                                }
+                            }
+                            CellContent::Grapheme { .. } => {
+                                let mut g_start = est_col;
+                                let mut g_end = est_col;
+                                let mut any = false;
+                                if let Some(g) = dirty_row.cell_grapheme(cell) {
+                                    for ch in g.chars() {
+                                        let w = selection::char_display_width(ch);
+                                        let (cs, ce) = if w == 0 {
+                                            let prev = est_col.saturating_sub(1);
+                                            (prev, prev.saturating_add(1))
+                                        } else {
+                                            let s = est_col;
+                                            est_col = est_col.saturating_add(u16::from(w));
+                                            (s, est_col)
+                                        };
+                                        if !any {
+                                            g_start = cs;
+                                            g_end = ce;
+                                            any = true;
+                                        } else {
+                                            g_start = g_start.min(cs);
+                                            g_end = g_end.max(ce);
+                                        }
+                                    }
+                                }
+                                if !any {
+                                    let s = est_col;
+                                    est_col = est_col.saturating_add(1);
+                                    g_start = s;
+                                    g_end = est_col;
+                                }
+                                Some((g_start, g_end))
+                            }
+                        }
+                    };
 
                 // Track concealed / near-zero-contrast non-whitespace cells (paste-jacking defense).
                 let has_non_ws_glyph = match cell.content {
@@ -3275,26 +3359,32 @@ impl RenderState {
                         || max_channel_diff < low_contrast_threshold);
                 let cell_end = col.saturating_add(if cell.wide == CellWide::Wide { 2 } else { 1 });
                 if is_concealed {
-                    match active_concealed {
-                        Some((s, e)) if col <= e => {
-                            active_concealed = Some((s, e.max(cell_end)));
-                        }
-                        Some((s, e)) => {
-                            concealed_spans.push(RowCellSpan {
-                                row,
-                                start_col: s,
-                                end_col: e,
-                            });
-                            active_concealed = Some((col, cell_end));
-                        }
-                        None => active_concealed = Some((col, cell_end)),
+                    push_concealed(
+                        &mut active_concealed_real,
+                        col,
+                        cell_end,
+                        &mut concealed_spans,
+                    );
+                    if let Some((es, ee)) = est_range
+                        && (es, ee) != (col, cell_end)
+                    {
+                        push_concealed(&mut active_concealed_est, es, ee, &mut concealed_spans);
                     }
-                } else if let Some((s, e)) = active_concealed.take() {
-                    concealed_spans.push(RowCellSpan {
-                        row,
-                        start_col: s,
-                        end_col: e,
-                    });
+                } else if !matches!(cell.wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                    if let Some((s, e)) = active_concealed_real.take() {
+                        concealed_spans.push(RowCellSpan {
+                            row,
+                            start_col: s,
+                            end_col: e,
+                        });
+                    }
+                    if let Some((s, e)) = active_concealed_est.take() {
+                        concealed_spans.push(RowCellSpan {
+                            row,
+                            start_col: s,
+                            end_col: e,
+                        });
+                    }
                 }
 
                 if cell.flags.contains(CellFlags::SELECTED)
@@ -3315,6 +3405,9 @@ impl RenderState {
 
                 let bg_norm = cell.bg.filter(|&c| c != default_bg);
                 *counts.entry(bg_norm).or_insert(0) += 1;
+                if col == 0 || col.saturating_add(1) == cols {
+                    *edge_counts.entry(bg_norm).or_insert(0) += 1;
+                }
 
                 match active {
                     Some((start_col, end_col, prev_bg)) if prev_bg == bg_norm && col == end_col => {
@@ -3346,7 +3439,14 @@ impl RenderState {
                     bg: prev_bg,
                 });
             }
-            if let Some((s, e)) = active_concealed.take() {
+            if let Some((s, e)) = active_concealed_real.take() {
+                concealed_spans.push(RowCellSpan {
+                    row,
+                    start_col: s,
+                    end_col: e,
+                });
+            }
+            if let Some((s, e)) = active_concealed_est.take() {
                 concealed_spans.push(RowCellSpan {
                     row,
                     start_col: s,
@@ -3355,11 +3455,44 @@ impl RenderState {
             }
         })?;
 
-        let dominant_bg = counts
-            .into_iter()
-            .max_by_key(|&(_, count)| count)
-            .map(|(bg, _)| bg)
-            .unwrap_or(None);
+        // Choose the viewport canvas background deterministically:
+        // 1. If the terminal's own default background (`None`) covers a meaningful portion of
+        //    the viewport (at least half a row or 25% of cells), treat `None` as the canvas so a
+        //    large explicit-background code block occupying >50% of the pane is never discarded.
+        // 2. Otherwise (custom-canvas TUIs that paint every cell with an explicit RGB color),
+        //    prefer the color covering the viewport left/right edges so inset/partial-width code
+        //    blocks remain selectable even when they occupy most rows, breaking ties
+        //    deterministically by total cell count, default-bg preference, and RGB value.
+        let total_counted: usize = counts.values().sum();
+        let none_count = counts.get(&None).copied().unwrap_or(0);
+        let dominant_bg = if none_count > 0
+            && (none_count >= usize::from(cols / 2).max(1)
+                || none_count.saturating_mul(4) >= total_counted)
+        {
+            None
+        } else {
+            counts
+                .into_iter()
+                .max_by(|(bg_a, count_a), (bg_b, count_b)| {
+                    let edge_a = edge_counts.get(bg_a).copied().unwrap_or(0);
+                    let edge_b = edge_counts.get(bg_b).copied().unwrap_or(0);
+                    let key_a = (
+                        edge_a,
+                        *count_a,
+                        bg_a.is_none(),
+                        std::cmp::Reverse(bg_a.map(|c| (c.r, c.g, c.b))),
+                    );
+                    let key_b = (
+                        edge_b,
+                        *count_b,
+                        bg_b.is_none(),
+                        std::cmp::Reverse(bg_b.map(|c| (c.r, c.g, c.b))),
+                    );
+                    key_a.cmp(&key_b)
+                })
+                .map(|(bg, _)| bg)
+                .unwrap_or(None)
+        };
 
         let spans = raw_runs
             .into_iter()
@@ -4886,6 +5019,129 @@ mod tests {
                 .iter()
                 .any(|s| s.span.row == 1 && s.span.start_col < 15 && s.span.end_col > 9),
             "inverse cells must be excluded from bg spans"
+        );
+    }
+
+    #[test]
+    fn viewport_bg_snapshot_preserves_large_code_block_and_tie_breaks_deterministically() {
+        // 1. Default-bg terminal with a 6-of-8 full-width code block keeps dominant_bg == None.
+        let term = Terminal::new(60, 8, TerminalConfig::default()).unwrap();
+        let code_bg = "\x1b[48;2;40;44;52m";
+        let reset = "\x1b[49m";
+        let payload = format!(
+            concat!(
+                "Header\r\n",
+                "{code_bg}items = [\x1b[K\r\n",
+                "  1,\x1b[K\r\n",
+                "  2,\x1b[K\r\n",
+                "  3,\x1b[K\r\n",
+                "  4,\x1b[K\r\n",
+                "]\x1b[K{reset}\r\n",
+                "Footer",
+            ),
+            code_bg = code_bg,
+            reset = reset,
+        );
+        term.write(payload.as_bytes());
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        assert_eq!(bg_snap.dominant_bg, None);
+        let code_rows: std::collections::HashSet<u32> = bg_snap
+            .spans
+            .iter()
+            .filter(|s| {
+                s.bg == Some(Rgb {
+                    r: 40,
+                    g: 44,
+                    b: 52,
+                })
+            })
+            .map(|s| s.span.row)
+            .collect();
+        assert_eq!(
+            code_rows,
+            std::collections::HashSet::from([1, 2, 3, 4, 5, 6])
+        );
+
+        // 2. Custom-canvas TUI with an inset 6-of-8 code block keeps canvas as dominant_bg.
+        let term2 = Terminal::new(60, 8, TerminalConfig::default()).unwrap();
+        let base = "\x1b[48;2;26;27;38m";
+        let payload2 = format!(
+            concat!(
+                "{base}\x1b[2J\x1b[H",
+                "Header\r\n",
+                "  {code_bg}items = [                                            {base}\r\n",
+                "  {code_bg}  1,                                                 {base}\r\n",
+                "  {code_bg}  2,                                                 {base}\r\n",
+                "  {code_bg}  3,                                                 {base}\r\n",
+                "  {code_bg}  4,                                                 {base}\r\n",
+                "  {code_bg}]                                                    {base}\r\n",
+                "Footer",
+            ),
+            base = base,
+            code_bg = code_bg,
+        );
+        term2.write(payload2.as_bytes());
+        let mut rs2 = RenderState::new().unwrap();
+        rs2.start_update(&term2, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let bg_snap2 = rs2.viewport_bg_snapshot().unwrap();
+        assert_eq!(
+            bg_snap2.dominant_bg,
+            Some(Rgb {
+                r: 26,
+                g: 27,
+                b: 38
+            })
+        );
+        let code_rows2: std::collections::HashSet<u32> = bg_snap2
+            .spans
+            .iter()
+            .filter(|s| {
+                s.bg == Some(Rgb {
+                    r: 40,
+                    g: 44,
+                    b: 52,
+                })
+            })
+            .map(|s| s.span.row)
+            .collect();
+        assert_eq!(
+            code_rows2,
+            std::collections::HashSet::from([1, 2, 3, 4, 5, 6])
+        );
+    }
+
+    #[test]
+    fn viewport_bg_snapshot_aligns_concealed_spans_after_wide_emoji() {
+        let term = Terminal::new(60, 4, TerminalConfig::default()).unwrap();
+        term.write("echo \u{2705}\x1b[8mx\x1b[28m".as_bytes());
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let bg_snap = rs.viewport_bg_snapshot().unwrap();
+        let hl = rs.viewport_hyperlink_cells().unwrap();
+        let link_snap = viewport_link_snapshot(&term, &hl).unwrap();
+        let line = link_snap.soft_wrapped_lines.first().expect("line present");
+        let line_spans = line.cell_spans_for_char_range(0..line.char_cells().len());
+        assert!(
+            line_spans.iter().any(|s| {
+                bg_snap
+                    .concealed_spans
+                    .iter()
+                    .any(|c| c.row == s.row && s.start_col < c.end_col && c.start_col < s.end_col)
+            }),
+            "concealed span {:?} must overlap UnwrappedLine span {:?}",
+            bg_snap.concealed_spans,
+            line_spans
         );
     }
 

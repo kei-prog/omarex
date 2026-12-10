@@ -1648,7 +1648,7 @@ fn is_tui_gutter_char(ch: char) -> bool {
 }
 
 #[inline]
-fn char_display_width(ch: char) -> u8 {
+pub(crate) fn char_display_width(ch: char) -> u8 {
     let cp = ch as u32;
     if ch == '\0'
         || ch == '\u{200D}'

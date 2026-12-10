@@ -9021,7 +9021,7 @@ fn copy_hints_label_code_and_commands_without_polluting_open_link_hints() {
         ]
     );
 
-    // 3. Typing 'd' selects the command hint, clears overlay, and pushes the copy toast.
+    // 3a. With clipboard disabled and no writer injected, copy hints warn instead of claiming success.
     ctrl.handle_link_hint_key(
         &KeyInputEvent {
             physical_key: PhysicalKey::KeyD,
@@ -9036,9 +9036,54 @@ fn copy_hints_label_code_and_commands_without_polluting_open_link_hints() {
         now,
     );
     assert!(ctrl.win.link_hints.is_none());
+    let disabled_toast = ctrl.ui.toasts.last().expect("disabled toast pushed");
+    assert_eq!(disabled_toast.title, "Clipboard disabled");
+    assert!(ctrl.test_last_copied_text.is_none());
+
+    // 3b. With a succeeding clipboard writer injected, typing 'd' writes exact text and notifies.
+    ctrl.test_clipboard_result = Some(true);
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::All, now);
+    ctrl.handle_link_hint_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::KeyD,
+            canonical_key: "d".to_owned(),
+            text: Some("d".to_owned()),
+            unshifted_codepoint: b'd' as u32,
+            mods: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    assert!(ctrl.win.link_hints.is_none());
+    assert_eq!(
+        ctrl.test_last_copied_text.as_deref(),
+        Some("opencode auth login google-ai-plan")
+    );
     let toast = ctrl.ui.toasts.last().expect("copy toast pushed");
     assert_eq!(toast.title, "Copied to clipboard");
     assert_eq!(toast.body, "opencode auth login google-ai-plan");
+
+    // 3c. With a failing clipboard writer injected, copy hints push a warning toast.
+    ctrl.test_clipboard_result = Some(false);
+    ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::All, now);
+    ctrl.handle_link_hint_key(
+        &KeyInputEvent {
+            physical_key: PhysicalKey::KeyD,
+            canonical_key: "d".to_owned(),
+            text: Some("d".to_owned()),
+            unshifted_codepoint: b'd' as u32,
+            mods: Modifiers::NONE,
+            pressed: true,
+            repeat: false,
+            composing: false,
+        },
+        now,
+    );
+    let fail_toast = ctrl.ui.toasts.last().expect("fail toast pushed");
+    assert_eq!(fail_toast.title, "Copy failed");
+    ctrl.test_clipboard_result = None;
 
     // 4. Code-only scope (`target = "code"`) excludes the URL and keeps only code targets.
     ctrl.start_link_hints(true, tr3x_bridge::LinkHintScope::Code, now);

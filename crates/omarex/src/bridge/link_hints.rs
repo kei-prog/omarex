@@ -607,43 +607,12 @@ impl OmarexController {
             self.win.link_hints = None;
             match target {
                 HintTarget::CopyText(text) => {
-                    let copied = !self.clipboard_enabled || set_system_clipboard_text(&text);
-                    if copied {
-                        self.push_toast_at(
-                            ToastSeverity::Info,
-                            "Copied to clipboard",
-                            format_copy_toast_preview(&text),
-                            now,
-                        );
-                    } else {
-                        self.push_toast_at(
-                            ToastSeverity::Warning,
-                            "Copy failed",
-                            "Unable to write to system clipboard.".to_owned(),
-                            now,
-                        );
-                    }
+                    self.copy_hint_text_with_toast(&text, now);
                 }
                 HintTarget::Link(link_target) => {
                     if copy_only {
                         if let Some(text) = link_target.copyable_string() {
-                            let copied =
-                                !self.clipboard_enabled || set_system_clipboard_text(&text);
-                            if copied {
-                                self.push_toast_at(
-                                    ToastSeverity::Info,
-                                    "Copied to clipboard",
-                                    format_copy_toast_preview(&text),
-                                    now,
-                                );
-                            } else {
-                                self.push_toast_at(
-                                    ToastSeverity::Warning,
-                                    "Copy failed",
-                                    "Unable to write to system clipboard.".to_owned(),
-                                    now,
-                                );
-                            }
+                            self.copy_hint_text_with_toast(&text, now);
                         }
                     } else {
                         self.open_terminal_target(&key, &link_target, false, now);
@@ -652,6 +621,35 @@ impl OmarexController {
             }
         } else if !still_possible {
             self.win.link_hints = None;
+        }
+    }
+
+    fn copy_hint_text_with_toast(&mut self, text: &str, now: Instant) {
+        match self.write_clipboard_text(text) {
+            ClipboardWriteOutcome::Written => {
+                self.push_toast_at(
+                    ToastSeverity::Info,
+                    "Copied to clipboard",
+                    format_copy_toast_preview(text),
+                    now,
+                );
+            }
+            ClipboardWriteOutcome::Disabled => {
+                self.push_toast_at(
+                    ToastSeverity::Warning,
+                    "Clipboard disabled",
+                    "System clipboard writes are disabled in this session.".to_owned(),
+                    now,
+                );
+            }
+            ClipboardWriteOutcome::Failed => {
+                self.push_toast_at(
+                    ToastSeverity::Warning,
+                    "Copy failed",
+                    "Unable to write to system clipboard.".to_owned(),
+                    now,
+                );
+            }
         }
     }
 }
@@ -728,7 +726,7 @@ fn merge_link_and_code_hints(
         // independently selectable).
         let mut drop_indices = Vec::new();
         let mut dominated = false;
-        for (idx, (existing, existing_spans)) in out.iter().enumerate() {
+        for (idx, (_existing, existing_spans)) in out.iter().enumerate() {
             let Some(existing_first) = existing_spans.first().copied() else {
                 continue;
             };
@@ -739,11 +737,14 @@ fn merge_link_and_code_hints(
                 && existing_first.row == code_first.row
                 && existing_first.start_col.abs_diff(code_first.start_col) <= 2
             {
-                let existing_len = existing
-                    .copyable_string()
-                    .map_or(0, |s| s.trim().chars().count());
-                let code_len = trimmed_code.chars().count();
-                if code_len > existing_len {
+                // Compare visible covered cell count rather than copyable text length so an
+                // OSC 8 hyperlink with a long URI attached only to the command name (`git`)
+                // never drops the full command (`git status`).
+                let existing_cells: usize = existing_spans
+                    .iter()
+                    .map(|s| usize::from(s.end_col.saturating_sub(s.start_col)))
+                    .sum();
+                if code_cells.len() > existing_cells {
                     drop_indices.push(idx);
                 } else {
                     dominated = true;
@@ -1113,6 +1114,44 @@ fn strip_leading_dollar_prompt(text: &str) -> Option<&str> {
     starts_command.then_some(rest)
 }
 
+/// Returns `true` when the trimmed line ends with an odd number of backslashes, meaning the final
+/// `\` escapes the newline rather than being escaped itself (e.g. `echo foo \\`).
+fn ends_with_unescaped_backslash(s: &str) -> bool {
+    let trailing_bs = s
+        .trim_end()
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    trailing_bs % 2 == 1
+}
+
+/// Returns `true` when a fenced code block's info string is omitted or names a shell language
+/// where leading `$ ` tokens represent interactive shell prompts rather than literal text.
+fn fence_info_allows_dollar_prompt_strip(info: &str) -> bool {
+    let lang = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lang.is_empty()
+        || matches!(
+            lang.as_str(),
+            "sh" | "bash"
+                | "zsh"
+                | "shell"
+                | "console"
+                | "terminal"
+                | "fish"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "posix"
+                | "shellsession"
+                | "shell-session"
+        )
+}
+
 /// Strips leading `$ ` prompts from a single-line command, a backslash-continued command, or a
 /// block where every non-empty command line starts with `$ `.
 fn strip_block_dollar_prompts(text: String) -> String {
@@ -1136,12 +1175,12 @@ fn strip_block_dollar_prompts(text: String) -> String {
                 continue;
             }
             if prev_cont {
-                prev_cont = trimmed.ends_with('\\');
+                prev_cont = ends_with_unescaped_backslash(trimmed);
                 continue;
             }
             if strip_leading_dollar_prompt(line).is_some() {
                 saw_prompt = true;
-                prev_cont = trimmed.ends_with('\\');
+                prev_cont = ends_with_unescaped_backslash(trimmed);
             } else {
                 ok = false;
                 break;
@@ -1162,10 +1201,10 @@ fn strip_block_dollar_prompts(text: String) -> String {
                 return "";
             }
             if prev_cont {
-                prev_cont = trimmed.ends_with('\\');
+                prev_cont = ends_with_unescaped_backslash(trimmed);
                 return line;
             }
-            prev_cont = trimmed.ends_with('\\');
+            prev_cont = ends_with_unescaped_backslash(trimmed);
             strip_leading_dollar_prompt(line).unwrap_or(line)
         })
         .collect::<Vec<_>>()
@@ -1238,6 +1277,7 @@ fn extract_fenced_code_blocks(
     out: &mut Vec<CodeHintCandidate>,
 ) {
     let mut i = 0usize;
+    let mut seen_closed_fence = false;
     while i < lines.len() {
         let Some((open_first_row, open_last_row)) = line_row_bounds(&lines[i]) else {
             i += 1;
@@ -1252,14 +1292,12 @@ fn extract_fenced_code_blocks(
             i += 1;
             continue;
         };
-        let open_has_info = !open_trimmed
-            .chars()
-            .skip(fence_len)
-            .all(char::is_whitespace);
+        let open_info: String = open_trimmed.chars().skip(fence_len).collect();
+        let open_has_info = !open_info.trim().is_empty();
 
-        // Find matching closing fence; if `lines[i]` is a bare fence (no info string) and we hit a
-        // language-tagged opening fence first, `lines[i]` is an orphaned closing fence from a
-        // scrolled-out block above, so advance to the tagged opener instead.
+        // Find matching closing fence. Only treat the first bare fence in the viewport (before any
+        // block has been closed) as a potentially orphaned closing fence from scrollback above,
+        // and only when we hit a recognized code-language opener that itself has a closing fence.
         let mut close_idx = None;
         let mut tagged_opener_idx = None;
         for (j, cand) in lines.iter().enumerate().skip(i + 1) {
@@ -1274,10 +1312,22 @@ fn extract_fenced_code_blocks(
                 && len >= fence_len
             {
                 let info_str: String = t.chars().skip(len).collect();
-                if info_str.trim().is_empty() {
+                let info_trimmed = info_str.trim();
+                if info_trimmed.is_empty() {
                     close_idx = Some(j);
                     break;
-                } else if !open_has_info {
+                } else if !open_has_info
+                    && !seen_closed_fence
+                    && is_code_lang_tag(info_trimmed)
+                    && lines.iter().skip(j + 1).any(|after| {
+                        let at = after.text().trim();
+                        parse_fence_marker(at).is_some_and(|(ac, al)| {
+                            ac == fence_ch
+                                && al >= len
+                                && at.chars().skip(al).all(char::is_whitespace)
+                        })
+                    })
+                {
                     tagged_opener_idx = Some(j);
                     break;
                 }
@@ -1292,6 +1342,7 @@ fn extract_fenced_code_blocks(
             i += 1;
             continue;
         };
+        seen_closed_fence = true;
 
         let mut body_lines: Vec<String> = Vec::new();
         let mut spans: Vec<RowCellSpan> = Vec::new();
@@ -1317,7 +1368,12 @@ fn extract_fenced_code_blocks(
             }
         }
 
-        let text = strip_block_dollar_prompts(dedent_lines(&body_lines));
+        let dedented = dedent_lines(&body_lines);
+        let text = if fence_info_allows_dollar_prompt_strip(&open_info) {
+            strip_block_dollar_prompts(dedented)
+        } else {
+            dedented
+        };
         if text.chars().count() >= MIN_CODE_HINT_CHARS && !spans.is_empty() {
             for r in open_first_row
                 ..=line_row_bounds(&lines[end_idx]).map_or(open_last_row, |(_, r1)| r1)
@@ -1936,8 +1992,50 @@ pub(super) fn looks_like_shell_command(raw: &str) -> bool {
         return false;
     }
 
+    let is_build_tool_target = matches!(cmd_basename, "make" | "just")
+        && rest.len() == 1
+        && is_common_build_target(rest[0]);
     let strong_known_cmd = known_cmd && !AMBIGUOUS_ENGLISH_COMMANDS.contains(&cmd_basename);
-    strong_known_cmd || has_explicit_signal
+    strong_known_cmd || has_explicit_signal || is_build_tool_target
+}
+
+fn is_common_build_target(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "all"
+            | "build"
+            | "check"
+            | "clean"
+            | "debug"
+            | "dev"
+            | "dist"
+            | "docs"
+            | "down"
+            | "fmt"
+            | "format"
+            | "help"
+            | "init"
+            | "install"
+            | "lint"
+            | "release"
+            | "run"
+            | "setup"
+            | "start"
+            | "stop"
+            | "test"
+            | "tests"
+            | "uninstall"
+            | "up"
+            | "watch"
+    ) {
+        return true;
+    }
+    !ENGLISH_PROSE_STOPWORDS.contains(&lower.as_str())
+        && arg.chars().any(|c| matches!(c, '_' | '-' | ':' | '/'))
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
 }
 
 /// Returns `true` if `line` contains an unquoted shell heredoc operator (`<<` or `<<-`,
@@ -2084,7 +2182,7 @@ fn has_incomplete_shell_construct(lines: &[&str]) -> bool {
     }
 
     if let Some(last) = lines.last().map(|l| l.trim_end())
-        && (last.ends_with('\\')
+        && (ends_with_unescaped_backslash(last)
             || last.ends_with("&&")
             || last.ends_with("||")
             || last.ends_with('|'))
@@ -2156,7 +2254,7 @@ fn extract_indented_command_blocks(
             };
             let prev_continues = group
                 .last()
-                .is_some_and(|g| g.text.trim_end().ends_with('\\'));
+                .is_some_and(|g| ends_with_unescaped_backslash(&g.text));
             if prev_continues
                 || (next_indent.abs_diff(indent_col) <= 2 && looks_like_shell_command(&next_text))
             {
@@ -2211,7 +2309,7 @@ fn extract_indented_command_blocks(
                     (item.char_range.start + prefix_chars).min(item.char_range.end);
                 item.text = stripped.to_owned();
             }
-            prev_continued = item.text.trim_end().ends_with('\\');
+            prev_continued = ends_with_unescaped_backslash(&item.text);
             spans.extend(lines[item.line_idx].cell_spans_for_char_range(item.char_range));
             joined_lines.push(item.text);
             for r in item.first_row..=item.last_row {
@@ -2863,6 +2961,134 @@ mod tests {
         let comp_found = extract_code_hint_candidates(&lines, &empty_bg);
         let comp_texts: Vec<&str> = comp_found.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(comp_texts, vec!["if test -f file; then echo yes; fi"]);
+    }
+
+    #[test]
+    fn rejects_concealed_text_after_wide_emoji_and_preserves_dominant_code_block() {
+        use vt_engine::{Overscan, RenderState, Terminal, TerminalConfig};
+
+        // 1. Wide emoji `✅` (U+2705) followed by concealed `x` inside a fenced block must be rejected.
+        let term = Terminal::new(80, 8, TerminalConfig::default()).unwrap();
+        let payload = concat!("```sh\r\n", "echo \u{2705}\x1b[8mx\x1b[28m\r\n", "```\r\n",);
+        term.write(payload.as_bytes());
+        let mut rs = RenderState::new().unwrap();
+        rs.start_update(&term, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl = rs.viewport_hyperlink_cells().unwrap();
+        let bg = rs.viewport_bg_snapshot().unwrap();
+        let snap = vt_engine::viewport_link_snapshot(&term, &hl).unwrap();
+        let found = extract_code_hint_candidates(&snap.soft_wrapped_lines, &bg);
+        assert!(
+            found.is_empty(),
+            "concealed char after wide emoji must reject fenced block: {found:?}"
+        );
+
+        // 2. Background-styled Python list occupying 6 of 8 rows on default terminal bg stays extractable.
+        let term2 = Terminal::new(80, 8, TerminalConfig::default()).unwrap();
+        let code_bg = "\x1b[48;2;40;44;52m";
+        let reset = "\x1b[49m";
+        let payload2 = format!(
+            concat!(
+                "Example list:\r\n",
+                "{code_bg}items = [\x1b[K\r\n",
+                "  'alpha',\x1b[K\r\n",
+                "  'beta',\x1b[K\r\n",
+                "  'gamma',\x1b[K\r\n",
+                "  'delta',\x1b[K\r\n",
+                "]\x1b[K{reset}\r\n",
+                "Done.",
+            ),
+            code_bg = code_bg,
+            reset = reset,
+        );
+        term2.write(payload2.as_bytes());
+        let mut rs2 = RenderState::new().unwrap();
+        rs2.start_update(&term2, Overscan::default())
+            .unwrap()
+            .finish()
+            .unwrap();
+        let hl2 = rs2.viewport_hyperlink_cells().unwrap();
+        let bg2 = rs2.viewport_bg_snapshot().unwrap();
+        let snap2 = vt_engine::viewport_link_snapshot(&term2, &hl2).unwrap();
+        let found2 = extract_code_hint_candidates(&snap2.soft_wrapped_lines, &bg2);
+        let texts2: Vec<&str> = found2.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts2,
+            vec!["items = [\n  'alpha',\n  'beta',\n  'gamma',\n  'delta',\n]"]
+        );
+    }
+
+    #[test]
+    fn handles_bare_fence_literal_marker_non_shell_dollar_make_target_escaped_bs_and_osc8_merge() {
+        let empty_bg = ViewportBgSnapshot {
+            cols: 80,
+            rows: 30,
+            dominant_bg: None,
+            spans: Vec::new(),
+            concealed_spans: Vec::new(),
+        };
+
+        // 1. Bare fence containing literal ```example line keeps the entire block intact.
+        let bare_lines = vec![
+            mk_line(0, 0, "```"),
+            mk_line(1, 0, "echo first"),
+            mk_line(2, 0, "```example"),
+            mk_line(3, 0, "echo last"),
+            mk_line(4, 0, "```"),
+        ];
+        let bare_found = extract_code_hint_candidates(&bare_lines, &empty_bg);
+        let bare_texts: Vec<&str> = bare_found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(bare_texts, vec!["echo first\n```example\necho last"]);
+
+        // 2. Non-shell ```text fence preserves literal `$ price + tax`.
+        let text_lines = vec![
+            mk_line(0, 0, "```text"),
+            mk_line(1, 0, "$ price + tax"),
+            mk_line(2, 0, "```"),
+        ];
+        let text_found = extract_code_hint_candidates(&text_lines, &empty_bg);
+        let text_vals: Vec<&str> = text_found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(text_vals, vec!["$ price + tax"]);
+
+        // 3. `make clean` is accepted while prose `make a note` is rejected.
+        // 4. Escaped trailing `\\` does NOT swallow the following non-command line.
+        let cmd_lines = vec![
+            mk_line(0, 0, "  make clean"),
+            mk_line(2, 0, "  make a note"),
+            mk_line(4, 0, r"  echo hello \\"),
+            mk_line(5, 0, "    not a command"),
+        ];
+        let cmd_found = extract_code_hint_candidates(&cmd_lines, &empty_bg);
+        let cmd_texts: Vec<&str> = cmd_found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(cmd_texts, vec!["make clean", r"echo hello \\"]);
+
+        // 5. Same-start OSC 8 link with long URI on `git` does not drop full `git status` command.
+        let links = vec![(
+            HoveredTerminalTarget::Url(
+                "https://example.com/very/long/documentation/reference/for/git".to_owned(),
+            ),
+            vec![RowCellSpan {
+                row: 0,
+                start_col: 2,
+                end_col: 5,
+            }],
+        )];
+        let code = vec![CodeHintCandidate {
+            text: "git status".to_owned(),
+            spans: vec![RowCellSpan {
+                row: 0,
+                start_col: 2,
+                end_col: 12,
+            }],
+        }];
+        let merged = merge_link_and_code_hints(links, code);
+        assert_eq!(merged.len(), 1);
+        assert!(matches!(
+            &merged[0].0,
+            HintTarget::CopyText(t) if t == "git status"
+        ));
     }
 
     #[test]
