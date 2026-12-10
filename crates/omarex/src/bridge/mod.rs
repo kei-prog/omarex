@@ -682,6 +682,7 @@ struct WindowPerSurfaceState {
     /// Latest `ViewerTab::load_gen` dispatched into `media_backend` (or loaded inline) per `tab_id`.
     viewer_tab_load_gens: HashMap<u64, u64>,
     pending_viewer_downloads: HashMap<String, PendingRemoteViewerDownload>,
+    pub(super) pending_quick_preview_downloads: HashMap<String, PendingQuickPreviewDownload>,
     pending_html_bundles: HashMap<u64, PendingRemoteHtmlBundle>,
     pending_tab_jump_lines: HashMap<u64, (u32, Option<u32>)>,
     last_viewer_click: Option<(Instant, (f32, f32), u8)>,
@@ -736,6 +737,7 @@ impl WindowPerSurfaceState {
             viewer_tab_texture_keys: HashMap::new(),
             viewer_tab_load_gens: HashMap::new(),
             pending_viewer_downloads: HashMap::new(),
+            pending_quick_preview_downloads: HashMap::new(),
             pending_html_bundles: HashMap::new(),
             pending_tab_jump_lines: HashMap::new(),
             last_viewer_click: None,
@@ -1086,8 +1088,6 @@ pub struct OmarexController {
     pub(super) block_states: HashMap<BlockKey, BlockControllerState>,
     block_transfers: HashMap<BlockKey, BlockTransferPhase>,
     downloaded_file_cache: HashMap<(String, String), (PathBuf, Option<String>)>,
-    /// Pending remote file downloads destined for `settings.quick_preview_command`.
-    pub(super) pending_quick_preview_downloads: HashMap<String, PendingQuickPreviewDownload>,
     /// Tombstones for remote viewer downloads whose tab or OS window closed before completion.
     pub(super) cancelled_viewer_downloads: HashSet<String>,
     /// GPU texture keys released by closed secondary windows, drained on next surviving frame.
@@ -1203,7 +1203,6 @@ impl OmarexController {
             block_states: HashMap::new(),
             block_transfers: HashMap::new(),
             downloaded_file_cache: HashMap::new(),
-            pending_quick_preview_downloads: HashMap::new(),
             cancelled_viewer_downloads: HashSet::new(),
             orphaned_viewer_texture_removals: Vec::new(),
             next_toast_id: 1,
@@ -1490,7 +1489,12 @@ impl OmarexController {
     ) {
         // 1. Tombstone all in-flight remote viewer downloads owned by the closed window so late
         //    `DownloadFinished` events NEVER fall through to `open::that_detached`!
-        for transfer_id in closed_ctx.state.pending_viewer_downloads.keys() {
+        for transfer_id in closed_ctx
+            .state
+            .pending_viewer_downloads
+            .keys()
+            .chain(closed_ctx.state.pending_quick_preview_downloads.keys())
+        {
             self.cancelled_viewer_downloads.insert(transfer_id.clone());
         }
 

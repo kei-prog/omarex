@@ -747,7 +747,7 @@ impl OmarexController {
             .and_then(|(path, ver)| path.exists().then(|| ver.clone()).flatten());
         let transfer_id = format!("dl-{}", self.next_transfer_id);
         self.next_transfer_id = self.next_transfer_id.saturating_add(1);
-        self.pending_quick_preview_downloads.insert(
+        self.win.pending_quick_preview_downloads.insert(
             transfer_id.clone(),
             PendingQuickPreviewDownload {
                 key: key.clone(),

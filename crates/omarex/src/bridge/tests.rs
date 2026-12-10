@@ -9294,3 +9294,131 @@ fn quick_preview_command_preserves_empty_args_and_falls_back_to_viewer_on_remote
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn quick_preview_remote_fallback_routes_to_initiating_window_and_tombstones_on_close() {
+    let dir = std::env::temp_dir().join(format!(
+        "omarex-quick-preview-multiwin-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    let downloaded_doc = dir.join("multiwin.rs");
+    std::fs::write(&downloaded_doc, "fn alpha() {}\n").expect("write doc");
+
+    let settings = UserSettings {
+        quick_preview_command: vec!["/nonexistent/omarex-quick-preview-missing".to_owned()],
+        ..UserSettings::default()
+    };
+    let mut ctrl = OmarexController::new(settings, dir.join("settings.json"), Theme::default())
+        .expect("controller");
+    let mut ctx_a = ctrl.create_window_context(1280, 800, 1.0, None, None);
+    let mut ctx_b = ctrl.create_window_context(1280, 800, 1.0, None, None);
+    let key = BlockKey::new(LOCAL_HOST_ID, "session:1", "block:1");
+    let now = Instant::now();
+
+    // 1. Initiate remote preview from window A, while window B (index 1) is preferred/focused.
+    let resolved = ui_chrome::classify_path("/remote/multiwin.rs", Some(1), None, None);
+    ctrl.with_window_context(&mut ctx_a, |c| {
+        c.open_terminal_target(
+            &key,
+            &HoveredTerminalTarget::RemoteFile {
+                remote_path: "/remote/multiwin.rs".to_owned(),
+                target: resolved.clone(),
+                line: Some(1),
+                column: None,
+                is_osc8: false,
+            },
+            false,
+            now,
+        );
+    });
+    let tid1 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile from ctx_a");
+
+    {
+        let mut contexts = [&mut ctx_a, &mut ctx_b];
+        ctrl.process_runtime_event_multi(
+            RuntimeEvent::DownloadFinished {
+                host_id: LOCAL_HOST_ID.to_owned(),
+                session_id: "session:1".to_owned(),
+                block_id: "block:1".to_owned(),
+                transfer_id: tid1,
+                result: Ok(rex_proto::DownloadResult::Downloaded {
+                    remote_path: "/remote/multiwin.rs".to_owned(),
+                    name: "multiwin.rs".to_owned(),
+                    local_path: downloaded_doc.clone(),
+                    bytes_downloaded: 14,
+                    modified_at: String::new(),
+                    version: Some("v1".to_owned()),
+                }),
+            },
+            &mut contexts,
+            Some(1),
+            now,
+        );
+    }
+    assert!(ctx_a.ui.viewer.open, "fallback viewer must open in initiating window A");
+    assert!(!ctx_b.ui.viewer.open, "unrelated focused window B must remain untouched");
+
+    // 2. Closing window A tombstones in-flight quick-preview downloads so late completion is dropped.
+    ctrl.with_window_context(&mut ctx_a, |c| {
+        c.open_terminal_target(
+            &key,
+            &HoveredTerminalTarget::RemoteFile {
+                remote_path: "/remote/multiwin_closed.rs".to_owned(),
+                target: resolved,
+                line: Some(1),
+                column: None,
+                is_osc8: false,
+            },
+            false,
+            now,
+        );
+    });
+    let tid2 = ctrl
+        .drain_pending_commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::DownloadFile { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        })
+        .expect("DownloadFile before close");
+
+    ctrl.on_secondary_window_closed(&ctx_a, &HashSet::new());
+    assert!(ctrl.has_cancelled_viewer_download_for_test(&tid2));
+
+    {
+        let mut contexts = [&mut ctx_b];
+        ctrl.process_runtime_event_multi(
+            RuntimeEvent::DownloadFinished {
+                host_id: LOCAL_HOST_ID.to_owned(),
+                session_id: "session:1".to_owned(),
+                block_id: "block:1".to_owned(),
+                transfer_id: tid2,
+                result: Ok(rex_proto::DownloadResult::Downloaded {
+                    remote_path: "/remote/multiwin_closed.rs".to_owned(),
+                    name: "multiwin_closed.rs".to_owned(),
+                    local_path: downloaded_doc,
+                    bytes_downloaded: 14,
+                    modified_at: String::new(),
+                    version: Some("v2".to_owned()),
+                }),
+            },
+            &mut contexts,
+            Some(0),
+            now,
+        );
+    }
+    assert!(!ctx_b.ui.viewer.open, "late completion from closed window A must not open in B");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
