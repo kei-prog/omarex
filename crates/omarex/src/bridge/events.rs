@@ -1125,6 +1125,30 @@ impl OmarexController {
                     self.apply_viewer_download_result(host_id, pending, result);
                     return;
                 }
+                let claiming_qp_idx = if contexts.is_empty() {
+                    None
+                } else {
+                    contexts.iter().position(|c| {
+                        c.state
+                            .pending_quick_preview_downloads
+                            .contains_key(&transfer_id)
+                    })
+                };
+                if let Some(idx) = claiming_qp_idx {
+                    self.with_window_context(contexts[idx], |ctrl| {
+                        if let Some(qp) = ctrl.win.pending_quick_preview_downloads.remove(&transfer_id)
+                        {
+                            ctrl.apply_quick_preview_download_result(host_id, qp, result);
+                        }
+                    });
+                    return;
+                }
+                if contexts.is_empty()
+                    && let Some(qp) = self.win.pending_quick_preview_downloads.remove(&transfer_id)
+                {
+                    self.apply_quick_preview_download_result(host_id, qp, result);
+                    return;
+                }
                 match result {
                     Ok(DownloadResult::Downloaded {
                         remote_path,
@@ -1794,6 +1818,143 @@ impl OmarexController {
         } else {
             for ctx in contexts {
                 ctx.state.needs_redraw = true;
+            }
+        }
+    }
+
+    fn ingest_downloaded_quick_preview_fallback(
+        &mut self,
+        host_id: &str,
+        local_path: PathBuf,
+        remote_path: String,
+        qp: PendingQuickPreviewDownload,
+    ) {
+        self.win.viewer_hidden_by_pane_zoom = false;
+        let host_label = self
+            .workspace
+            .host(&qp.key.host_id)
+            .map(|h| h.label.clone())
+            .unwrap_or_else(|| qp.key.host_id.clone());
+        let (tab_id, load_gen) = self.ui.viewer.open_loading_tab_with_gen(
+            remote_path.clone(),
+            Some(host_label),
+            format!("Loading {remote_path}…"),
+        );
+        if let Some(line) = qp.line {
+            self.win.pending_tab_jump_lines.insert(tab_id, (line, qp.col));
+        }
+        self.win.pending_html_bundles.remove(&tab_id);
+        let pending = PendingRemoteViewerDownload {
+            tab_id,
+            load_gen,
+            remote_path: remote_path.clone(),
+            kind: Self::media_kind_for_target(Some(qp.kind)),
+            source_block: Some(qp.key),
+            html_asset_rel_path: None,
+        };
+        self.ingest_or_stage_remote_html(host_id, &pending, remote_path, local_path);
+        self.ui.focus_viewer();
+        self.win.force_immediate_resize = true;
+        self.win.needs_redraw = true;
+    }
+
+    fn apply_quick_preview_download_result(
+        &mut self,
+        host_id: String,
+        qp: PendingQuickPreviewDownload,
+        result: Result<DownloadResult, String>,
+    ) {
+        match result {
+            Ok(DownloadResult::Downloaded {
+                remote_path,
+                local_path,
+                version,
+                ..
+            }) => {
+                self.downloaded_file_cache.insert(
+                    (host_id.clone(), remote_path.clone()),
+                    (local_path.clone(), version),
+                );
+                let spawn_err = if self.has_quick_preview_command() {
+                    viewer::spawn_quick_preview_command(
+                        &self.settings.quick_preview_command,
+                        &local_path.to_string_lossy(),
+                        qp.line,
+                        qp.col,
+                    )
+                    .err()
+                } else {
+                    None
+                };
+                if let Some(err) = spawn_err {
+                    self.push_toast(
+                        ToastSeverity::Warning,
+                        "Quick preview failed",
+                        format!("{} ({err})", local_path.display()),
+                    );
+                    self.ingest_downloaded_quick_preview_fallback(
+                        &host_id,
+                        local_path,
+                        remote_path,
+                        qp,
+                    );
+                } else if !self.has_quick_preview_command() {
+                    self.ingest_downloaded_quick_preview_fallback(
+                        &host_id,
+                        local_path,
+                        remote_path,
+                        qp,
+                    );
+                }
+            }
+            Ok(DownloadResult::NotModified { remote_path, .. }) => {
+                if let Some((cached_path, _)) = self
+                    .downloaded_file_cache
+                    .get(&(host_id.clone(), remote_path.clone()))
+                    .cloned()
+                    && cached_path.exists()
+                {
+                    let spawn_err = if self.has_quick_preview_command() {
+                        viewer::spawn_quick_preview_command(
+                            &self.settings.quick_preview_command,
+                            &cached_path.to_string_lossy(),
+                            qp.line,
+                            qp.col,
+                        )
+                        .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = spawn_err {
+                        self.push_toast(
+                            ToastSeverity::Warning,
+                            "Quick preview failed",
+                            format!("{} ({err})", cached_path.display()),
+                        );
+                        self.ingest_downloaded_quick_preview_fallback(
+                            &host_id,
+                            cached_path,
+                            remote_path,
+                            qp,
+                        );
+                    } else if !self.has_quick_preview_command() {
+                        self.ingest_downloaded_quick_preview_fallback(
+                            &host_id,
+                            cached_path,
+                            remote_path,
+                            qp,
+                        );
+                    }
+                } else {
+                    self.push_toast(
+                        ToastSeverity::Info,
+                        "File unchanged",
+                        format!("Cached copy of {remote_path} is up to date"),
+                    );
+                }
+            }
+            Err(err) => {
+                self.push_toast(ToastSeverity::Error, "Download failed", err);
             }
         }
     }
