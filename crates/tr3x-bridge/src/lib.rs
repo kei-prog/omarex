@@ -25,7 +25,7 @@ pub use keymap::{
 pub use perform::{
     AuthorizedPrincipal, CLIENT_CALL_PROXY_TIMEOUT, ClientActionItem, ClientActionResponse,
     ClientCallRequest, ClientCommand, ClientInfo, ClientPerformRequest, ClientPrincipal,
-    ClientRequester, PaneDirection, ProxyCallPlan, ProxyCallTracker, SplitDirection,
+    ClientRequester, LinkHintScope, PaneDirection, ProxyCallPlan, ProxyCallTracker, SplitDirection,
     authorize_principal, dispatch_queued_actions, handle_perform_request,
     parse_authorized_principal, parse_client_command, plan_remote_call,
 };
